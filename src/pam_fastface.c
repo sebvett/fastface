@@ -31,8 +31,7 @@ extern char **environ;
 
 #define FF_PAM_DEFAULT_TIMEOUT_MS 2500
 #define FF_PAM_MIN_TIMEOUT_MS     100
-#define FF_PAM_MAX_TIMEOUT_MS     5000
-#define FF_PAM_CONFIRM_WAIT_MS    15000
+#define FF_PAM_MAX_TIMEOUT_MS     15000
 #define FF_FPRINTD_VERIFY_PATH    "/usr/bin/fprintd-verify"
 
 struct ff_pam_opts {
@@ -447,15 +446,18 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
 
     while ((sock_fd >= 0 || fprint_pid > 0 || (bio_ok && opts.confirm && !user_confirmed && hud_fd >= 0)) &&
            !cancelled) {
-        double now = pam_now_ms();
-        if (now >= deadline) {
-            pam_dbg(&opts, "authentication deadline reached");
-            break;
-        }
-
-        int wait_ms = (int)(deadline - now);
-        if (fprint_pid > 0 && fprint_pidfd < 0 && wait_ms > 50) {
-            wait_ms = 50; /* Fallback polling interval if pidfd_open is unavailable. */
+        int waiting_confirm_only = (bio_ok && opts.confirm && !user_confirmed && sock_fd < 0 && fprint_pid <= 0);
+        int wait_ms = -1;
+        if (!waiting_confirm_only) {
+            double now = pam_now_ms();
+            if (now >= deadline) {
+                pam_dbg(&opts, "authentication deadline reached");
+                break;
+            }
+            wait_ms = (int)(deadline - now);
+            if (fprint_pid > 0 && fprint_pidfd < 0 && wait_ms > 50) {
+                wait_ms = 50; /* Fallback polling interval if pidfd_open is unavailable. */
+            }
         }
 
         struct pollfd fds[3];
@@ -621,7 +623,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                             maybe_apply_kwallet_hook(pamh, &opts);
                             return PAM_SUCCESS;
                         }
-                        deadline = pam_now_ms() + (double)FF_PAM_CONFIRM_WAIT_MS;
+                        /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
                     } else {
                         pam_dbg(&opts, "face verification failed status=%u msg=%s",
                                 resp.status, resp.message);
@@ -648,7 +650,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         maybe_apply_kwallet_hook(pamh, &opts);
                         return PAM_SUCCESS;
                     }
-                    deadline = pam_now_ms() + (double)FF_PAM_CONFIRM_WAIT_MS;
+                    /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
                 } else {
                     pam_dbg(&opts, "fprintd-verify exited without match");
                 }

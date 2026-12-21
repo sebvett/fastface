@@ -84,14 +84,14 @@ for f in sudo polkit-1 kde plasmalogin; do
 done
 
 echo "[6/7] Installing fastface PAM configs..."
-PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm"
-PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd"
-PAM_KDE="/usr/local/lib64/security/pam_fastface.so"
+PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm timeout=8000"
+PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd timeout=8000"
+PAM_KDE="/usr/local/lib64/security/pam_fastface.so timeout=4000"
 
 cat > /etc/pam.d/sudo <<EOF
 #%PAM-1.0
 auth       sufficient                   $PAM_SUDO
-auth       include      system-auth
+auth       include      password-auth
 account    include      system-auth
 password   include      system-auth
 session    optional     pam_keyinit.so revoke
@@ -102,7 +102,7 @@ EOF
 cat > /etc/pam.d/polkit-1 <<EOF
 #%PAM-1.0
 auth       sufficient                   $PAM_POLKIT
-auth       include      system-auth
+auth       include      password-auth
 account    include      system-auth
 password   include      system-auth
 session    include      system-auth
