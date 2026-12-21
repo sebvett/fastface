@@ -1,0 +1,9 @@
+build/
+*.o
+*.so
+*.onnx
+*.tflite
+*.bin
+*.raw
+*.pgm
+*.ppm
