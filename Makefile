@@ -1,11 +1,16 @@
 CC      := gcc
-CFLAGS  := -O2 -Wall -Wextra -Werror -std=gnu11 -D_POSIX_C_SOURCE=200809L
-LDFLAGS :=
+CFLAGS  := -O2 -Wall -Wextra -Werror -std=gnu11 -D_POSIX_C_SOURCE=200809L -isystem third_party -pthread
+LDFLAGS := -pthread
+ORT_LD  := -ldl -lm -pthread
+PAM_LIB := /usr/lib64/libpam.so.0
 BUILD   := build
 
-.PHONY: all clean run
+CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c
+CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h
 
-all: $(BUILD)/cam_bench
+.PHONY: all clean run bench
+
+all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -13,8 +18,23 @@ $(BUILD):
 $(BUILD)/cam_bench: src/cam_bench.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
+$(BUILD)/ort_bench: src/ort_bench.c src/cam_ring.c src/cam_ring.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/ort_bench.c src/cam_ring.c $(ORT_LD)
+
+$(BUILD)/fastface: src/ff_cli.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/ff_cli.c $(CORE_SRC) $(ORT_LD)
+
+$(BUILD)/fastfaced: src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/fastfaced.c $(CORE_SRC) $(ORT_LD)
+
+$(BUILD)/pam_fastface.so: src/pam_fastface.c src/proto.h third_party/pam_abi.h | $(BUILD)
+	$(CC) $(CFLAGS) -shared -fPIC -o $@ src/pam_fastface.c $(PAM_LIB) -pthread
+
 run: $(BUILD)/cam_bench
 	./$(BUILD)/cam_bench
+
+bench: $(BUILD)/ort_bench
+	./$(BUILD)/ort_bench
 
 clean:
 	rm -rf $(BUILD)

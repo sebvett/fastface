@@ -1,0 +1,32 @@
+[Unit]
+Description=FastFace IR/RGB Face Authentication Daemon
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fastfaced --socket /run/fastface/fastfaced.sock --store-dir /var/lib/fastface/templates
+Restart=on-failure
+RestartSec=2
+
+RuntimeDirectory=fastface
+RuntimeDirectoryMode=0755
+StateDirectory=fastface
+StateDirectoryMode=0700
+
+SupplementaryGroups=video
+
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ReadWritePaths=/var/lib/fastface /run/fastface
+
+[Install]
+WantedBy=multi-user.target

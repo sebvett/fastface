@@ -1,0 +1,150 @@
+#pragma once
+
+#include <KQuickConfigModule>
+
+#include <QByteArray>
+#include <QLocalSocket>
+#include <QPointer>
+#include <QString>
+#include <QTimer>
+
+#include <cstdint>
+
+#include "../src/proto.h"
+
+class FastfaceKcm : public KQuickConfigModule
+{
+    Q_OBJECT
+
+    Q_PROPERTY(QString socketPath READ socketPath WRITE setSocketPath NOTIFY socketPathChanged)
+    Q_PROPERTY(QString currentUser READ currentUser CONSTANT)
+    Q_PROPERTY(bool connected READ connected NOTIFY connectedChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(quint32 enrolledIr READ enrolledIr NOTIFY statusChanged)
+    Q_PROPERTY(quint32 enrolledRgb READ enrolledRgb NOTIFY statusChanged)
+    Q_PROPERTY(QString irPath READ irPath NOTIFY statusChanged)
+    Q_PROPERTY(QString rgbPath READ rgbPath NOTIFY statusChanged)
+    Q_PROPERTY(QString modelName READ modelName NOTIFY statusChanged)
+    Q_PROPERTY(QString lastMessage READ lastMessage NOTIFY resultChanged)
+    Q_PROPERTY(int lastStatus READ lastStatus NOTIFY resultChanged)
+    Q_PROPERTY(bool hasResult READ hasResult NOTIFY resultChanged)
+    Q_PROPERTY(quint32 lastLatencyMs READ lastLatencyMs NOTIFY resultChanged)
+    Q_PROPERTY(double lastIdentityScore READ lastIdentityScore NOTIFY resultChanged)
+    Q_PROPERTY(double lastLiveScore READ lastLiveScore NOTIFY resultChanged)
+    Q_PROPERTY(bool lastBlinkSeen READ lastBlinkSeen NOTIFY resultChanged)
+    Q_PROPERTY(bool lastUsedIrOnly READ lastUsedIrOnly NOTIFY resultChanged)
+    Q_PROPERTY(bool allowDarkIr READ allowDarkIr NOTIFY optionsChanged)
+    Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY optionsChanged)
+    Q_PROPERTY(bool sshBypass READ sshBypass NOTIFY optionsChanged)
+
+    Q_PROPERTY(quint32 flagAllowDarkIr READ flagAllowDarkIr CONSTANT)
+    Q_PROPERTY(quint32 flagRaceFprintd READ flagRaceFprintd CONSTANT)
+    Q_PROPERTY(quint32 flagSshBypass READ flagSshBypass CONSTANT)
+
+public:
+    enum OptionFlag {
+        AllowDarkIr = static_cast<int>(FF_FLAG_ALLOW_DARK_IR),
+        RaceFprintd = static_cast<int>(FF_FLAG_RACE_FPRINTD),
+        SshBypass   = static_cast<int>(FF_FLAG_SSH_BYPASS),
+    };
+    Q_ENUM(OptionFlag)
+
+    explicit FastfaceKcm(QObject *parent, const KPluginMetaData &metaData);
+    ~FastfaceKcm() override;
+
+    QString socketPath() const;
+    void setSocketPath(const QString &path);
+
+    QString currentUser() const;
+    bool connected() const;
+    bool busy() const;
+
+    quint32 enrolledIr() const;
+    quint32 enrolledRgb() const;
+    QString irPath() const;
+    QString rgbPath() const;
+    QString modelName() const;
+
+    QString lastMessage() const;
+    int lastStatus() const;
+    bool hasResult() const;
+    quint32 lastLatencyMs() const;
+    double lastIdentityScore() const;
+    double lastLiveScore() const;
+    bool lastBlinkSeen() const;
+    bool lastUsedIrOnly() const;
+
+    bool allowDarkIr() const;
+    bool raceFprintd() const;
+    bool sshBypass() const;
+
+    quint32 flagAllowDarkIr() const { return FF_FLAG_ALLOW_DARK_IR; }
+    quint32 flagRaceFprintd() const { return FF_FLAG_RACE_FPRINTD; }
+    quint32 flagSshBypass() const { return FF_FLAG_SSH_BYPASS; }
+
+    Q_INVOKABLE void refreshStatus();
+    Q_INVOKABLE void enroll();
+    Q_INVOKABLE void testVerify();
+    Q_INVOKABLE void deleteTemplates();
+    Q_INVOKABLE void cancelOperation();
+    Q_INVOKABLE void setOption(quint32 flag, bool enabled);
+
+Q_SIGNALS:
+    void socketPathChanged();
+    void connectedChanged();
+    void busyChanged();
+    void statusChanged();
+    void resultChanged();
+    void optionsChanged();
+
+private Q_SLOTS:
+    void onSocketConnected();
+    void onSocketReadyRead();
+    void onSocketDisconnected();
+    void onSocketError(QLocalSocket::LocalSocketError socketError);
+    void onRequestTimeout();
+
+private:
+    void sendRequest(enum ff_req_type type, uint32_t flags, uint32_t timeoutMs, int socketTimeoutMs);
+    void handleResponse(const struct ff_response &resp);
+    void finishRequest();
+    void setConnected(bool value);
+    void setBusy(bool value);
+    void setErrorMessage(const QString &message, int statusCode = static_cast<int>(FF_RESP_ERROR));
+    static QString statusSummary(uint16_t status);
+    static QString decodeFixedString(const char *buf, std::size_t maxLen);
+    static QString detectCurrentUser();
+
+    QString m_socketPath = QStringLiteral(FF_DEFAULT_SOCKET);
+    QString m_currentUser;
+
+    bool m_connected = false;
+    bool m_busy = false;
+
+    uint32_t m_activeFlags = 0;
+    quint32 m_enrolledIr = 0;
+    quint32 m_enrolledRgb = 0;
+    QString m_irPath;
+    QString m_rgbPath;
+    QString m_modelName;
+
+    QString m_lastMessage;
+    int m_lastStatus = -1;
+    bool m_hasResult = false;
+    quint32 m_lastLatencyMs = 0;
+    double m_lastIdentityScore = 0.0;
+    double m_lastLiveScore = 0.0;
+    bool m_lastBlinkSeen = false;
+    bool m_lastUsedIrOnly = false;
+
+    bool m_allowDarkIr = false;
+    bool m_raceFprintd = false;
+    bool m_sshBypass = false;
+
+    QLocalSocket *m_socket = nullptr;
+    QPointer<QLocalSocket> m_cancelSocket;
+    QTimer *m_timeoutTimer = nullptr;
+    QByteArray m_readBuf;
+    struct ff_request m_pendingReq{};
+    enum ff_req_type m_pendingType = FF_REQ_STATUS;
+};

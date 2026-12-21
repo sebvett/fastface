@@ -1,0 +1,614 @@
+#include "cam_ring.h"
+#include "face_pipe.h"
+#include "liveness.h"
+#include "proto.h"
+#include "v4l2_discover.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+            "Usage:\n"
+            "  %s discover\n"
+            "  %s status [--socket PATH] [--user USER]\n"
+            "  %s enroll [--store FILE] [--rec-model PATH] [--det-model PATH] [--threads N] [--dark-thresh V]\n"
+            "  %s verify [--dry-run] [--store FILE] [--rec-model PATH] [--det-model PATH] [--threads N] [--timeout MS] [--sim-thresh V] [--dark-thresh V]\n"
+            "  %s record <label> <seconds> [--note DESC] [--out-dir DIR] [--det-model PATH]\n",
+            prog, prog, prog, prog, prog);
+}
+
+static const char *default_store_path(char *buf, size_t sz) {
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(buf, sz, "%s/.local/share/fastface/user.fftpl", home);
+    } else {
+        snprintf(buf, sz, "./user.fftpl");
+    }
+    return buf;
+}
+
+static const char *default_rec_model(void) {
+    if (access("models/w600k_mbf.onnx", R_OK) == 0) {
+        return "models/w600k_mbf.onnx";
+    }
+    return FF_DEFAULT_REC_MODEL;
+}
+
+static void ensure_parent_dir(const char *path) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+}
+
+static int cmd_discover(void) {
+    char rgb[FF_PATH_MAX] = {0};
+    char ir[FF_PATH_MAX] = {0};
+    if (ff_v4l2_discover(rgb, sizeof(rgb), ir, sizeof(ir)) != 0) {
+        fprintf(stderr, "No IR camera found.\n");
+        return 1;
+    }
+    printf("IR : %s\n", ir);
+    printf("RGB: %s\n", rgb[0] ? rgb : "(none)");
+    return 0;
+}
+
+static int cmd_status(const char *sock_path, const char *user) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "Cannot connect to fastfaced at %s: %s\n", sock_path, strerror(errno));
+        close(fd);
+        return 1;
+    }
+
+    struct ff_request req;
+    memset(&req, 0, sizeof(req));
+    req.magic = FF_PROTO_MAGIC;
+    req.version = FF_PROTO_VERSION;
+    req.type = FF_REQ_STATUS;
+    snprintf(req.user, sizeof(req.user), "%s", user);
+
+    if (write(fd, &req, sizeof(req)) != (ssize_t)sizeof(req)) {
+        perror("write");
+        close(fd);
+        return 1;
+    }
+
+    struct ff_response resp;
+    memset(&resp, 0, sizeof(resp));
+    ssize_t n = read(fd, &resp, sizeof(resp));
+    close(fd);
+    if (n != (ssize_t)sizeof(resp) || resp.magic != FF_PROTO_MAGIC) {
+        fprintf(stderr, "Invalid response from fastfaced (got %zd bytes)\n", n);
+        return 1;
+    }
+
+    printf("status      : %u (%s)\n", resp.status, resp.message);
+    printf("model       : %s\n", resp.model_name);
+    printf("ir_path     : %s\n", resp.ir_path);
+    printf("rgb_path    : %s\n", resp.rgb_path);
+    printf("enrolled    : ir=%u rgb=%u (user=%s)\n", resp.enrolled_ir, resp.enrolled_rgb, user);
+    printf("flags       : dark_ir=%d race_fprintd=%d ssh_bypass=%d\n",
+           !!(resp.flags & FF_FLAG_ALLOW_DARK_IR),
+           !!(resp.flags & FF_FLAG_RACE_FPRINTD),
+           !!(resp.flags & FF_FLAG_SSH_BYPASS));
+    return resp.status == FF_RESP_OK ? 0 : 1;
+}
+
+static int cmd_enroll(const char *store_path, const char *det_model, const char *rec_model,
+                      int threads, double dark_thresh) {
+    char rgb[FF_PATH_MAX] = {0}, ir[FF_PATH_MAX] = {0};
+    if (ff_v4l2_discover(rgb, sizeof(rgb), ir, sizeof(ir)) != 0) {
+        fprintf(stderr, "No IR camera found.\n");
+        return 1;
+    }
+    struct ff_face_pipe *pipe = ff_face_pipe_open(det_model, rec_model, threads, 0);
+    if (!pipe) {
+        fprintf(stderr, "Failed to open face pipeline.\n");
+        return 1;
+    }
+    printf("Enrolling using %s | IR=%s RGB=%s\n", ff_face_pipe_rec_name(pipe), ir,
+           rgb[0] ? rgb : "(none)");
+    printf("Look at the camera and slightly turn your head for ~2-5 seconds...\n");
+
+    struct ff_cam_ring *ring = calloc(1, sizeof(*ring));
+    struct ff_frame_pair *pair = calloc(1, sizeof(*pair));
+    if (!ring || !pair) {
+        free(ring);
+        free(pair);
+        ff_face_pipe_close(pipe);
+        return 1;
+    }
+    if (ff_cam_ring_start(ring, rgb[0] ? rgb : NULL, ir, dark_thresh) != 0) {
+        free(ring);
+        free(pair);
+        ff_face_pipe_close(pipe);
+        return 1;
+    }
+
+    struct ff_template_store st;
+    memset(&st, 0, sizeof(st));
+    double t0 = ff_now_ms();
+    double deadline = t0 + 5000.0;
+    double last_cap = 0.0;
+    uint8_t crop[112 * 112 * 3];
+    float emb[FF_EMB_DIM];
+    struct ff_face_det dets[4];
+    int dim = ff_face_pipe_emb_dim(pipe);
+
+    while (ff_now_ms() < deadline && st.n_ir < 6) {
+        int rc = ff_cam_ring_pop(ring, pair, 250);
+        if (rc <= 0) continue;
+        double now = ff_now_ms();
+        if (now - last_cap < 250.0) continue;
+
+        int n = ff_detect_grey(pipe, pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline,
+                               0.75f, dets, 4);
+        if (n <= 0) continue;
+
+        ff_align_grey_112(pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline, dets[0].kps, crop);
+        int edim = ff_rec_embed_112(pipe, crop, emb);
+        if (edim <= 0) continue;
+
+        if (ff_templates_add(&st, 1, emb, edim) == 0) {
+            printf("  [+] IR sample %u (score=%.3f, ir_luma=%.1f)\n", st.n_ir, dets[0].score, pair->ir_luma);
+        }
+        if (pair->has_rgb && pair->rgb_luma >= dark_thresh && st.n_rgb < 6) {
+            int nr = ff_detect_yuyv(pipe, pair->rgb, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline,
+                                    0.75f, dets, 4);
+            if (nr > 0) {
+                ff_align_yuyv_112(pair->rgb, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline, dets[0].kps, crop);
+                if (ff_rec_embed_112(pipe, crop, emb) == edim && ff_templates_add(&st, 0, emb, edim) == 0) {
+                    printf("  [+] RGB sample %u (score=%.3f, rgb_luma=%.1f)\n", st.n_rgb, dets[0].score, pair->rgb_luma);
+                }
+            }
+        }
+        last_cap = now;
+    }
+
+    ff_cam_ring_stop(ring);
+    free(ring);
+    free(pair);
+    ff_face_pipe_close(pipe);
+
+    if (st.n_ir < 2) {
+        fprintf(stderr, "Enrollment failed: only %u IR face samples captured (dim=%d).\n", st.n_ir, dim);
+        return 1;
+    }
+    ensure_parent_dir(store_path);
+    if (ff_templates_save(store_path, &st) != 0) {
+        fprintf(stderr, "Failed to save templates to %s\n", store_path);
+        return 1;
+    }
+    printf("Saved %u IR + %u RGB templates to %s (mode 0600)\n", st.n_ir, st.n_rgb, store_path);
+    return 0;
+}
+
+static int cmd_verify(int dry_run, const char *store_path, const char *det_model, const char *rec_model,
+                      int threads, int timeout_ms, float sim_thresh, double dark_thresh) {
+    struct ff_template_store st;
+    if (!dry_run) {
+        if (ff_templates_load(store_path, &st) != 0 || st.n_ir == 0) {
+            fprintf(stderr, "No templates found at %s (run 'fastface enroll' first, or use --dry-run).\n",
+                    store_path);
+            return 1;
+        }
+    }
+
+    char rgb[FF_PATH_MAX] = {0}, ir[FF_PATH_MAX] = {0};
+    if (ff_v4l2_discover(rgb, sizeof(rgb), ir, sizeof(ir)) != 0) {
+        fprintf(stderr, "No IR camera found.\n");
+        return 1;
+    }
+
+    double t_load0 = ff_now_ms();
+    struct ff_face_pipe *pipe = ff_face_pipe_open(det_model, rec_model, threads, 0);
+    double load_ms = ff_now_ms() - t_load0;
+    if (!pipe) {
+        fprintf(stderr, "Failed to open face pipeline.\n");
+        return 1;
+    }
+    printf("Warm pipeline ready in %.1f ms | model=%s | threads=%d\n",
+           load_ms, ff_face_pipe_rec_name(pipe), threads);
+    printf("Cameras: IR=%s | RGB=%s\n", ir, rgb[0] ? rgb : "(none)");
+
+    struct ff_cam_ring *ring = calloc(1, sizeof(*ring));
+    struct ff_frame_pair *pair = calloc(1, sizeof(*pair));
+    if (!ring || !pair) {
+        free(ring);
+        free(pair);
+        ff_face_pipe_close(pipe);
+        return 1;
+    }
+
+    if (ff_cam_ring_start(ring, rgb[0] ? rgb : NULL, ir, dark_thresh) != 0) {
+        free(ring);
+        free(pair);
+        ff_face_pipe_close(pipe);
+        return 1;
+    }
+
+    double t0 = ring->t_open_start;
+    double deadline = t0 + (double)timeout_ms;
+    struct ff_liveness_ctx lctx;
+    ff_liveness_reset(&lctx);
+    struct ff_liveness_result lr;
+    memset(&lr, 0, sizeof(lr));
+
+    uint8_t crop[112 * 112 * 3];
+    float emb[FF_EMB_DIM];
+    struct ff_face_det ir_dets[4], rgb_dets[4];
+    int frames = 0;
+    int detected = 0;
+    float best_sim = -1.0f;
+    float ema_sim = -1.0f;
+    double first_det_ms = 0.0;
+    double first_emb_ms = 0.0;
+    double det_ms_sum = 0.0, emb_ms_sum = 0.0, live_ms_sum = 0.0;
+    int matched = 0;
+    int used_ir_only = 0;
+
+    while (ff_now_ms() < deadline) {
+        int rc = ff_cam_ring_pop(ring, pair, 150);
+        if (rc <= 0) continue;
+        frames++;
+
+        double td0 = ff_now_ms();
+        int nd = ff_detect_grey(pipe, pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline,
+                                0.50f, ir_dets, 4);
+        double det_ms = ff_now_ms() - td0;
+        det_ms_sum += det_ms;
+
+        if (nd <= 0) {
+            if (dry_run && frames <= 5) {
+                printf("  f=%02d t=%6.1fms mode=%-7s ir_luma=%5.1f rgb_luma=%5.1f det=%4.2fms (no face)\n",
+                       frames, ff_now_ms() - t0, pair->has_rgb ? "RGB+IR" : "IR-ONLY",
+                       pair->ir_luma, pair->rgb_luma, det_ms);
+            }
+            continue;
+        }
+        detected++;
+        if (first_det_ms == 0.0) first_det_ms = ff_now_ms() - t0;
+
+        int has_rgb_det = 0;
+        if (pair->has_rgb && pair->rgb_luma >= dark_thresh) {
+            has_rgb_det = ff_detect_yuyv(pipe, pair->rgb, pair->rgb_w, pair->rgb_h,
+                                         pair->rgb_bytesperline, 0.50f, rgb_dets, 4) > 0;
+        }
+
+        double te0 = ff_now_ms();
+        ff_align_grey_112(pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline,
+                          ir_dets[0].kps, crop);
+        int edim = ff_rec_embed_112(pipe, crop, emb);
+        double emb_ms = ff_now_ms() - te0;
+        emb_ms_sum += emb_ms;
+        if (first_emb_ms == 0.0 && edim > 0) first_emb_ms = ff_now_ms() - t0;
+
+        double tl0 = ff_now_ms();
+        ff_liveness_update(&lctx, pair->ir_ktime_ms,
+                           pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline, &ir_dets[0],
+                           pair->has_rgb,
+                           pair->has_rgb ? pair->rgb : NULL, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline,
+                           has_rgb_det ? &rgb_dets[0] : NULL,
+                           &lr);
+        double live_ms = ff_now_ms() - tl0;
+        live_ms_sum += live_ms;
+
+        float sim = -1.0f;
+        if (!dry_run && edim > 0) {
+            sim = ff_templates_best_sim(&st, 1, emb, edim);
+            if (sim > best_sim) best_sim = sim;
+            ema_sim = (ema_sim < 0.0f) ? sim : (0.5f * ema_sim + 0.5f * sim);
+        }
+
+        used_ir_only = !pair->has_rgb;
+        printf("  f=%02d t=%6.1fms %-6s face=%.2f box=(%.0f,%.0f %.0fx%.0f) det=%4.2fms emb=%4.2fms live=%4.2fms score=%.3f blink=%d sim=%.3f reason=%s\n",
+               frames, ff_now_ms() - t0, pair->has_rgb ? "RGB+IR" : "IR-ONLY",
+               ir_dets[0].score, ir_dets[0].x, ir_dets[0].y, ir_dets[0].w, ir_dets[0].h,
+               det_ms, emb_ms, live_ms, lr.live_score, lr.blink_seen, sim,
+               ff_spoof_reason_str(lr.reason));
+
+        if (dry_run && lr.ready_early_exit) {
+            matched = 1;
+            break;
+        }
+        if (!dry_run && lr.ready_early_exit && ema_sim >= sim_thresh) {
+            matched = 1;
+            break;
+        }
+    }
+
+    double total_ms = ff_now_ms() - t0;
+    printf("\n--- %s Summary ---\n", dry_run ? "Dry-Run Verify" : "Verify");
+    printf("  result      : %s\n", matched ? "MATCH/READY" : "NO_MATCH/TIMEOUT");
+    printf("  total_ms    : %.1f ms (parallel_open=%.1f ms, first_det=%.1f ms, first_emb=%.1f ms)\n",
+           total_ms, ring->t_open_done - t0, first_det_ms, first_emb_ms);
+    printf("  per-frame   : det=%.2f ms, emb=%.2f ms, live=%.2f ms\n",
+           frames ? det_ms_sum / frames : 0.0,
+           detected ? emb_ms_sum / detected : 0.0,
+           detected ? live_ms_sum / detected : 0.0);
+    printf("  frames      : total=%d detected=%d paired=%llu ir_only=%llu used_ir_only=%d\n",
+           frames, detected,
+           (unsigned long long)ring->paired_count,
+           (unsigned long long)ring->ir_only_count,
+           used_ir_only);
+    if (!dry_run) {
+        printf("  identity    : best=%.3f ema=%.3f thresh=%.3f\n", best_sim, ema_sim, sim_thresh);
+    }
+    printf("  liveness    : score=%.3f blink=%d reason=%s\n",
+           lr.live_score, lr.blink_seen, ff_spoof_reason_str(lr.reason));
+
+    ff_cam_ring_stop(ring);
+    free(ring);
+    free(pair);
+    ff_face_pipe_close(pipe);
+    return matched ? 0 : 1;
+}
+
+static void downsample_64(const uint8_t *src_bgr, uint8_t dst_gray[64 * 64]) {
+    for (int y = 0; y < 64; y++) {
+        int sy = (y * 112) / 64;
+        for (int x = 0; x < 64; x++) {
+            int sx = (x * 112) / 64;
+            const uint8_t *p = src_bgr + (sy * 112 + sx) * 3;
+            dst_gray[y * 64 + x] = (uint8_t)((p[0] + p[1] + p[2]) / 3);
+        }
+    }
+}
+
+static void write_json_escaped(FILE *f, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', f);
+            fputc((int)*p, f);
+        } else if (*p == '\n') {
+            fputs("\\n", f);
+        } else if (*p == '\r') {
+            fputs("\\r", f);
+        } else if (*p == '\t') {
+            fputs("\\t", f);
+        } else if (*p >= 0x20) {
+            fputc((int)*p, f);
+        }
+    }
+}
+
+static int cmd_record(const char *label, double seconds, const char *note, const char *out_dir,
+                      const char *det_model) {
+    char rgb[FF_PATH_MAX] = {0}, ir[FF_PATH_MAX] = {0};
+    if (ff_v4l2_discover(rgb, sizeof(rgb), ir, sizeof(ir)) != 0) {
+        fprintf(stderr, "No IR camera found.\n");
+        return 1;
+    }
+    struct ff_face_pipe *pipe = ff_face_pipe_open(det_model, default_rec_model(), 4, 0);
+    if (!pipe) return 1;
+
+    char clip_dir[512];
+    snprintf(clip_dir, sizeof(clip_dir), "%s/%s/clip_%ld", out_dir, label, (long)time(NULL));
+    char meta_path[560];
+    snprintf(meta_path, sizeof(meta_path), "%s/meta.json", clip_dir);
+    ensure_parent_dir(meta_path);
+    FILE *meta = fopen(meta_path, "w");
+    if (!meta) {
+        perror("fopen meta.json");
+        ff_face_pipe_close(pipe);
+        return 1;
+    }
+
+    struct ff_cam_ring *ring = calloc(1, sizeof(*ring));
+    struct ff_frame_pair *pair = calloc(1, sizeof(*pair));
+    if (!ring || !pair || ff_cam_ring_start(ring, rgb[0] ? rgb : NULL, ir, 20.0) != 0) {
+        fclose(meta);
+        free(ring);
+        free(pair);
+        ff_face_pipe_close(pipe);
+        return 1;
+    }
+
+    printf("Recording '%s' for %.1f s into %s%s%s ...\n", label, seconds, clip_dir,
+           note && note[0] ? " | note=" : "", note && note[0] ? note : "");
+    fputs("{\"label\":\"", meta);
+    write_json_escaped(meta, label);
+    fputs("\",\"note\":\"", meta);
+    write_json_escaped(meta, note ? note : "");
+    fputs("\",\"frames\":[\n", meta);
+
+    double t0 = ff_now_ms();
+    double deadline = t0 + seconds * 1000.0;
+    int idx = 0;
+    int n_paired = 0, n_ir_only = 0;
+    double ir_luma_sum = 0.0, rgb_luma_sum = 0.0;
+    double live_sum = 0.0;
+    int ready_frame = -1;
+    double ready_ms = 0.0;
+    int reason_counts[16] = {0};
+    struct ff_liveness_ctx lctx;
+    struct ff_liveness_result lr;
+    ff_liveness_reset(&lctx);
+    memset(&lr, 0, sizeof(lr));
+
+    struct ff_face_det dets[4], rgb_dets[4];
+    uint8_t crop[112 * 112 * 3], g64[64 * 64];
+
+    while (ff_now_ms() < deadline) {
+        if (ff_cam_ring_pop(ring, pair, 150) <= 0) continue;
+        if (ff_detect_grey(pipe, pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline,
+                           0.6f, dets, 4) <= 0) continue;
+
+        int has_rgb_det = 0;
+        if (pair->has_rgb && pair->rgb_luma >= 20.0) {
+            has_rgb_det = ff_detect_yuyv(pipe, pair->rgb, pair->rgb_w, pair->rgb_h,
+                                         pair->rgb_bytesperline, 0.5f, rgb_dets, 4) > 0;
+        }
+
+        ff_liveness_update(&lctx, pair->ir_ktime_ms,
+                           pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline, &dets[0],
+                           pair->has_rgb,
+                           pair->has_rgb ? pair->rgb : NULL, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline,
+                           has_rgb_det ? &rgb_dets[0] : NULL,
+                           &lr);
+
+        if (pair->has_rgb) {
+            n_paired++;
+            rgb_luma_sum += pair->rgb_luma;
+        } else {
+            n_ir_only++;
+        }
+        ir_luma_sum += pair->ir_luma;
+        live_sum += (double)lr.live_score;
+        if (lr.ready_early_exit && ready_frame < 0) {
+            ready_frame = idx + 1;
+            ready_ms = ff_now_ms() - t0;
+        }
+        if ((int)lr.reason >= 0 && (int)lr.reason < 16) {
+            reason_counts[(int)lr.reason]++;
+        }
+
+        char ir_file[64], rgb_file[64] = "", full[600];
+        snprintf(ir_file, sizeof(ir_file), "f_%04d_ir.raw", idx);
+        ff_align_grey_112(pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline, dets[0].kps, crop);
+        downsample_64(crop, g64);
+        snprintf(full, sizeof(full), "%s/%s", clip_dir, ir_file);
+        FILE *f = fopen(full, "wb");
+        if (f) { fwrite(g64, 1, sizeof(g64), f); fclose(f); }
+
+        if (pair->has_rgb) {
+            snprintf(rgb_file, sizeof(rgb_file), "f_%04d_rgb.raw", idx);
+            ff_align_yuyv_112(pair->rgb, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline, dets[0].kps, crop);
+            downsample_64(crop, g64);
+            snprintf(full, sizeof(full), "%s/%s", clip_dir, rgb_file);
+            f = fopen(full, "wb");
+            if (f) { fwrite(g64, 1, sizeof(g64), f); fclose(f); }
+        }
+
+        fprintf(meta,
+                "%s{\"ts_ms\":%.2f,\"has_rgb\":%d,\"ir_file\":\"%s\",\"rgb_file\":\"%s\","
+                "\"bbox\":[%.1f,%.1f,%.1f,%.1f],\"ir_luma\":%.1f,\"rgb_luma\":%.1f,"
+                "\"live_score\":%.3f,\"blink\":%d,\"ready\":%d,\"reason\":\"%s\"}\n",
+                idx ? "," : "", pair->ir_ktime_ms, pair->has_rgb, ir_file, rgb_file,
+                dets[0].x, dets[0].y, dets[0].w, dets[0].h,
+                pair->ir_luma, pair->rgb_luma, lr.live_score,
+                lr.blink_seen, lr.ready_early_exit, ff_spoof_reason_str(lr.reason));
+        idx++;
+    }
+    fprintf(meta, "]}\n");
+    fclose(meta);
+
+    ff_cam_ring_stop(ring);
+    free(ring);
+    free(pair);
+    ff_face_pipe_close(pipe);
+
+    int dom_reason = 0;
+    for (int i = 1; i < 16; i++) {
+        if (reason_counts[i] > reason_counts[dom_reason]) dom_reason = i;
+    }
+
+    printf("\n--- Record Summary ---\n");
+    printf("  clip        : %s\n", clip_dir);
+    printf("  frames      : %d (paired=%d ir_only=%d)\n", idx, n_paired, n_ir_only);
+    if (idx > 0) {
+        printf("  luma        : ir_mean=%.1f rgb_mean=%.1f\n",
+               ir_luma_sum / idx, n_paired ? rgb_luma_sum / n_paired : 0.0);
+        printf("  liveness    : final=%.3f mean=%.3f blink=%d dominant_reason=%s\n",
+               lr.live_score, live_sum / idx, lr.blink_seen,
+               ff_spoof_reason_str((enum ff_spoof_reason)dom_reason));
+        if (ready_frame > 0) {
+            printf("  early_exit  : YES at frame %d (%.1f ms)\n", ready_frame, ready_ms);
+        } else {
+            printf("  early_exit  : NO\n");
+        }
+    }
+    return idx > 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        print_usage(argv[0]);
+        return 1;
+    }
+    const char *cmd = argv[1];
+    if (strcmp(cmd, "discover") == 0) {
+        return cmd_discover();
+    }
+    if (strcmp(cmd, "status") == 0) {
+        const char *sock = FF_DEFAULT_SOCKET;
+        const char *user = getenv("USER");
+        if (!user) user = "root";
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) sock = argv[++i];
+            else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc) user = argv[++i];
+        }
+        return cmd_status(sock, user);
+    }
+
+    char store_buf[512];
+    const char *store = default_store_path(store_buf, sizeof(store_buf));
+    const char *det_model = FF_DEFAULT_DET_MODEL;
+    const char *rec_model = default_rec_model();
+    int threads = 4;
+    int timeout_ms = 2500;
+    float sim_thresh = 0.42f;
+    double dark_thresh = 20.0;
+    int dry_run = 0;
+    const char *out_dir = "data";
+
+    if (strcmp(cmd, "enroll") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--store") == 0 && i + 1 < argc) store = argv[++i];
+            else if (strcmp(argv[i], "--det-model") == 0 && i + 1 < argc) det_model = argv[++i];
+            else if (strcmp(argv[i], "--rec-model") == 0 && i + 1 < argc) rec_model = argv[++i];
+            else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--dark-thresh") == 0 && i + 1 < argc) dark_thresh = atof(argv[++i]);
+        }
+        return cmd_enroll(store, det_model, rec_model, threads, dark_thresh);
+    }
+    if (strcmp(cmd, "verify") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--dry-run") == 0) dry_run = 1;
+            else if (strcmp(argv[i], "--store") == 0 && i + 1 < argc) store = argv[++i];
+            else if (strcmp(argv[i], "--det-model") == 0 && i + 1 < argc) det_model = argv[++i];
+            else if (strcmp(argv[i], "--rec-model") == 0 && i + 1 < argc) rec_model = argv[++i];
+            else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) timeout_ms = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--sim-thresh") == 0 && i + 1 < argc) sim_thresh = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--dark-thresh") == 0 && i + 1 < argc) dark_thresh = atof(argv[++i]);
+        }
+        return cmd_verify(dry_run, store, det_model, rec_model, threads, timeout_ms, sim_thresh, dark_thresh);
+    }
+    if (strcmp(cmd, "record") == 0 && argc >= 4) {
+        const char *label = argv[2];
+        double secs = atof(argv[3]);
+        const char *note = "";
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) out_dir = argv[++i];
+            else if (strcmp(argv[i], "--det-model") == 0 && i + 1 < argc) det_model = argv[++i];
+            else if (strcmp(argv[i], "--note") == 0 && i + 1 < argc) note = argv[++i];
+        }
+        return cmd_record(label, secs > 0.2 ? secs : 2.0, note, out_dir, det_model);
+    }
+
+    print_usage(argv[0]);
+    return 1;
+}

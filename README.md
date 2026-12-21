@@ -12,15 +12,22 @@ Built from scratch in C for:
 ## Hardware baseline (measured)
 - Host: 13th Gen Intel Core i7-1370P (14c/20t), Iris Xe (`/dev/dri/renderD128`)
 - RGB: `/dev/video1` (`640x480 @ 30fps`, `YUYV`/`MJPG`)
-- IR: `/dev/video3` (`640x360 @ 15fps`, `GREY`)
+- IR: `/dev/video3` (`640x360 @ 30fps`, `GREY`)
 - Previous `irlume 0.16.0` baseline: `3.365 s` (successful match), `~35 s` (`deadline-expired` on first attempt)
 
-## Build (inside `fedora-toolbox-44`)
+## Build
 ```sh
-toolbox run -c fedora-toolbox-44 make
+make
 ```
 
-## Run Phase 1 camera benchmark
+## Benchmarks
 ```sh
-toolbox run -c fedora-toolbox-44 ./build/cam_bench
+# Phase 1: V4L2 dual-camera streaming & sync benchmark
+./build/cam_bench 1500
+
+# Phase 2: ONNX Runtime model latency sweep (1/2/4/6 threads)
+./build/ort_bench
+
+# Phase 2: Parallel camera open + paired ring buffer + live ORT pipeline
+./build/ort_bench --live
 ```

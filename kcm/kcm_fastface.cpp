@@ -1,0 +1,536 @@
+#include "kcm_fastface.h"
+
+#include <KLocalizedString>
+#include <KPluginFactory>
+
+#include <QTimer>
+
+#include <algorithm>
+#include <cstring>
+#include <pwd.h>
+#include <unistd.h>
+
+#include "../src/proto.h"
+
+K_PLUGIN_CLASS_WITH_JSON(FastfaceKcm, "kcm_fastface.json")
+
+namespace
+{
+constexpr uint32_t kDefaultVerifyTimeoutMs = 5000;
+constexpr uint32_t kDefaultEnrollTimeoutMs = 15000;
+constexpr int kQuickSocketTimeoutMs = 5000;
+constexpr int kVerifySocketTimeoutMs = 10000;
+constexpr int kEnrollSocketTimeoutMs = 20000;
+}
+
+FastfaceKcm::FastfaceKcm(QObject *parent, const KPluginMetaData &metaData)
+    : KQuickConfigModule(parent, metaData)
+    , m_currentUser(detectCurrentUser())
+    , m_socket(new QLocalSocket(this))
+    , m_timeoutTimer(new QTimer(this))
+{
+    /* Settings toggle directly on the live daemon; no Apply/Save bar needed. */
+    setButtons(KQuickConfigModule::NoAdditionalButton);
+
+    m_timeoutTimer->setSingleShot(true);
+
+    connect(m_socket, &QLocalSocket::connected,
+            this, &FastfaceKcm::onSocketConnected);
+    connect(m_socket, &QLocalSocket::readyRead,
+            this, &FastfaceKcm::onSocketReadyRead);
+    connect(m_socket, &QLocalSocket::disconnected,
+            this, &FastfaceKcm::onSocketDisconnected);
+    connect(m_socket, &QLocalSocket::errorOccurred,
+            this, &FastfaceKcm::onSocketError);
+    connect(m_timeoutTimer, &QTimer::timeout,
+            this, &FastfaceKcm::onRequestTimeout);
+
+    QTimer::singleShot(0, this, &FastfaceKcm::refreshStatus);
+}
+
+FastfaceKcm::~FastfaceKcm()
+{
+    m_timeoutTimer->stop();
+    if (m_socket->state() != QLocalSocket::UnconnectedState) {
+        m_socket->abort();
+    }
+    if (m_cancelSocket) {
+        m_cancelSocket->abort();
+    }
+}
+
+QString FastfaceKcm::socketPath() const
+{
+    return m_socketPath;
+}
+
+void FastfaceKcm::setSocketPath(const QString &path)
+{
+    const QString trimmed = path.trimmed().isEmpty()
+        ? QStringLiteral(FF_DEFAULT_SOCKET)
+        : path.trimmed();
+    if (m_socketPath == trimmed) {
+        return;
+    }
+    m_socketPath = trimmed;
+    Q_EMIT socketPathChanged();
+    refreshStatus();
+}
+
+QString FastfaceKcm::currentUser() const
+{
+    return m_currentUser;
+}
+
+bool FastfaceKcm::connected() const
+{
+    return m_connected;
+}
+
+bool FastfaceKcm::busy() const
+{
+    return m_busy;
+}
+
+quint32 FastfaceKcm::enrolledIr() const
+{
+    return m_enrolledIr;
+}
+
+quint32 FastfaceKcm::enrolledRgb() const
+{
+    return m_enrolledRgb;
+}
+
+QString FastfaceKcm::irPath() const
+{
+    return m_irPath;
+}
+
+QString FastfaceKcm::rgbPath() const
+{
+    return m_rgbPath;
+}
+
+QString FastfaceKcm::modelName() const
+{
+    return m_modelName;
+}
+
+QString FastfaceKcm::lastMessage() const
+{
+    return m_lastMessage;
+}
+
+int FastfaceKcm::lastStatus() const
+{
+    return m_lastStatus;
+}
+
+bool FastfaceKcm::hasResult() const
+{
+    return m_hasResult;
+}
+
+quint32 FastfaceKcm::lastLatencyMs() const
+{
+    return m_lastLatencyMs;
+}
+
+double FastfaceKcm::lastIdentityScore() const
+{
+    return m_lastIdentityScore;
+}
+
+double FastfaceKcm::lastLiveScore() const
+{
+    return m_lastLiveScore;
+}
+
+bool FastfaceKcm::lastBlinkSeen() const
+{
+    return m_lastBlinkSeen;
+}
+
+bool FastfaceKcm::lastUsedIrOnly() const
+{
+    return m_lastUsedIrOnly;
+}
+
+bool FastfaceKcm::allowDarkIr() const
+{
+    return m_allowDarkIr;
+}
+
+bool FastfaceKcm::raceFprintd() const
+{
+    return m_raceFprintd;
+}
+
+bool FastfaceKcm::sshBypass() const
+{
+    return m_sshBypass;
+}
+
+void FastfaceKcm::refreshStatus()
+{
+    sendRequest(FF_REQ_STATUS, m_activeFlags, 0, kQuickSocketTimeoutMs);
+}
+
+void FastfaceKcm::enroll()
+{
+    sendRequest(FF_REQ_ENROLL, m_activeFlags, kDefaultEnrollTimeoutMs, kEnrollSocketTimeoutMs);
+}
+
+void FastfaceKcm::testVerify()
+{
+    sendRequest(FF_REQ_VERIFY, m_activeFlags | FF_FLAG_DRY_RUN, kDefaultVerifyTimeoutMs, kVerifySocketTimeoutMs);
+}
+
+void FastfaceKcm::deleteTemplates()
+{
+    sendRequest(FF_REQ_DELETE, m_activeFlags, 0, kQuickSocketTimeoutMs);
+}
+
+void FastfaceKcm::cancelOperation()
+{
+    if (!m_busy || m_cancelSocket) {
+        return;
+    }
+
+    auto *cancelSock = new QLocalSocket(this);
+    m_cancelSocket = cancelSock;
+
+    connect(cancelSock, &QLocalSocket::connected, cancelSock, [this, cancelSock]() {
+        struct ff_request req{};
+        req.magic = FF_PROTO_MAGIC;
+        req.version = FF_PROTO_VERSION;
+        req.type = static_cast<uint16_t>(FF_REQ_CANCEL);
+        req.flags = 0;
+        req.timeout_ms = 0;
+
+        const QByteArray userBytes = m_currentUser.toUtf8();
+        const std::size_t copyLen = static_cast<std::size_t>(
+            std::min<qsizetype>(userBytes.size(), FF_USER_MAX - 1));
+        if (copyLen > 0) {
+            std::memcpy(req.user, userBytes.constData(), copyLen);
+        }
+
+        cancelSock->write(reinterpret_cast<const char *>(&req), static_cast<qint64>(sizeof(req)));
+        cancelSock->flush();
+        cancelSock->disconnectFromServer();
+    });
+    connect(cancelSock, &QLocalSocket::disconnected, cancelSock, &QObject::deleteLater);
+    connect(cancelSock, &QLocalSocket::errorOccurred, cancelSock, [cancelSock](QLocalSocket::LocalSocketError) {
+        cancelSock->deleteLater();
+    });
+
+    cancelSock->connectToServer(m_socketPath, QIODevice::ReadWrite);
+}
+
+void FastfaceKcm::setOption(quint32 flag, bool enabled)
+{
+    const uint32_t allowedMask = FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS;
+    if ((flag & ~allowedMask) != 0 || flag == 0) {
+        return;
+    }
+
+    uint32_t nextFlags = m_activeFlags;
+    if (enabled) {
+        nextFlags |= flag;
+    } else {
+        nextFlags &= ~flag;
+    }
+
+    sendRequest(FF_REQ_CONFIG, nextFlags, 0, kQuickSocketTimeoutMs);
+}
+
+void FastfaceKcm::sendRequest(enum ff_req_type type, uint32_t flags, uint32_t timeoutMs, int socketTimeoutMs)
+{
+    if (m_busy) {
+        return;
+    }
+
+    std::memset(&m_pendingReq, 0, sizeof(m_pendingReq));
+    m_pendingReq.magic = FF_PROTO_MAGIC;
+    m_pendingReq.version = FF_PROTO_VERSION;
+    m_pendingReq.type = static_cast<uint16_t>(type);
+    m_pendingReq.flags = flags;
+    m_pendingReq.timeout_ms = timeoutMs;
+
+    const QByteArray userBytes = m_currentUser.toUtf8();
+    const std::size_t copyLen = static_cast<std::size_t>(
+        std::min<qsizetype>(userBytes.size(), FF_USER_MAX - 1));
+    if (copyLen > 0) {
+        std::memcpy(m_pendingReq.user, userBytes.constData(), copyLen);
+    }
+
+    m_pendingType = type;
+    m_readBuf.clear();
+    setBusy(true);
+
+    if (m_socket->state() != QLocalSocket::UnconnectedState) {
+        m_socket->abort();
+    }
+
+    m_timeoutTimer->start(socketTimeoutMs);
+    m_socket->connectToServer(m_socketPath, QIODevice::ReadWrite);
+}
+
+void FastfaceKcm::onSocketConnected()
+{
+    const qint64 bytesWritten = m_socket->write(
+        reinterpret_cast<const char *>(&m_pendingReq),
+        static_cast<qint64>(sizeof(m_pendingReq)));
+    if (bytesWritten != static_cast<qint64>(sizeof(m_pendingReq))) {
+        setErrorMessage(i18n("Failed to send request to fastfaced."));
+        finishRequest();
+        return;
+    }
+    m_socket->flush();
+}
+
+void FastfaceKcm::onSocketReadyRead()
+{
+    m_readBuf.append(m_socket->readAll());
+    if (m_readBuf.size() < static_cast<qsizetype>(sizeof(struct ff_response))) {
+        return;
+    }
+
+    struct ff_response resp{};
+    std::memcpy(&resp, m_readBuf.constData(), sizeof(resp));
+    m_readBuf.remove(0, static_cast<qsizetype>(sizeof(resp)));
+
+    handleResponse(resp);
+    finishRequest();
+}
+
+void FastfaceKcm::onSocketDisconnected()
+{
+    if (!m_busy) {
+        return;
+    }
+
+    if (m_readBuf.size() >= static_cast<qsizetype>(sizeof(struct ff_response))) {
+        struct ff_response resp{};
+        std::memcpy(&resp, m_readBuf.constData(), sizeof(resp));
+        m_readBuf.clear();
+        handleResponse(resp);
+    } else {
+        setConnected(false);
+        setErrorMessage(i18n("Connection to fastfaced closed before a response was received."));
+    }
+    finishRequest();
+}
+
+void FastfaceKcm::onSocketError(QLocalSocket::LocalSocketError socketError)
+{
+    if (!m_busy) {
+        return;
+    }
+
+    setConnected(false);
+    switch (socketError) {
+    case QLocalSocket::ServerNotFoundError:
+        setErrorMessage(i18n("fastfaced daemon is not running (socket %1 not found).", m_socketPath));
+        break;
+    case QLocalSocket::ConnectionRefusedError:
+        setErrorMessage(i18n("fastfaced refused the connection at %1.", m_socketPath));
+        break;
+    case QLocalSocket::SocketAccessError:
+        setErrorMessage(i18n("Permission denied accessing %1.", m_socketPath),
+                        static_cast<int>(FF_RESP_DENIED));
+        break;
+    case QLocalSocket::PeerClosedError:
+        if (m_readBuf.size() >= static_cast<qsizetype>(sizeof(struct ff_response))) {
+            struct ff_response resp{};
+            std::memcpy(&resp, m_readBuf.constData(), sizeof(resp));
+            m_readBuf.clear();
+            handleResponse(resp);
+            finishRequest();
+            return;
+        }
+        setErrorMessage(i18n("fastfaced closed the connection unexpectedly."));
+        break;
+    default:
+        setErrorMessage(i18n("Socket error communicating with fastfaced: %1", m_socket->errorString()));
+        break;
+    }
+    finishRequest();
+}
+
+void FastfaceKcm::onRequestTimeout()
+{
+    if (!m_busy) {
+        return;
+    }
+    setErrorMessage(i18n("Timed out waiting for a response from fastfaced."),
+                    static_cast<int>(FF_RESP_TIMEOUT));
+    finishRequest();
+}
+
+void FastfaceKcm::handleResponse(const struct ff_response &resp)
+{
+    if (resp.magic != FF_PROTO_MAGIC || resp.version != FF_PROTO_VERSION) {
+        setConnected(false);
+        setErrorMessage(i18n("Protocol mismatch with fastfaced (expected version %1).", FF_PROTO_VERSION));
+        return;
+    }
+
+    setConnected(true);
+
+    const QString nextIrPath = decodeFixedString(resp.ir_path, sizeof(resp.ir_path));
+    const QString nextRgbPath = decodeFixedString(resp.rgb_path, sizeof(resp.rgb_path));
+    const QString nextModelName = decodeFixedString(resp.model_name, sizeof(resp.model_name));
+
+    const bool statusChangedNow =
+        m_enrolledIr != resp.enrolled_ir ||
+        m_enrolledRgb != resp.enrolled_rgb ||
+        m_irPath != nextIrPath ||
+        m_rgbPath != nextRgbPath ||
+        m_modelName != nextModelName;
+
+    m_enrolledIr = resp.enrolled_ir;
+    m_enrolledRgb = resp.enrolled_rgb;
+    m_irPath = nextIrPath;
+    m_rgbPath = nextRgbPath;
+    m_modelName = nextModelName;
+
+    if (statusChangedNow) {
+        Q_EMIT statusChanged();
+    }
+
+    const bool nextDarkIr = (resp.flags & FF_FLAG_ALLOW_DARK_IR) != 0;
+    const bool nextRaceFprintd = (resp.flags & FF_FLAG_RACE_FPRINTD) != 0;
+    const bool nextSshBypass = (resp.flags & FF_FLAG_SSH_BYPASS) != 0;
+    const bool optsChanged =
+        m_activeFlags != resp.flags ||
+        m_allowDarkIr != nextDarkIr ||
+        m_raceFprintd != nextRaceFprintd ||
+        m_sshBypass != nextSshBypass;
+
+    m_activeFlags = resp.flags;
+    m_allowDarkIr = nextDarkIr;
+    m_raceFprintd = nextRaceFprintd;
+    m_sshBypass = nextSshBypass;
+
+    if (optsChanged) {
+        Q_EMIT optionsChanged();
+    }
+
+    const QString daemonMsg = decodeFixedString(resp.message, sizeof(resp.message));
+    m_lastStatus = static_cast<int>(resp.status);
+
+    if (m_pendingType == FF_REQ_VERIFY || m_pendingType == FF_REQ_ENROLL) {
+        m_hasResult = true;
+        m_lastLatencyMs = resp.latency_ms;
+        m_lastIdentityScore = static_cast<double>(resp.identity_score);
+        m_lastLiveScore = static_cast<double>(resp.live_score);
+        m_lastBlinkSeen = (resp.blink_seen != 0);
+        m_lastUsedIrOnly = (resp.used_ir_only != 0);
+        m_lastMessage = daemonMsg.isEmpty() ? statusSummary(resp.status) : daemonMsg;
+    } else if (m_pendingType == FF_REQ_DELETE) {
+        m_hasResult = false;
+        m_lastLatencyMs = 0;
+        m_lastIdentityScore = 0.0;
+        m_lastLiveScore = 0.0;
+        m_lastBlinkSeen = false;
+        m_lastUsedIrOnly = false;
+        m_lastMessage = daemonMsg.isEmpty()
+            ? (resp.status == FF_RESP_OK ? i18n("Face templates deleted.") : statusSummary(resp.status))
+            : daemonMsg;
+    } else if (m_pendingType == FF_REQ_CONFIG) {
+        if (!daemonMsg.isEmpty() || resp.status != FF_RESP_OK) {
+            m_lastMessage = daemonMsg.isEmpty() ? statusSummary(resp.status) : daemonMsg;
+        }
+    } else if (m_pendingType == FF_REQ_STATUS && !daemonMsg.isEmpty()) {
+        m_lastMessage = daemonMsg;
+    }
+
+    Q_EMIT resultChanged();
+}
+
+void FastfaceKcm::finishRequest()
+{
+    m_timeoutTimer->stop();
+    /* Clear busy before abort() so re-entrant disconnected/errorOccurred
+     * callbacks do not overwrite the already-recorded result or error. */
+    setBusy(false);
+    if (m_socket->state() != QLocalSocket::UnconnectedState) {
+        m_socket->abort();
+    }
+}
+
+void FastfaceKcm::setConnected(bool value)
+{
+    if (m_connected == value) {
+        return;
+    }
+    m_connected = value;
+    Q_EMIT connectedChanged();
+}
+
+void FastfaceKcm::setBusy(bool value)
+{
+    if (m_busy == value) {
+        return;
+    }
+    m_busy = value;
+    Q_EMIT busyChanged();
+}
+
+void FastfaceKcm::setErrorMessage(const QString &message, int statusCode)
+{
+    m_lastMessage = message;
+    m_lastStatus = statusCode;
+    Q_EMIT resultChanged();
+}
+
+QString FastfaceKcm::statusSummary(uint16_t status)
+{
+    switch (status) {
+    case FF_RESP_OK:
+        return i18n("Operation succeeded.");
+    case FF_RESP_NO_MATCH:
+        return i18n("Face did not match the enrolled template.");
+    case FF_RESP_SPOOF:
+        return i18n("Liveness check failed (possible spoof detected).");
+    case FF_RESP_NO_FACE:
+        return i18n("No face detected in front of the camera.");
+    case FF_RESP_NOT_ENROLLED:
+        return i18n("No face templates are enrolled for this user.");
+    case FF_RESP_TIMEOUT:
+        return i18n("Verification timed out.");
+    case FF_RESP_BUSY:
+        return i18n("Daemon is busy with another authentication request.");
+    case FF_RESP_DENIED:
+        return i18n("Request denied by fastfaced.");
+    case FF_RESP_CANCELLED:
+        return i18n("Operation cancelled.");
+    case FF_RESP_ERROR:
+    default:
+        return i18n("Daemon reported an error.");
+    }
+}
+
+QString FastfaceKcm::decodeFixedString(const char *buf, std::size_t maxLen)
+{
+    const std::size_t len = strnlen(buf, maxLen);
+    return QString::fromUtf8(buf, static_cast<qsizetype>(len));
+}
+
+QString FastfaceKcm::detectCurrentUser()
+{
+    const QByteArray envUser = qgetenv("USER");
+    if (!envUser.isEmpty()) {
+        return QString::fromLocal8Bit(envUser);
+    }
+    if (const struct passwd *pw = getpwuid(getuid())) {
+        if (pw->pw_name != nullptr) {
+            return QString::fromLocal8Bit(pw->pw_name);
+        }
+    }
+    return QStringLiteral("unknown");
+}
+
+#include "kcm_fastface.moc"

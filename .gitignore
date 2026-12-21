@@ -1,4 +1,11 @@
 build/
+models/
+data/
+*.o
+*.so
+*.fftpl
+*.pyc
+__pycache__/
 *.o
 *.so
 *.onnx

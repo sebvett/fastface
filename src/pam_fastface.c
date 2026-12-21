@@ -1,0 +1,438 @@
+#define _GNU_SOURCE
+
+#include "proto.h"
+
+#if defined(__has_include) && __has_include(<security/pam_modules.h>)
+#include <security/pam_modules.h>
+#else
+#include "pam_abi.h"
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <syslog.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#define FF_PAM_DEFAULT_TIMEOUT_MS 2500
+#define FF_PAM_MIN_TIMEOUT_MS     100
+#define FF_PAM_MAX_TIMEOUT_MS     5000
+#define FF_FPRINTD_VERIFY_PATH    "/usr/bin/fprintd-verify"
+
+struct ff_pam_opts {
+    const char *socket_path;
+    int         timeout_ms;
+    int         race_fprintd;
+    int         no_ssh_bypass;
+    int         debug;
+    int         kwallet_hook;
+};
+
+enum ff_sock_state {
+    FF_SOCK_DONE = 0,
+    FF_SOCK_CONNECTING,
+    FF_SOCK_WRITING,
+    FF_SOCK_READING,
+};
+
+static double pam_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static void pam_dbg(const struct ff_pam_opts *opts, const char *fmt, ...) {
+    if (!opts->debug) return;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    syslog(LOG_AUTHPRIV | LOG_DEBUG, "pam_fastface: %s", buf);
+}
+
+static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
+    memset(opts, 0, sizeof(*opts));
+    opts->socket_path = FF_DEFAULT_SOCKET;
+    opts->timeout_ms = FF_PAM_DEFAULT_TIMEOUT_MS;
+
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!a) continue;
+        if (strncmp(a, "socket=", 7) == 0 && a[7] != '\0') {
+            opts->socket_path = a + 7;
+        } else if (strncmp(a, "timeout=", 8) == 0) {
+            int val = atoi(a + 8);
+            if (val < FF_PAM_MIN_TIMEOUT_MS) val = FF_PAM_MIN_TIMEOUT_MS;
+            if (val > FF_PAM_MAX_TIMEOUT_MS) val = FF_PAM_MAX_TIMEOUT_MS;
+            opts->timeout_ms = val;
+        } else if (strcmp(a, "race_fprintd") == 0) {
+            opts->race_fprintd = 1;
+        } else if (strcmp(a, "no_ssh_bypass") == 0) {
+            opts->no_ssh_bypass = 1;
+        } else if (strcmp(a, "debug") == 0) {
+            opts->debug = 1;
+        } else if (strcmp(a, "kwallet_hook") == 0) {
+            opts->kwallet_hook = 1;
+        }
+    }
+}
+
+static int env_nonempty(const char *name) {
+    const char *v = getenv(name);
+    return (v != NULL && v[0] != '\0');
+}
+
+static int is_remote_or_ssh(pam_handle_t *pamh, const struct ff_pam_opts *opts) {
+    const void *item = NULL;
+    if (pam_get_item(pamh, PAM_RHOST, &item) == PAM_SUCCESS &&
+        item != NULL && ((const char *)item)[0] != '\0') {
+        pam_dbg(opts, "bypassing: PAM_RHOST=%s", (const char *)item);
+        return 1;
+    }
+    if (env_nonempty("SSH_CONNECTION") || env_nonempty("SSH_TTY") || env_nonempty("SSH_CLIENT")) {
+        pam_dbg(opts, "bypassing: SSH environment detected");
+        return 1;
+    }
+    item = NULL;
+    if (pam_get_item(pamh, PAM_TTY, &item) == PAM_SUCCESS && item != NULL &&
+        strncmp((const char *)item, "ssh", 3) == 0) {
+        pam_dbg(opts, "bypassing: PAM_TTY=%s", (const char *)item);
+        return 1;
+    }
+    return 0;
+}
+
+static int open_daemon_sock_nb(const char *path, enum ff_sock_state *state_out) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (!path || strlen(path) >= sizeof(addr.sun_path)) {
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) {
+        *state_out = FF_SOCK_WRITING;
+        return fd;
+    }
+    if (errno == EINPROGRESS) {
+        *state_out = FF_SOCK_CONNECTING;
+        return fd;
+    }
+    close(fd);
+    return -1;
+}
+
+static int open_pidfd(pid_t pid) {
+#ifdef SYS_pidfd_open
+    long fd = syscall(SYS_pidfd_open, pid, 0);
+    if (fd >= 0) return (int)fd;
+#else
+    (void)pid;
+#endif
+    return -1;
+}
+
+static pid_t spawn_fprintd(const char *user) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        char *const argv[] = {
+            "fprintd-verify",
+            (char *)user,
+            NULL
+        };
+        execve(FF_FPRINTD_VERIFY_PATH, argv, environ);
+        _exit(127);
+    }
+    /* Best effort to ensure process group exists before any kill(-pid, ...). */
+    (void)setpgid(pid, pid);
+    return pid;
+}
+
+static void kill_and_reap_fprintd(pid_t *pid, int *pidfd) {
+    if (*pid > 0) {
+        (void)kill(-(*pid), SIGKILL);
+        int st = 0;
+        while (waitpid(*pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        *pid = -1;
+    }
+    if (*pidfd >= 0) {
+        close(*pidfd);
+        *pidfd = -1;
+    }
+}
+
+static int reap_fprintd_nonblock(pid_t *pid, int *pidfd, int *exit_ok) {
+    *exit_ok = 0;
+    if (*pid <= 0) return 0;
+
+    int st = 0;
+    pid_t r = waitpid(*pid, &st, WNOHANG);
+    if (r == 0) return 0; /* Still running */
+    if (r > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        *exit_ok = 1;
+    }
+    *pid = -1;
+    if (*pidfd >= 0) {
+        close(*pidfd);
+        *pidfd = -1;
+    }
+    return 1; /* Finished */
+}
+
+static void maybe_apply_kwallet_hook(pam_handle_t *pamh, const struct ff_pam_opts *opts) {
+    if (!opts->kwallet_hook) return;
+    /*
+     * Phase 5 hook (placeholder):
+     * When TPM-sealed keyring/KWallet secret unsealing is wired into fastfaced,
+     * retrieve the unsealed token here (guarded by FF_FLAG_REQUEST_TOKEN and
+     * root/same-UID SO_PEERCRED), set it via:
+     *
+     *   pam_set_item(pamh, PAM_AUTHTOK, secret);
+     *
+     * and wipe the local buffer immediately afterward.
+     */
+    (void)pamh;
+    pam_dbg(opts, "kwallet_hook enabled (Phase 5 TPM unseal not yet active)");
+}
+
+int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv) {
+    (void)flags;
+
+    struct ff_pam_opts opts;
+    parse_opts(argc, argv, &opts);
+
+    if (!opts.no_ssh_bypass && is_remote_or_ssh(pamh, &opts)) {
+        return PAM_IGNORE;
+    }
+
+    const char *user = NULL;
+    if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user || user[0] == '\0') {
+        pam_dbg(&opts, "failed to get PAM user");
+        return PAM_IGNORE;
+    }
+    if (strlen(user) >= FF_USER_MAX) {
+        pam_dbg(&opts, "username too long");
+        return PAM_IGNORE;
+    }
+
+    struct ff_request req;
+    memset(&req, 0, sizeof(req));
+    req.magic = FF_PROTO_MAGIC;
+    req.version = FF_PROTO_VERSION;
+    req.type = FF_REQ_VERIFY;
+    req.flags = (opts.race_fprintd ? FF_FLAG_RACE_FPRINTD : 0u) |
+                (opts.no_ssh_bypass ? 0u : FF_FLAG_SSH_BYPASS) |
+                (opts.kwallet_hook ? FF_FLAG_REQUEST_TOKEN : 0u);
+    req.timeout_ms = (uint32_t)opts.timeout_ms;
+    memcpy(req.user, user, strlen(user) + 1);
+
+    enum ff_sock_state sock_state = FF_SOCK_DONE;
+    int sock_fd = open_daemon_sock_nb(opts.socket_path, &sock_state);
+    if (sock_fd < 0) {
+        pam_dbg(&opts, "cannot connect to %s: %s", opts.socket_path, strerror(errno));
+    }
+
+    pid_t fprint_pid = -1;
+    int fprint_pidfd = -1;
+    if (opts.race_fprintd) {
+        fprint_pid = spawn_fprintd(user);
+        if (fprint_pid > 0) {
+            fprint_pidfd = open_pidfd(fprint_pid);
+            pam_dbg(&opts, "racing fprintd-verify pid=%ld pidfd=%d",
+                    (long)fprint_pid, fprint_pidfd);
+        } else {
+            pam_dbg(&opts, "failed to fork fprintd-verify: %s", strerror(errno));
+        }
+    }
+
+    if (sock_fd < 0 && fprint_pid <= 0) {
+        return PAM_IGNORE;
+    }
+
+    struct ff_response resp;
+    memset(&resp, 0, sizeof(resp));
+    size_t req_off = 0;
+    size_t resp_off = 0;
+
+    /* Allow slight grace period over daemon deadline for clean response delivery. */
+    double deadline = pam_now_ms() + (double)opts.timeout_ms + 500.0;
+    int pam_rc = PAM_IGNORE;
+
+    while (sock_fd >= 0 || fprint_pid > 0) {
+        double now = pam_now_ms();
+        if (now >= deadline) {
+            pam_dbg(&opts, "authentication deadline reached");
+            break;
+        }
+
+        int wait_ms = (int)(deadline - now);
+        if (fprint_pid > 0 && fprint_pidfd < 0 && wait_ms > 50) {
+            wait_ms = 50; /* Fallback polling interval if pidfd_open is unavailable. */
+        }
+
+        struct pollfd fds[2];
+        int nfds = 0;
+        int sock_idx = -1;
+        int pid_idx = -1;
+
+        if (sock_fd >= 0) {
+            sock_idx = nfds;
+            fds[nfds].fd = sock_fd;
+            fds[nfds].events = (sock_state == FF_SOCK_READING) ? POLLIN : POLLOUT;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (fprint_pid > 0 && fprint_pidfd >= 0) {
+            pid_idx = nfds;
+            fds[nfds].fd = fprint_pidfd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int pr = poll(fds, (nfds_t)nfds, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            pam_dbg(&opts, "poll error: %s", strerror(errno));
+            break;
+        }
+
+        /* Handle fastfaced Unix socket progress. */
+        if (sock_idx >= 0 && fds[sock_idx].revents != 0) {
+            short re = fds[sock_idx].revents;
+            if (sock_state == FF_SOCK_CONNECTING) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if ((re & (POLLERR | POLLHUP)) ||
+                    getsockopt(sock_fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 ||
+                    so_err != 0) {
+                    pam_dbg(&opts, "async connect failed: %d", so_err);
+                    close(sock_fd);
+                    sock_fd = -1;
+                    sock_state = FF_SOCK_DONE;
+                } else {
+                    sock_state = FF_SOCK_WRITING;
+                }
+            }
+
+            if (sock_fd >= 0 && sock_state == FF_SOCK_WRITING) {
+                const uint8_t *p = (const uint8_t *)&req;
+                while (req_off < sizeof(req)) {
+                    ssize_t w = write(sock_fd, p + req_off, sizeof(req) - req_off);
+                    if (w > 0) {
+                        req_off += (size_t)w;
+                    } else if (w < 0 && errno == EINTR) {
+                        continue;
+                    } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        break;
+                    } else {
+                        pam_dbg(&opts, "socket write failed: %s", strerror(errno));
+                        close(sock_fd);
+                        sock_fd = -1;
+                        sock_state = FF_SOCK_DONE;
+                        break;
+                    }
+                }
+                if (sock_fd >= 0 && req_off == sizeof(req)) {
+                    sock_state = FF_SOCK_READING;
+                }
+            }
+
+            if (sock_fd >= 0 && sock_state == FF_SOCK_READING &&
+                (re & (POLLIN | POLLHUP | POLLERR))) {
+                uint8_t *p = (uint8_t *)&resp;
+                while (resp_off < sizeof(resp)) {
+                    ssize_t r = read(sock_fd, p + resp_off, sizeof(resp) - resp_off);
+                    if (r > 0) {
+                        resp_off += (size_t)r;
+                    } else if (r < 0 && errno == EINTR) {
+                        continue;
+                    } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        break;
+                    } else {
+                        close(sock_fd);
+                        sock_fd = -1;
+                        sock_state = FF_SOCK_DONE;
+                        break;
+                    }
+                }
+                if (sock_fd >= 0 && resp_off == sizeof(resp)) {
+                    close(sock_fd);
+                    sock_fd = -1;
+                    sock_state = FF_SOCK_DONE;
+
+                    if (resp.magic == FF_PROTO_MAGIC &&
+                        resp.version == FF_PROTO_VERSION &&
+                        resp.status == FF_RESP_OK) {
+                        pam_dbg(&opts, "face match won (%ums sim=%.3f live=%.3f)",
+                                resp.latency_ms, resp.identity_score, resp.live_score);
+                        kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
+                        maybe_apply_kwallet_hook(pamh, &opts);
+                        return PAM_SUCCESS;
+                    }
+                    pam_dbg(&opts, "face verification failed status=%u msg=%s",
+                            resp.status, resp.message);
+                }
+            }
+        }
+
+        /* Handle fprintd-verify completion (via pidfd or fallback poll). */
+        if (fprint_pid > 0 && (pid_idx < 0 || (fds[pid_idx].revents & (POLLIN | POLLHUP | POLLERR)))) {
+            int fprint_ok = 0;
+            if (reap_fprintd_nonblock(&fprint_pid, &fprint_pidfd, &fprint_ok)) {
+                if (fprint_ok) {
+                    pam_dbg(&opts, "fprintd-verify won race");
+                    if (sock_fd >= 0) {
+                        close(sock_fd);
+                        sock_fd = -1;
+                    }
+                    maybe_apply_kwallet_hook(pamh, &opts);
+                    return PAM_SUCCESS;
+                }
+                pam_dbg(&opts, "fprintd-verify exited without match");
+            }
+        }
+    }
+
+    if (sock_fd >= 0) close(sock_fd);
+    kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
+    return pam_rc;
+}
+
+int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv) {
+    (void)pamh;
+    (void)flags;
+    (void)argc;
+    (void)argv;
+    return PAM_SUCCESS;
+}
