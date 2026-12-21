@@ -330,20 +330,17 @@ static const char *get_pam_service(pam_handle_t *pamh) {
     return "auth";
 }
 
-static void maybe_apply_kwallet_hook(pam_handle_t *pamh, const struct ff_pam_opts *opts) {
-    if (!opts->kwallet_hook) return;
-    /*
-     * Phase 5 hook (placeholder):
-     * When TPM-sealed keyring/KWallet secret unsealing is wired into fastfaced,
-     * retrieve the unsealed token here (guarded by FF_FLAG_REQUEST_TOKEN and
-     * root/same-UID SO_PEERCRED), set it via:
-     *
-     *   pam_set_item(pamh, PAM_AUTHTOK, secret);
-     *
-     * and wipe the local buffer immediately afterward.
-     */
-    (void)pamh;
-    pam_dbg(opts, "kwallet_hook enabled (Phase 5 TPM unseal not yet active)");
+static void maybe_apply_kwallet_hook(pam_handle_t *pamh, const struct ff_pam_opts *opts,
+                                     struct ff_response *resp) {
+    if (!opts->kwallet_hook || !resp) return;
+    resp->auth_token[FF_AUTHTOK_MAX - 1] = '\0';
+    if (resp->auth_token[0] != '\0') {
+        int rc = pam_set_item(pamh, PAM_AUTHTOK, resp->auth_token);
+        pam_dbg(opts, "kwallet_hook applied PAM_AUTHTOK (rc=%d)", rc);
+        explicit_bzero(resp->auth_token, sizeof(resp->auth_token));
+    } else {
+        pam_dbg(opts, "kwallet_hook enabled (no sealed token returned)");
+    }
 }
 
 int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv) {
@@ -515,7 +512,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                                 hud_send_line(hud_fd, "DONE ok\n");
                                 close(hud_fd);
                                 hud_fd = -1;
-                                maybe_apply_kwallet_hook(pamh, &opts);
+                                maybe_apply_kwallet_hook(pamh, &opts, &resp);
                                 return PAM_SUCCESS;
                             }
                             /* Clear consumed buffer to avoid re-matching */
@@ -620,7 +617,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         if (!opts.confirm || user_confirmed) {
                             hud_send_line(hud_fd, "DONE ok\n");
                             if (hud_fd >= 0) close(hud_fd);
-                            maybe_apply_kwallet_hook(pamh, &opts);
+                            maybe_apply_kwallet_hook(pamh, &opts, &resp);
                             return PAM_SUCCESS;
                         }
                         /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
@@ -647,7 +644,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                     if (!opts.confirm || user_confirmed) {
                         hud_send_line(hud_fd, "DONE ok\n");
                         if (hud_fd >= 0) close(hud_fd);
-                        maybe_apply_kwallet_hook(pamh, &opts);
+                        maybe_apply_kwallet_hook(pamh, &opts, &resp);
                         return PAM_SUCCESS;
                     }
                     /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
@@ -664,6 +661,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         hud_send_line(hud_fd, cancelled ? "DONE cancel\n" : "DONE fail\n");
         close(hud_fd);
     }
+    explicit_bzero(resp.auth_token, sizeof(resp.auth_token));
     return pam_rc;
 }
 

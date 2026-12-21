@@ -1,7 +1,9 @@
+#define _GNU_SOURCE
 #include "cam_ring.h"
 #include "face_pipe.h"
 #include "liveness.h"
 #include "proto.h"
+#include "tpm_seal.h"
 #include "v4l2_discover.h"
 
 #include <errno.h>
@@ -12,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <unistd.h>
 
 static void print_usage(const char *prog) {
@@ -22,8 +25,10 @@ static void print_usage(const char *prog) {
             "  %s enroll [--store FILE] [--rec-model PATH] [--det-model PATH] [--threads N] [--dark-thresh V]\n"
             "  %s verify [--dry-run] [--store FILE] [--cal-file PATH] [--rec-model PATH] [--det-model PATH] [--threads N] [--timeout MS] [--sim-thresh V] [--dark-thresh V]\n"
             "  %s calibrate [--save-video] [--cal-file PATH] [--seconds N] [--out-dir DIR] [--det-model PATH]\n"
-            "  %s record <label> <seconds> [--note DESC] [--out-dir DIR] [--det-model PATH]\n",
-            prog, prog, prog, prog, prog, prog);
+            "  %s record <label> <seconds> [--note DESC] [--out-dir DIR] [--det-model PATH]\n"
+            "  %s seal-templates [--in FILE] [--out FILE]\n"
+            "  %s seal-wallet [--out FILE]\n",
+            prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static const char *default_store_path(char *buf, size_t sz) {
@@ -811,6 +816,76 @@ static int cmd_calibrate(const char *cal_path, double seconds, int save_video,
     return 0;
 }
 
+static int cmd_seal_templates(const char *in_path, const char *out_path) {
+    if (!ff_tpm_available()) {
+        fprintf(stderr, "TPM 2.0 (/dev/tpmrm0) or systemd-creds not available.\n");
+        return 1;
+    }
+    struct ff_template_store *st = calloc(1, sizeof(*st));
+    if (!st) return 1;
+    if (ff_templates_load(in_path, st) != 0) {
+        fprintf(stderr, "Failed to load templates from %s\n", in_path);
+        free(st);
+        return 1;
+    }
+    ensure_parent_dir(out_path);
+    int rc = ff_tpm_seal_buf(st, sizeof(*st), "fastface-tpl", out_path);
+    explicit_bzero(st, sizeof(*st));
+    free(st);
+    if (rc != 0) {
+        fprintf(stderr, "TPM 2.0 sealing failed (check permissions on /dev/tpmrm0).\n");
+        return 1;
+    }
+    printf("Sealed templates to %s (TPM 2.0, mode 0600)\n", out_path);
+    return 0;
+}
+
+static int cmd_seal_wallet(const char *out_path) {
+    if (!ff_tpm_available()) {
+        fprintf(stderr, "TPM 2.0 (/dev/tpmrm0) or systemd-creds not available.\n");
+        return 1;
+    }
+    char secret[FF_AUTHTOK_MAX];
+    memset(secret, 0, sizeof(secret));
+
+    struct termios oldt, newt;
+    int tty = isatty(STDIN_FILENO);
+    if (tty) {
+        fprintf(stderr, "Enter KWallet passphrase to seal with TPM 2.0: ");
+        fflush(stderr);
+        if (tcgetattr(STDIN_FILENO, &oldt) == 0) {
+            newt = oldt;
+            newt.c_lflag &= (tcflag_t)~ECHO;
+            (void)tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+        }
+    }
+    if (!fgets(secret, (int)sizeof(secret), stdin)) {
+        if (tty) { (void)tcsetattr(STDIN_FILENO, TCSANOW, &oldt); fputc('\n', stderr); }
+        fprintf(stderr, "No passphrase read.\n");
+        return 1;
+    }
+    if (tty) {
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+        fputc('\n', stderr);
+    }
+    size_t len = strcspn(secret, "\r\n");
+    secret[len] = '\0';
+    if (len == 0) {
+        fprintf(stderr, "Empty passphrase refused.\n");
+        return 1;
+    }
+
+    ensure_parent_dir(out_path);
+    int rc = ff_tpm_seal_buf(secret, len, "fastface-kwallet", out_path);
+    explicit_bzero(secret, sizeof(secret));
+    if (rc != 0) {
+        fprintf(stderr, "TPM 2.0 sealing failed.\n");
+        return 1;
+    }
+    printf("Sealed KWallet secret to %s (TPM 2.0, mode 0600)\n", out_path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         print_usage(argv[0]);
@@ -880,6 +955,28 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--det-model") == 0 && i + 1 < argc) det_model = argv[++i];
         }
         return cmd_calibrate(cpath, secs >= 3.0 ? secs : 10.0, save_video, out_dir, det_model);
+    }
+    if (strcmp(cmd, "seal-templates") == 0) {
+        const char *in_p = store;
+        char out_buf[560];
+        snprintf(out_buf, sizeof(out_buf), "%s.cred", store);
+        const char *out_p = out_buf;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--in") == 0 && i + 1 < argc) in_p = argv[++i];
+            else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_p = argv[++i];
+        }
+        return cmd_seal_templates(in_p, out_p);
+    }
+    if (strcmp(cmd, "seal-wallet") == 0) {
+        const char *user = getenv("USER");
+        if (!user) user = "root";
+        char out_buf[512];
+        snprintf(out_buf, sizeof(out_buf), "%s/%s.kwallet.cred", FF_DEFAULT_SECRETS_DIR, user);
+        const char *out_p = out_buf;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_p = argv[++i];
+        }
+        return cmd_seal_wallet(out_p);
     }
     if (strcmp(cmd, "record") == 0 && argc >= 4) {
         const char *label = argv[2];

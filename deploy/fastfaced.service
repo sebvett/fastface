@@ -13,7 +13,7 @@ RuntimeDirectoryMode=0755
 StateDirectory=fastface
 StateDirectoryMode=0755
 
-SupplementaryGroups=video
+SupplementaryGroups=video tss
 
 PrivateTmp=yes
 NoNewPrivileges=yes

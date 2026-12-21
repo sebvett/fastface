@@ -4,6 +4,7 @@
 #include "face_pipe.h"
 #include "liveness.h"
 #include "proto.h"
+#include "tpm_seal.h"
 #include "v4l2_discover.h"
 
 #include <ctype.h>
@@ -46,6 +47,7 @@ static volatile sig_atomic_t g_stop = 0;
 struct ff_daemon_cfg {
     const char *socket_path;
     const char *store_dir;
+    const char *secrets_dir;
     const char *det_model;
     const char *rec_model;
     const char *rgb_override;
@@ -53,6 +55,7 @@ struct ff_daemon_cfg {
     const char *cal_path;
     int         threads;
     int         rec_swap_rb;
+    int         tpm_seal;
     double      dark_thresh;
     float       sim_thresh;
     float       sim_thresh_ir;
@@ -325,17 +328,15 @@ static void handle_status(const struct ff_daemon *d, const struct ff_request *re
                           struct ff_response *resp) {
     resp->status = FF_RESP_OK;
     resp->flags = d->config_flags;
-    if (req->user[0] != '\0') {
-        char path[FF_PATH_MAX];
-        if (build_tpl_path(d, req->user, path, sizeof(path)) == 0) {
-            struct ff_template_store *st = calloc(1, sizeof(*st));
-            if (st) {
-                if (ff_templates_load(path, st) == 0) {
-                    resp->enrolled_ir = st->n_ir;
-                    resp->enrolled_rgb = st->n_rgb;
-                }
-                free(st);
+    if (req->user[0] != '\0' && sanitize_user(req->user)) {
+        struct ff_template_store *st = calloc(1, sizeof(*st));
+        if (st) {
+            if (ff_templates_load_any(d->cfg.store_dir, req->user, st) == 0) {
+                resp->enrolled_ir = st->n_ir;
+                resp->enrolled_rgb = st->n_rgb;
             }
+            explicit_bzero(st, sizeof(*st));
+            free(st);
         }
     }
     copy_str(resp->message, sizeof(resp->message), "ok");
@@ -357,7 +358,12 @@ static void handle_delete(const struct ff_daemon *d, const struct ff_request *re
         copy_str(resp->message, sizeof(resp->message), "invalid username");
         return;
     }
-    if (unlink(path) == 0) {
+    int unlinked = 0;
+    if (unlink(path) == 0) unlinked = 1;
+    char cred_path[FF_PATH_MAX];
+    int cn = snprintf(cred_path, sizeof(cred_path), "%s/%s.fftpl.cred", d->cfg.store_dir, req->user);
+    if (cn > 0 && (size_t)cn < sizeof(cred_path) && unlink(cred_path) == 0) unlinked = 1;
+    if (unlinked) {
         resp->status = FF_RESP_OK;
         copy_str(resp->message, sizeof(resp->message), "deleted");
     } else if (errno == ENOENT) {
@@ -404,9 +410,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     }
 
     if (!dry_run) {
-        if (ff_templates_load(tpl_path, tpl) != 0 || (tpl->n_ir == 0 && tpl->n_rgb == 0)) {
+        if (ff_templates_load_any(d->cfg.store_dir, req->user, tpl) != 0 ||
+            (tpl->n_ir == 0 && tpl->n_rgb == 0)) {
             resp->status = FF_RESP_NOT_ENROLLED;
             copy_str(resp->message, sizeof(resp->message), "no enrolled templates");
+            explicit_bzero(tpl, sizeof(*tpl));
             free(tpl);
             return;
         }
@@ -733,14 +741,15 @@ static void handle_enroll(struct ff_daemon *d, int client_fd,
         if (mkdir_p(d->cfg.store_dir, 0700) != 0) {
             resp->status = FF_RESP_ERROR;
             copy_str(resp->message, sizeof(resp->message), "failed to create store dir");
-        } else if (ff_templates_save(tpl_path, tpl) != 0) {
+        } else if (ff_templates_save_sealed(d->cfg.store_dir, req->user, tpl, d->cfg.tpm_seal) != 0) {
             resp->status = FF_RESP_ERROR;
             copy_str(resp->message, sizeof(resp->message), "failed to save template");
         } else {
             resp->status = FF_RESP_OK;
             resp->enrolled_ir = tpl->n_ir;
             resp->enrolled_rgb = tpl->n_rgb;
-            copy_str(resp->message, sizeof(resp->message), "enrolled");
+            copy_str(resp->message, sizeof(resp->message),
+                     (d->cfg.tpm_seal && ff_tpm_available()) ? "enrolled (tpm2)" : "enrolled");
         }
     }
 
@@ -834,6 +843,20 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
         break;
     case FF_REQ_VERIFY:
         handle_verify(d, client_fd, &req, &resp);
+        /* Only root PAM callers requesting FF_FLAG_REQUEST_TOKEN may receive unsealed KWallet token. */
+        if (resp.status == FF_RESP_OK && (req.flags & FF_FLAG_REQUEST_TOKEN) &&
+            cred.uid == 0 && sanitize_user(req.user) && d->cfg.secrets_dir) {
+            char secret_path[FF_PATH_MAX];
+            int sn = snprintf(secret_path, sizeof(secret_path), "%s/%s.kwallet.cred",
+                              d->cfg.secrets_dir, req.user);
+            if (sn > 0 && (size_t)sn < sizeof(secret_path) && access(secret_path, R_OK) == 0) {
+                size_t tok_len = 0;
+                if (ff_tpm_unseal_buf(secret_path, "fastface-kwallet",
+                                      resp.auth_token, FF_AUTHTOK_MAX - 1, &tok_len) == 0) {
+                    resp.auth_token[tok_len] = '\0';
+                }
+            }
+        }
         break;
     case FF_REQ_ENROLL:
         handle_enroll(d, client_fd, &req, &resp);
@@ -848,6 +871,7 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
     }
 
     (void)write_full(client_fd, &resp, sizeof(resp));
+    explicit_bzero(resp.auth_token, sizeof(resp.auth_token));
 }
 
 static int open_listen_socket(const char *path) {
@@ -915,16 +939,19 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->socket_path = FF_DEFAULT_SOCKET;
     cfg->store_dir = FF_DEFAULT_STORE_DIR;
+    cfg->secrets_dir = FF_DEFAULT_SECRETS_DIR;
     cfg->threads = FF_DEFAULT_THREADS;
     cfg->dark_thresh = 20.0;
     cfg->sim_thresh = 0.42f;
     cfg->sim_thresh_ir = 0.40f;
     cfg->rec_swap_rb = 0;
+    cfg->tpm_seal = 0;
     cfg->cal_path = FF_DEFAULT_CAL_PATH;
 
     static const struct option opts[] = {
         { "socket",        required_argument, NULL, 's' },
         { "store-dir",     required_argument, NULL, 'd' },
+        { "secrets-dir",   required_argument, NULL, 'S' },
         { "cal-file",      required_argument, NULL, 'C' },
         { "det-model",     required_argument, NULL, 'D' },
         { "rec-model",     required_argument, NULL, 'R' },
@@ -935,6 +962,7 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
         { "sim-thresh",    required_argument, NULL, 'm' },
         { "sim-thresh-ir", required_argument, NULL, 'I' },
         { "rec-swap-rb",   no_argument,       NULL, 'b' },
+        { "tpm-seal",      no_argument,       NULL, 'T' },
         { "help",          no_argument,       NULL, 'h' },
         { NULL,            0,                 NULL,  0  },
     };
@@ -944,7 +972,9 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
         switch (opt) {
         case 's': cfg->socket_path = optarg; break;
         case 'd': cfg->store_dir = optarg; break;
+        case 'S': cfg->secrets_dir = optarg; break;
         case 'C': cfg->cal_path = optarg; break;
+        case 'T': cfg->tpm_seal = 1; break;
         case 'D': cfg->det_model = optarg; break;
         case 'R': cfg->rec_model = optarg; break;
         case 't':

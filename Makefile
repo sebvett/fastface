@@ -5,10 +5,10 @@ ORT_LD  := -ldl -lm -pthread
 PAM_LIB := /usr/lib64/libpam.so.0
 BUILD   := build
 
-CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c
-CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h
+CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c
+CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h
 
-.PHONY: all clean run bench
+.PHONY: all clean run bench test
 
 all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so
 
@@ -35,6 +35,12 @@ run: $(BUILD)/cam_bench
 
 bench: $(BUILD)/ort_bench
 	./$(BUILD)/ort_bench
+
+$(BUILD)/test_regression: tests/test_regression.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_regression.c $(CORE_SRC) $(ORT_LD)
+
+test: $(BUILD)/test_regression
+	./$(BUILD)/test_regression
 
 clean:
 	rm -rf $(BUILD)

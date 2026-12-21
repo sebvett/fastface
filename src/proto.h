@@ -6,10 +6,12 @@
 #define FF_PROTO_MAGIC       0x46415354u /* "FAST" */
 #define FF_PROTO_VERSION     1u
 #define FF_DEFAULT_SOCKET    "/run/fastface/fastfaced.sock"
-#define FF_DEFAULT_STORE_DIR "/var/lib/fastface/templates"
-#define FF_USER_MAX          64
-#define FF_PATH_MAX          256
-#define FF_MSG_MAX           128
+#define FF_DEFAULT_STORE_DIR   "/var/lib/fastface/templates"
+#define FF_DEFAULT_SECRETS_DIR "/var/lib/fastface/secrets"
+#define FF_USER_MAX            64
+#define FF_PATH_MAX            256
+#define FF_MSG_MAX             128
+#define FF_AUTHTOK_MAX         128
 
 enum ff_req_type {
     FF_REQ_STATUS = 1,
@@ -66,6 +68,7 @@ struct ff_response {
     char     rgb_path[FF_PATH_MAX];
     char     model_name[64];
     char     message[FF_MSG_MAX];
+    char     auth_token[FF_AUTHTOK_MAX]; /* Optional KWallet token; only populated for root + FF_FLAG_REQUEST_TOKEN */
 };
 
 #endif /* FASTFACE_PROTO_H */
