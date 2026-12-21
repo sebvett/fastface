@@ -2,6 +2,8 @@
 
 Low-latency, continuous-video dual-camera (IR + RGB) face authentication for Linux.
 
+See [SPEC.md](SPEC.md) for the full design, measured hardware baseline, and phased plan.
+
 Built from scratch in C for:
 - **Continuous streaming:** V4L2 `MMAP` ring buffer on IR (always-on in the dark) and RGB (opportunistic when lit), no multi-still cold-open batching.
 - **Fast early-exit verification:** Lightweight face detection/recognition + temporal liveness model over a short video window, unlocking as soon as confidence crosses threshold.
