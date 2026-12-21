@@ -50,6 +50,7 @@ struct ff_daemon_cfg {
     const char *rec_model;
     const char *rgb_override;
     const char *ir_override;
+    const char *cal_path;
     int         threads;
     int         rec_swap_rb;
     double      dark_thresh;
@@ -70,6 +71,8 @@ struct ff_daemon {
     uint32_t                 config_flags;
     char                     rgb_path[FF_PATH_MAX];
     char                     ir_path[FF_PATH_MAX];
+    int                      has_cal;
+    struct ff_parallax_cal   cal;
     struct ff_cooldown_entry cooldown[FF_COOLDOWN_SLOTS];
 };
 
@@ -435,6 +438,9 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
     struct ff_liveness_ctx live_ctx;
     ff_liveness_reset(&live_ctx);
+    if (d->has_cal) {
+        ff_liveness_set_calibration(&live_ctx, &d->cal);
+    }
 
     uint8_t *crop_bgr = malloc(112 * 112 * 3);
     if (!crop_bgr) {
@@ -648,6 +654,7 @@ static void handle_enroll(struct ff_daemon *d, int client_fd,
     double deadline = t_start + (double)timeout_ms;
     double last_accept_ms = t_start;
     int cancelled = 0;
+    int seen_ir_frames = 0;
     struct ff_face_det ir_dets[FF_MAX_DETS];
     struct ff_face_det rgb_dets[FF_MAX_DETS];
     float emb[FF_EMB_DIM];
@@ -669,6 +676,9 @@ static void handle_enroll(struct ff_daemon *d, int client_fd,
         if (pr == 0) continue;
         if (pr < 0) break;
         if (!fp->has_ir) continue;
+        seen_ir_frames++;
+        /* Skip unsettled initial auto-exposure frames during enrollment. */
+        if (seen_ir_frames <= 2 && fp->ir_luma < 35.0) continue;
 
         int n_ir = ff_detect_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
                                   FF_DET_SCORE_ENROLL, ir_dets, FF_MAX_DETS);
@@ -903,10 +913,12 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
     cfg->sim_thresh = 0.42f;
     cfg->sim_thresh_ir = 0.40f;
     cfg->rec_swap_rb = 0;
+    cfg->cal_path = FF_DEFAULT_CAL_PATH;
 
     static const struct option opts[] = {
         { "socket",        required_argument, NULL, 's' },
         { "store-dir",     required_argument, NULL, 'd' },
+        { "cal-file",      required_argument, NULL, 'C' },
         { "det-model",     required_argument, NULL, 'D' },
         { "rec-model",     required_argument, NULL, 'R' },
         { "threads",       required_argument, NULL, 't' },
@@ -925,6 +937,7 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
         switch (opt) {
         case 's': cfg->socket_path = optarg; break;
         case 'd': cfg->store_dir = optarg; break;
+        case 'C': cfg->cal_path = optarg; break;
         case 'D': cfg->det_model = optarg; break;
         case 'R': cfg->rec_model = optarg; break;
         case 't':
@@ -971,6 +984,16 @@ int main(int argc, char **argv) {
     }
 
     refresh_cameras(&daemon, 1);
+
+    if (daemon.cfg.cal_path && ff_parallax_load(daemon.cfg.cal_path, &daemon.cal) == 0) {
+        daemon.has_cal = 1;
+        log_msg("loaded parallax calibration: %s (samples=%u ax=%.3f bx=%.3f ay=%.3f by=%.3f sr=%.3f)",
+                daemon.cfg.cal_path, daemon.cal.samples,
+                daemon.cal.ax, daemon.cal.bx, daemon.cal.ay, daemon.cal.by, daemon.cal.scale_ratio);
+    } else {
+        log_msg("no parallax calibration loaded (%s); using generous defaults",
+                daemon.cfg.cal_path ? daemon.cfg.cal_path : "none");
+    }
 
     daemon.pipe = ff_face_pipe_open(daemon.cfg.det_model, daemon.cfg.rec_model,
                                     daemon.cfg.threads, daemon.cfg.rec_swap_rb);

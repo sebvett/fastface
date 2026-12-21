@@ -5,6 +5,7 @@
 #include <QByteArray>
 #include <QLocalSocket>
 #include <QPointer>
+#include <QProcess>
 #include <QString>
 #include <QTimer>
 
@@ -36,6 +37,11 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(bool allowDarkIr READ allowDarkIr NOTIFY optionsChanged)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY optionsChanged)
     Q_PROPERTY(bool sshBypass READ sshBypass NOTIFY optionsChanged)
+    Q_PROPERTY(bool calibrating READ calibrating NOTIFY calibrationChanged)
+    Q_PROPERTY(int calibrationPhase READ calibrationPhase NOTIFY calibrationChanged)
+    Q_PROPERTY(double calibrationProgress READ calibrationProgress NOTIFY calibrationChanged)
+    Q_PROPERTY(QString calibrationHint READ calibrationHint NOTIFY calibrationChanged)
+    Q_PROPERTY(bool saveDevVideo READ saveDevVideo WRITE setSaveDevVideo NOTIFY calibrationChanged)
 
     Q_PROPERTY(quint32 flagAllowDarkIr READ flagAllowDarkIr CONSTANT)
     Q_PROPERTY(quint32 flagRaceFprintd READ flagRaceFprintd CONSTANT)
@@ -77,6 +83,12 @@ public:
     bool allowDarkIr() const;
     bool raceFprintd() const;
     bool sshBypass() const;
+    bool calibrating() const;
+    int calibrationPhase() const;
+    double calibrationProgress() const;
+    QString calibrationHint() const;
+    bool saveDevVideo() const;
+    void setSaveDevVideo(bool enabled);
 
     quint32 flagAllowDarkIr() const { return FF_FLAG_ALLOW_DARK_IR; }
     quint32 flagRaceFprintd() const { return FF_FLAG_RACE_FPRINTD; }
@@ -88,6 +100,8 @@ public:
     Q_INVOKABLE void deleteTemplates();
     Q_INVOKABLE void cancelOperation();
     Q_INVOKABLE void setOption(quint32 flag, bool enabled);
+    Q_INVOKABLE void startCalibration();
+    Q_INVOKABLE void stopCalibration();
 
 Q_SIGNALS:
     void socketPathChanged();
@@ -96,6 +110,7 @@ Q_SIGNALS:
     void statusChanged();
     void resultChanged();
     void optionsChanged();
+    void calibrationChanged();
 
 private Q_SLOTS:
     void onSocketConnected();
@@ -140,6 +155,14 @@ private:
     bool m_allowDarkIr = false;
     bool m_raceFprintd = false;
     bool m_sshBypass = false;
+
+    bool m_calibrating = false;
+    int m_calPhase = 0;
+    double m_calProgress = 0.0;
+    QString m_calHint;
+    bool m_saveDevVideo = true;
+    QProcess *m_calProc = nullptr;
+    QByteArray m_calBuf;
 
     QLocalSocket *m_socket = nullptr;
     QPointer<QLocalSocket> m_cancelSocket;

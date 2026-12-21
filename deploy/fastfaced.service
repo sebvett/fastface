@@ -4,14 +4,14 @@ After=local-fs.target systemd-udev-settle.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/fastfaced --socket /run/fastface/fastfaced.sock --store-dir /var/lib/fastface/templates
+ExecStart=/usr/local/bin/fastfaced --socket /run/fastface/fastfaced.sock --store-dir /var/lib/fastface/templates --cal-file /var/lib/fastface/calibration.bin --rec-model /var/lib/fastface/models/w600k_mbf.onnx --threads 4
 Restart=on-failure
 RestartSec=2
 
 RuntimeDirectory=fastface
 RuntimeDirectoryMode=0755
 StateDirectory=fastface
-StateDirectoryMode=0700
+StateDirectoryMode=0755
 
 SupplementaryGroups=video
 

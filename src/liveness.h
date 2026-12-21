@@ -5,6 +5,23 @@
 #include <stdint.h>
 
 #define FF_LIVE_WINDOW 16
+#define FF_CAL_MAGIC   0x4643414Cu /* "FCAL" */
+#define FF_CAL_VERSION 1u
+#define FF_DEFAULT_CAL_PATH "/var/lib/fastface/calibration.bin"
+
+struct ff_parallax_cal {
+    uint32_t magic;
+    uint32_t version;
+    float    ax;        /* dx = (rgb_cx - ir_cx) ~= ax + bx * d, d = ir_eye_dist / ir_w */
+    float    bx;
+    float    ay;        /* dy = (rgb_cy - ir_cy) ~= ay + by * d */
+    float    by;
+    float    scale_ratio; /* (rgb_eye_dist / rgb_diag) / (ir_eye_dist / ir_diag) */
+    float    tol_x;     /* residual tolerance for dx */
+    float    tol_y;     /* residual tolerance for dy */
+    float    tol_scale; /* relative tolerance for scale ratio */
+    uint32_t samples;
+};
 
 enum ff_spoof_reason {
     FF_SPOOF_NONE              = 0,
@@ -51,9 +68,15 @@ struct ff_liveness_ctx {
     int blink_seen;
     float eye_baseline;
     float live_ema;
+    int has_cal;
+    struct ff_parallax_cal cal;
 };
 
 void ff_liveness_reset(struct ff_liveness_ctx *ctx);
+void ff_liveness_set_calibration(struct ff_liveness_ctx *ctx, const struct ff_parallax_cal *cal);
+
+int ff_parallax_load(const char *path, struct ff_parallax_cal *cal);
+int ff_parallax_save(const char *path, const struct ff_parallax_cal *cal);
 
 /* Update rolling liveness state with a new IR frame (and optional paired RGB frame).
  * rgb_det may be NULL when has_rgb==0 or RGB detection wasn't run. */

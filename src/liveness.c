@@ -1,9 +1,15 @@
 #include "liveness.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
@@ -42,7 +48,71 @@ const char *ff_spoof_reason_str(enum ff_spoof_reason r) {
 
 void ff_liveness_reset(struct ff_liveness_ctx *ctx) {
     if (!ctx) return;
+    int had_cal = ctx->has_cal;
+    struct ff_parallax_cal saved = ctx->cal;
     memset(ctx, 0, sizeof(*ctx));
+    if (had_cal) {
+        ctx->has_cal = 1;
+        ctx->cal = saved;
+    }
+}
+
+void ff_liveness_set_calibration(struct ff_liveness_ctx *ctx, const struct ff_parallax_cal *cal) {
+    if (!ctx) return;
+    if (!cal || cal->magic != FF_CAL_MAGIC || cal->version != FF_CAL_VERSION || cal->samples == 0) {
+        ctx->has_cal = 0;
+        memset(&ctx->cal, 0, sizeof(ctx->cal));
+        return;
+    }
+    ctx->has_cal = 1;
+    ctx->cal = *cal;
+}
+
+int ff_parallax_load(const char *path, struct ff_parallax_cal *cal) {
+    if (!path || !cal) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    struct ff_parallax_cal tmp;
+    size_t n = fread(&tmp, 1, sizeof(tmp), f);
+    fclose(f);
+    if (n != sizeof(tmp) || tmp.magic != FF_CAL_MAGIC || tmp.version != FF_CAL_VERSION ||
+        tmp.samples == 0 || !isfinite(tmp.ax) || !isfinite(tmp.bx) ||
+        !isfinite(tmp.ay) || !isfinite(tmp.by) || !isfinite(tmp.scale_ratio)) {
+        return -1;
+    }
+    *cal = tmp;
+    return 0;
+}
+
+int ff_parallax_save(const char *path, const struct ff_parallax_cal *cal) {
+    if (!path || !cal) return -1;
+    char tmp_path[512];
+    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
+    if (pn < 0 || (size_t)pn >= sizeof(tmp_path)) return -1;
+
+    char parent[512];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        (void)mkdir(parent, 0755);
+    }
+
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -1;
+    (void)fchmod(fd, 0600);
+
+    ssize_t w = write(fd, cal, sizeof(*cal));
+    if (w != (ssize_t)sizeof(*cal) || fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    if (close(fd) != 0 || rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
 }
 
 /* Compute clamped integer box [x0, x1) x [y0, y1) inside (w, h). Returns 0 if empty. */
@@ -293,26 +363,66 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
             if (rgb_det) {
                 float rgb_cx = (rgb_det->x + 0.5f * rgb_det->w) / (float)rgb_w;
                 float rgb_cy = (rgb_det->y + 0.5f * rgb_det->h) / (float)rgb_h;
-                float c_dist = hypotf(ir_cx - rgb_cx, ir_cy - rgb_cy);
+                float dx = rgb_cx - ir_cx;
+                float dy = rgb_cy - ir_cy;
 
                 float ir_diag = hypotf((float)ir_w, (float)ir_h);
                 float rgb_diag = hypotf((float)rgb_w, (float)rgb_h);
                 float rgb_eye_dist = landmark_eye_dist(rgb_det);
 
-                float geom_s = 1.0f - smooth01(c_dist, 0.16f, 0.32f);
-                if (eye_dist >= 1.0f && rgb_eye_dist >= 1.0f &&
-                    ir_diag > 0.0f && rgb_diag > 0.0f) {
-                    float ir_en = eye_dist / ir_diag;
-                    float rgb_en = rgb_eye_dist / rgb_diag;
-                    float ratio = ir_en / rgb_en;
-                    if (ratio < 1.0f) ratio = 1.0f / ratio;
-                    float scale_s = 1.0f - smooth01(ratio, 1.45f, 2.20f);
-                    geom_s = (scale_s < geom_s) ? scale_s : geom_s;
-                    if (c_dist > 0.28f || ratio > 2.0f) {
+                float geom_s = 1.0f;
+                if (ctx->has_cal) {
+                    float d_norm = (ir_w > 0) ? (eye_dist / (float)ir_w) : 0.0f;
+                    float exp_dx = ctx->cal.ax + ctx->cal.bx * d_norm;
+                    float exp_dy = ctx->cal.ay + ctx->cal.by * d_norm;
+                    float rx = fabsf(dx - exp_dx);
+                    float ry = fabsf(dy - exp_dy);
+                    float tx = (ctx->cal.tol_x > 0.03f) ? ctx->cal.tol_x : 0.06f;
+                    float ty = (ctx->cal.tol_y > 0.03f) ? ctx->cal.tol_y : 0.06f;
+
+                    float sx_s = 1.0f - smooth01(rx, tx * 0.7f, tx * 1.4f);
+                    float sy_s = 1.0f - smooth01(ry, ty * 0.7f, ty * 1.4f);
+                    geom_s = (sx_s < sy_s) ? sx_s : sy_s;
+                    if (rx > tx || ry > ty) {
                         cross_mismatch = 1;
                     }
-                } else if (c_dist > 0.28f) {
-                    cross_mismatch = 1;
+
+                    if (eye_dist >= 1.0f && rgb_eye_dist >= 1.0f &&
+                        ir_diag > 0.0f && rgb_diag > 0.0f && ctx->cal.scale_ratio > 0.1f) {
+                        float sr = (rgb_eye_dist / rgb_diag) / (eye_dist / ir_diag);
+                        float rel = fabsf(sr - ctx->cal.scale_ratio) / ctx->cal.scale_ratio;
+                        float ts = (ctx->cal.tol_scale > 0.12f) ? ctx->cal.tol_scale : 0.25f;
+                        float sc_s = 1.0f - smooth01(rel, ts * 0.7f, ts * 1.4f);
+                        geom_s = (sc_s < geom_s) ? sc_s : geom_s;
+                        if (rel > ts) {
+                            cross_mismatch = 1;
+                        }
+                    }
+                } else {
+                    /* Uncalibrated fallback: generous bounds for 16:9 IR vs 4:3 RGB bezel parallax. */
+                    float ax_d = fabsf(dx);
+                    float ay_d = fabsf(dy);
+                    float sx_s = 1.0f - smooth01(ax_d, 0.14f, 0.26f);
+                    float sy_s = 1.0f - smooth01(ay_d, 0.14f, 0.26f);
+                    geom_s = (sx_s < sy_s) ? sx_s : sy_s;
+                    if (ax_d > 0.22f || ay_d > 0.22f) {
+                        cross_mismatch = 1;
+                    }
+
+                    if (eye_dist >= 1.0f && rgb_eye_dist >= 1.0f &&
+                        ir_diag > 0.0f && rgb_diag > 0.0f) {
+                        float sr = (rgb_eye_dist / rgb_diag) / (eye_dist / ir_diag);
+                        float scale_s = 1.0f;
+                        if (sr < 0.55f || sr > 1.85f) {
+                            cross_mismatch = 1;
+                            scale_s = 0.0f;
+                        } else if (sr < 0.65f) {
+                            scale_s = smooth01(sr, 0.55f, 0.65f);
+                        } else if (sr > 1.65f) {
+                            scale_s = 1.0f - smooth01(sr, 1.65f, 1.85f);
+                        }
+                        geom_s = (scale_s < geom_s) ? scale_s : geom_s;
+                    }
                 }
 
                 cross_spec *= geom_s;

@@ -240,7 +240,135 @@ Kirigami.ScrollablePage {
             }
         }
 
-        /* Section 3: Authentication Options */
+        /* Section 3: Guided Stereo Parallax Calibration */
+        FormCard.FormHeader {
+            title: i18n("Stereo Parallax Calibration")
+        }
+
+        FormCard.FormCard {
+            FormCard.AbstractFormDelegate {
+                id: calHudDelegate
+                focusPolicy: Qt.NoFocus
+                background: null
+                visible: kcm.calibrating
+
+                contentItem: ColumnLayout {
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        width: 280
+                        height: 210
+                        radius: 12
+                        color: "#11161d"
+                        border.color: Kirigami.Theme.highlightColor
+                        border.width: 1
+
+                        Canvas {
+                            id: hudCanvas
+                            anchors.fill: parent
+                            onPaint: {
+                                const ctx = getContext("2d");
+                                ctx.clearRect(0, 0, width, height);
+                                const cx = width / 2;
+                                const cy = height / 2;
+                                const rx = 64;
+                                const ry = 80;
+
+                                /* Face guide oval */
+                                ctx.strokeStyle = "rgba(255,255,255,0.45)";
+                                ctx.lineWidth = 2;
+                                ctx.beginPath();
+                                ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
+                                ctx.stroke();
+
+                                /* Progress ring */
+                                ctx.strokeStyle = "#3daee9";
+                                ctx.lineWidth = 4;
+                                ctx.beginPath();
+                                ctx.arc(cx, cy, 88, -Math.PI / 2,
+                                        -Math.PI / 2 + Math.PI * 2 * Math.min(1, Math.max(0, kcm.calibrationProgress)));
+                                ctx.stroke();
+
+                                /* Directional target dot (0=center,1=up,2=right,3=down,4=left,5=far/near zoom ring) */
+                                let tx = cx, ty = cy;
+                                if (kcm.calibrationPhase === 1) ty = cy - 68;
+                                else if (kcm.calibrationPhase === 2) tx = cx + 68;
+                                else if (kcm.calibrationPhase === 3) ty = cy + 68;
+                                else if (kcm.calibrationPhase === 4) tx = cx - 68;
+
+                                if (kcm.calibrationPhase === 5) {
+                                    ctx.strokeStyle = "#27ae60";
+                                    ctx.lineWidth = 3;
+                                    ctx.setLineDash([6, 4]);
+                                    ctx.beginPath();
+                                    ctx.arc(cx, cy, 42, 0, Math.PI * 2);
+                                    ctx.stroke();
+                                    ctx.beginPath();
+                                    ctx.arc(cx, cy, 78, 0, Math.PI * 2);
+                                    ctx.stroke();
+                                    ctx.setLineDash([]);
+                                } else {
+                                    ctx.fillStyle = "#27ae60";
+                                    ctx.beginPath();
+                                    ctx.arc(tx, ty, 9, 0, Math.PI * 2);
+                                    ctx.fill();
+                                }
+                            }
+                            Connections {
+                                target: kcm
+                                function onCalibrationChanged() { hudCanvas.requestPaint(); }
+                            }
+                        }
+                    }
+
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        font.bold: true
+                        text: kcm.calibrationHint.length > 0 ? kcm.calibrationHint : i18n("Follow the green marker...")
+                    }
+
+                    QQC2.ProgressBar {
+                        Layout.fillWidth: true
+                        from: 0
+                        to: 1
+                        value: kcm.calibrationProgress
+                    }
+                }
+            }
+
+            FormCard.FormDelegateSeparator { above: calHudDelegate; below: devVideoSwitch; visible: kcm.calibrating }
+
+            FormCard.FormSwitchDelegate {
+                id: devVideoSwitch
+                text: i18n("Record calibration video (dev)")
+                description: i18n("Save aligned IR + RGB pairs to data/calibration/ for custom model training.")
+                checked: kcm.saveDevVideo
+                enabled: !kcm.calibrating
+                onToggled: kcm.saveDevVideo = checked
+            }
+
+            FormCard.FormDelegateSeparator { above: devVideoSwitch; below: calBtnRow }
+
+            FormCard.AbstractFormDelegate {
+                id: calBtnRow
+                focusPolicy: Qt.NoFocus
+                background: null
+
+                contentItem: RowLayout {
+                    QQC2.Button {
+                        text: kcm.calibrating ? i18n("Stop Calibration") : i18n("Run 360° + Far/Near Calibration")
+                        icon.name: kcm.calibrating ? "process-stop" : "camera-web"
+                        enabled: !kcm.busy
+                        onClicked: kcm.calibrating ? kcm.stopCalibration() : kcm.startCalibration()
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+            }
+        }
+
+        /* Section 4: Authentication Options */
         FormCard.FormHeader {
             title: i18n("Authentication Options")
         }

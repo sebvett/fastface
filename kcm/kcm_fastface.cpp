@@ -3,6 +3,7 @@
 #include <KLocalizedString>
 #include <KPluginFactory>
 
+#include <QRegularExpression>
 #include <QTimer>
 
 #include <algorithm>
@@ -56,6 +57,90 @@ FastfaceKcm::~FastfaceKcm()
     }
     if (m_cancelSocket) {
         m_cancelSocket->abort();
+    }
+    if (m_calProc) {
+        m_calProc->kill();
+        m_calProc->waitForFinished(500);
+    }
+}
+
+bool FastfaceKcm::calibrating() const { return m_calibrating; }
+int FastfaceKcm::calibrationPhase() const { return m_calPhase; }
+double FastfaceKcm::calibrationProgress() const { return m_calProgress; }
+QString FastfaceKcm::calibrationHint() const { return m_calHint; }
+bool FastfaceKcm::saveDevVideo() const { return m_saveDevVideo; }
+
+void FastfaceKcm::setSaveDevVideo(bool enabled)
+{
+    if (m_saveDevVideo == enabled) {
+        return;
+    }
+    m_saveDevVideo = enabled;
+    Q_EMIT calibrationChanged();
+}
+
+void FastfaceKcm::startCalibration()
+{
+    if (m_calibrating) {
+        return;
+    }
+    if (!m_calProc) {
+        m_calProc = new QProcess(this);
+        connect(m_calProc, &QProcess::readyReadStandardOutput, this, [this]() {
+            m_calBuf.append(m_calProc->readAllStandardOutput());
+            int nl;
+            static const QRegularExpression re(QStringLiteral(R"(^PHASE\s+(\d+)\s+\S+\s+(\d+)%(?:\s+—\s+(.*))?$)"));
+            while ((nl = m_calBuf.indexOf('\n')) >= 0) {
+                const QString line = QString::fromUtf8(m_calBuf.left(nl)).trimmed();
+                m_calBuf.remove(0, nl + 1);
+                const auto m = re.match(line);
+                if (m.hasMatch()) {
+                    m_calPhase = m.captured(1).toInt();
+                    m_calProgress = m.captured(2).toDouble() / 100.0;
+                    m_calHint = m.captured(3).trimmed();
+                    Q_EMIT calibrationChanged();
+                }
+            }
+        });
+        connect(m_calProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this, [this](int exitCode, QProcess::ExitStatus status) {
+            m_calibrating = false;
+            if (status == QProcess::NormalExit && exitCode == 0) {
+                m_calProgress = 1.0;
+                m_calPhase = 6;
+                m_calHint = i18n("Calibration saved.");
+                m_lastMessage = i18n("Stereo parallax calibration updated.");
+                m_lastStatus = static_cast<int>(FF_RESP_OK);
+            } else {
+                const QString err = QString::fromUtf8(m_calProc->readAllStandardError()).trimmed();
+                m_calHint = err.isEmpty() ? i18n("Calibration failed.") : err;
+                m_lastMessage = m_calHint;
+                m_lastStatus = static_cast<int>(FF_RESP_ERROR);
+            }
+            Q_EMIT calibrationChanged();
+            Q_EMIT resultChanged();
+        });
+    }
+
+    m_calBuf.clear();
+    m_calibrating = true;
+    m_calPhase = 0;
+    m_calProgress = 0.0;
+    m_calHint = i18n("Look straight at the camera");
+    Q_EMIT calibrationChanged();
+
+    QStringList args;
+    args << QStringLiteral("calibrate") << QStringLiteral("--seconds") << QStringLiteral("10");
+    if (m_saveDevVideo) {
+        args << QStringLiteral("--save-video");
+    }
+    m_calProc->start(QStringLiteral("/usr/local/bin/fastface"), args);
+}
+
+void FastfaceKcm::stopCalibration()
+{
+    if (m_calProc && m_calProc->state() != QProcess::NotRunning) {
+        m_calProc->terminate();
     }
 }
 
