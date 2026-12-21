@@ -200,20 +200,52 @@ private Q_SLOTS:
         }
     }
 
+    bool isWaitingConfirm() const
+    {
+        return m_window && m_window->isVisible() && m_confirm &&
+               (m_state == QStringLiteral("scanning") || m_state == QStringLiteral("wait_enter"));
+    }
+
     void reclaimFocus()
     {
-        if (!m_window || !m_window->isVisible() || !m_confirm) {
+        if (!isWaitingConfirm() || m_window->isActive()) {
             return;
         }
-        if (m_state != QStringLiteral("scanning") && m_state != QStringLiteral("wait_enter")) {
-            return;
-        }
+        /* Real async Wayland commit: drop interactivity, wait 40ms, re-request Exclusive. */
         if (auto *layerWin = LayerShellQt::Window::get(m_window)) {
             layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
-            layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
         }
-        m_window->requestActivate();
         m_window->requestUpdate();
+
+        QPointer<HudController> self(this);
+        QTimer::singleShot(40, this, [self]() {
+            if (!self || !self->isWaitingConfirm()) {
+                return;
+            }
+            if (auto *layerWin = LayerShellQt::Window::get(self->m_window)) {
+                layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
+            }
+            self->m_window->requestActivate();
+            self->m_window->requestUpdate();
+
+            /* Fallback if compositor still withheld focus (e.g. polkit dialog mapped late). */
+            QTimer::singleShot(80, self, [self]() {
+                if (!self || !self->isWaitingConfirm() || self->m_window->isActive()) {
+                    return;
+                }
+                self->m_window->hide();
+                QTimer::singleShot(15, self, [self]() {
+                    if (!self || !self->m_confirm ||
+                        (self->m_state != QStringLiteral("scanning") &&
+                         self->m_state != QStringLiteral("wait_enter"))) {
+                        return;
+                    }
+                    self->applyLayerScreen(true);
+                    self->m_window->show();
+                    self->m_window->requestActivate();
+                });
+            });
+        });
     }
 
     void doHide()
@@ -284,7 +316,7 @@ private:
             Q_EMIT changed();
             showWindow(m_confirm);
             if (m_confirm) {
-                m_focusTimer->start(180);
+                m_focusTimer->start(350);
             }
         } else if (cmd == QStringLiteral("BIO_OK")) {
             m_bioMethod = parts.value(1, QStringLiteral("face"));
