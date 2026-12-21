@@ -85,7 +85,7 @@ done
 
 echo "[6/7] Installing fastface PAM configs..."
 PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm timeout=8000"
-PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd timeout=8000"
+PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm timeout=8000"
 PAM_KDE="/usr/local/lib64/security/pam_fastface.so timeout=4000"
 
 cat > /etc/pam.d/sudo <<EOF
