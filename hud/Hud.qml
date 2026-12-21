@@ -77,6 +77,8 @@ Window {
                 anchors.top: parent.top
                 anchors.left: parent.left
                 anchors.right: parent.right
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
                 height: 5
 
                 onPaint: {

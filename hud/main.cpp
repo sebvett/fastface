@@ -34,9 +34,12 @@ public:
         , m_sockPath(sockPath)
         , m_server(new QLocalServer(this))
         , m_hideTimer(new QTimer(this))
+        , m_focusTimer(new QTimer(this))
     {
         m_hideTimer->setSingleShot(true);
+        m_focusTimer->setSingleShot(true);
         connect(m_hideTimer, &QTimer::timeout, this, &HudController::doHide);
+        connect(m_focusTimer, &QTimer::timeout, this, &HudController::reclaimFocus);
         connect(m_server, &QLocalServer::newConnection, this, &HudController::onNewConnection);
     }
 
@@ -197,8 +200,25 @@ private Q_SLOTS:
         }
     }
 
+    void reclaimFocus()
+    {
+        if (!m_window || !m_window->isVisible() || !m_confirm) {
+            return;
+        }
+        if (m_state != QStringLiteral("scanning") && m_state != QStringLiteral("wait_enter")) {
+            return;
+        }
+        if (auto *layerWin = LayerShellQt::Window::get(m_window)) {
+            layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+            layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
+        }
+        m_window->requestActivate();
+        m_window->requestUpdate();
+    }
+
     void doHide()
     {
+        m_focusTimer->stop();
         m_state = QStringLiteral("idle");
         Q_EMIT changed();
         if (m_window) {
@@ -263,12 +283,16 @@ private:
             m_state = QStringLiteral("scanning");
             Q_EMIT changed();
             showWindow(m_confirm);
+            if (m_confirm) {
+                m_focusTimer->start(180);
+            }
         } else if (cmd == QStringLiteral("BIO_OK")) {
             m_bioMethod = parts.value(1, QStringLiteral("face"));
             if (m_confirm && !m_userConfirmed) {
                 m_state = QStringLiteral("wait_enter");
                 Q_EMIT changed();
                 showWindow(true);
+                reclaimFocus();
             } else {
                 m_state = QStringLiteral("ok");
                 Q_EMIT changed();
@@ -295,6 +319,7 @@ private:
     QPointer<QLocalSocket> m_client;
     QPointer<QQuickWindow> m_window;
     QTimer *m_hideTimer = nullptr;
+    QTimer *m_focusTimer = nullptr;
     QByteArray m_readBuf;
 
     QString m_state = QStringLiteral("idle");
