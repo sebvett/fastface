@@ -7,7 +7,13 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-TARGET_USER="${SUDO_USER:-$(logname 2>/dev/null || echo sebastian)}"
+if [[ -n "${SUDO_USER:-}" ]]; then
+    TARGET_USER="$SUDO_USER"
+elif [[ -n "${PKEXEC_UID:-}" ]]; then
+    TARGET_USER="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+else
+    TARGET_USER="$(logname 2>/dev/null || echo sebastian)"
+fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="/var/lib/fastface/pam-backup-${STAMP}"
