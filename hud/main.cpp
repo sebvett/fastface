@@ -10,6 +10,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QTimer>
 #include <QUrl>
 
@@ -25,6 +26,7 @@ class HudController : public QObject
     Q_PROPERTY(bool confirmRequired READ confirmRequired NOTIFY changed)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY changed)
     Q_PROPERTY(QString bioMethod READ bioMethod NOTIFY changed)
+    Q_PROPERTY(QString detail READ detail NOTIFY changed)
 
 public:
     explicit HudController(const QString &sockPath, QObject *parent = nullptr)
@@ -48,6 +50,49 @@ public:
     bool confirmRequired() const { return m_confirm; }
     bool raceFprintd() const { return m_race; }
     QString bioMethod() const { return m_bioMethod; }
+    QString detail() const { return m_detail; }
+
+    static QScreen *findCameraScreen()
+    {
+        const auto screens = QGuiApplication::screens();
+        for (QScreen *s : screens) {
+            const QString n = s->name();
+            if (n.startsWith(QLatin1String("eDP"), Qt::CaseInsensitive) ||
+                n.startsWith(QLatin1String("LVDS"), Qt::CaseInsensitive) ||
+                n.startsWith(QLatin1String("DSI"), Qt::CaseInsensitive)) {
+                return s;
+            }
+        }
+        return QGuiApplication::primaryScreen();
+    }
+
+    void applyLayerScreen(bool grabKeys)
+    {
+        if (!m_window) {
+            return;
+        }
+        QScreen *camScreen = findCameraScreen();
+        if (camScreen && m_window->screen() != camScreen) {
+            if (!m_window->isVisible()) {
+                m_window->destroy();
+            }
+            m_window->setScreen(camScreen);
+        }
+        if (auto *layerWin = LayerShellQt::Window::get(m_window)) {
+            layerWin->setWantsToBeOnActiveScreen(false);
+            if (camScreen) {
+                layerWin->setScreen(camScreen);
+            }
+            layerWin->setLayer(LayerShellQt::Window::LayerOverlay);
+            layerWin->setAnchors(LayerShellQt::Window::AnchorTop);
+            layerWin->setMargins(QMargins(0, 10, 0, 0));
+            layerWin->setExclusiveZone(-1);
+            layerWin->setScope(QStringLiteral("fastface-hud"));
+            layerWin->setKeyboardInteractivity(
+                grabKeys ? LayerShellQt::Window::KeyboardInteractivityExclusive
+                         : LayerShellQt::Window::KeyboardInteractivityNone);
+        }
+    }
 
     void setWindow(QQuickWindow *win)
     {
@@ -55,14 +100,7 @@ public:
         if (!m_window) {
             return;
         }
-        if (auto *layerWin = LayerShellQt::Window::get(m_window)) {
-            layerWin->setLayer(LayerShellQt::Window::LayerOverlay);
-            layerWin->setAnchors(LayerShellQt::Window::AnchorTop);
-            layerWin->setMargins(QMargins(0, 10, 0, 0));
-            layerWin->setExclusiveZone(-1);
-            layerWin->setScope(QStringLiteral("fastface-hud"));
-            layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
-        }
+        applyLayerScreen(false);
         m_window->hide();
     }
 
@@ -199,16 +237,7 @@ private:
         if (!m_window) {
             return;
         }
-        if (auto *layerWin = LayerShellQt::Window::get(m_window)) {
-            layerWin->setLayer(LayerShellQt::Window::LayerOverlay);
-            layerWin->setAnchors(LayerShellQt::Window::AnchorTop);
-            layerWin->setMargins(QMargins(0, 10, 0, 0));
-            layerWin->setExclusiveZone(-1);
-            layerWin->setScope(QStringLiteral("fastface-hud"));
-            layerWin->setKeyboardInteractivity(
-                grabKeys ? LayerShellQt::Window::KeyboardInteractivityExclusive
-                         : LayerShellQt::Window::KeyboardInteractivityNone);
-        }
+        applyLayerScreen(grabKeys);
         m_window->show();
         if (grabKeys) {
             m_window->requestActivate();
@@ -228,6 +257,7 @@ private:
             m_service = parts.value(1, QStringLiteral("auth"));
             m_confirm = (parts.value(2) == QStringLiteral("1"));
             m_race = (parts.value(3) == QStringLiteral("1"));
+            m_detail = parts.size() > 4 ? parts.mid(4).join(QLatin1Char(' ')) : QString();
             m_userConfirmed = false;
             m_bioMethod.clear();
             m_state = QStringLiteral("scanning");
@@ -273,6 +303,7 @@ private:
     bool m_race = false;
     bool m_userConfirmed = false;
     QString m_bioMethod;
+    QString m_detail;
 };
 
 static QCoreApplication *g_app = nullptr;

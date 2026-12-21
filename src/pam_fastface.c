@@ -261,6 +261,67 @@ static void hud_send_line(int hud_fd, const char *line) {
     }
 }
 
+static void sanitize_text(char *dst, size_t dst_sz, const char *src) {
+    size_t j = 0;
+    int prev_space = 1;
+    for (size_t i = 0; src && src[i] != '\0' && j + 1 < dst_sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x20 || c == 0x7f) {
+            c = ' ';
+        }
+        if (c == ' ') {
+            if (prev_space) continue;
+            prev_space = 1;
+        } else {
+            prev_space = 0;
+        }
+        dst[j++] = (char)c;
+    }
+    while (j > 0 && dst[j - 1] == ' ') j--;
+    dst[j] = '\0';
+}
+
+static void read_caller_detail(const char *service, char *out, size_t out_sz) {
+    char parent[64] = {0};
+    char ppath[64];
+    snprintf(ppath, sizeof(ppath), "/proc/%ld/comm", (long)getppid());
+    int pfd = open(ppath, O_RDONLY | O_CLOEXEC);
+    if (pfd >= 0) {
+        ssize_t n = read(pfd, parent, sizeof(parent) - 1);
+        close(pfd);
+        if (n > 0) {
+            parent[n] = '\0';
+            sanitize_text(parent, sizeof(parent), parent);
+        }
+    }
+
+    char cmd_raw[256] = {0};
+    char cmd[128] = {0};
+    int cfd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) {
+        ssize_t n = read(cfd, cmd_raw, sizeof(cmd_raw) - 1);
+        close(cfd);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; i++) {
+                if (cmd_raw[i] == '\0') cmd_raw[i] = ' ';
+            }
+            cmd_raw[n] = '\0';
+            sanitize_text(cmd, sizeof(cmd), cmd_raw);
+        }
+    }
+
+    if (parent[0] && cmd[0]) {
+        snprintf(out, out_sz, "%s -> %s", parent, cmd);
+    } else if (cmd[0]) {
+        snprintf(out, out_sz, "%s", cmd);
+    } else if (parent[0]) {
+        snprintf(out, out_sz, "%s -> %s", parent, service);
+    } else {
+        out[0] = '\0';
+    }
+    sanitize_text(out, out_sz, out);
+}
+
 static const char *get_pam_service(pam_handle_t *pamh) {
     const void *item = NULL;
     if (pam_get_item(pamh, PAM_SERVICE, &item) == PAM_SUCCESS &&
@@ -311,9 +372,16 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     if (!opts.no_hud) {
         hud_fd = open_hud_sock(user);
         if (hud_fd >= 0) {
-            char start_msg[128];
-            snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d\n",
-                     service, opts.confirm ? 1 : 0, opts.race_fprintd ? 1 : 0);
+            char detail[112];
+            read_caller_detail(service, detail, sizeof(detail));
+            char start_msg[256];
+            if (detail[0]) {
+                snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d %.110s\n",
+                         service, opts.confirm ? 1 : 0, opts.race_fprintd ? 1 : 0, detail);
+            } else {
+                snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d\n",
+                         service, opts.confirm ? 1 : 0, opts.race_fprintd ? 1 : 0);
+            }
             hud_send_line(hud_fd, start_msg);
         } else if (opts.confirm) {
             pam_dbg(&opts, "confirm required but fastface-hud unavailable; falling back to password");

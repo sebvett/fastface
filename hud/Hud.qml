@@ -3,7 +3,7 @@ import QtQuick.Layouts
 
 Window {
     id: root
-    width: 376
+    width: 420
     height: 70
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -205,16 +205,18 @@ Window {
                         elide: Text.ElideRight
                         text: {
                             const methodStr = hud.raceFprintd ? "face or finger" : "face"
-                            if (hud.state === "scanning")
-                                return hud.confirmRequired
-                                    ? `Scanning ${methodStr} • Press Enter to allow`
-                                    : `Authentication for ${hud.service}`
+                            const hasDetail = hud.detail.length > 0
+                            if (hud.state === "scanning") {
+                                if (hud.confirmRequired)
+                                    return hasDetail ? `${hud.detail} • Enter to allow` : `Scanning ${methodStr} • Press Enter to allow`
+                                return hasDetail ? hud.detail : `Authentication for ${hud.service}`
+                            }
                             if (hud.state === "confirmed_early")
-                                return `Finishing ${methodStr} check…`
+                                return hasDetail ? `Finishing ${methodStr} • ${hud.detail}` : `Finishing ${methodStr} check…`
                             if (hud.state === "wait_enter")
-                                return `Press Enter to run ${hud.service} • Esc to cancel`
+                                return hasDetail ? `Enter to run: ${hud.detail}` : `Press Enter to run ${hud.service} • Esc to cancel`
                             if (hud.state === "ok")
-                                return hud.service
+                                return hasDetail ? hud.detail : hud.service
                             if (hud.state === "fail")
                                 return `Falling back to password (${hud.service})`
                             return ""
