@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/hud">
+        <file>Hud.qml</file>
+    </qresource>
+</RCC>

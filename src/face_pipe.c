@@ -361,10 +361,22 @@ static int load_ort_runtime(struct ff_face_pipe *p) {
 struct ff_face_pipe *ff_face_pipe_open(const char *det_model, const char *rec_model,
                                        int intra_threads, int rec_swap_rb) {
     if (!det_model || !det_model[0]) {
-        det_model = FF_DEFAULT_DET_MODEL;
+        if (access(FF_DEFAULT_DET_MODEL, R_OK) == 0) {
+            det_model = FF_DEFAULT_DET_MODEL;
+        } else if (access("models/face_detection_yunet_2023mar.onnx", R_OK) == 0) {
+            det_model = "models/face_detection_yunet_2023mar.onnx";
+        } else {
+            det_model = "/usr/share/irlume/models/face_detection_yunet_2023mar.onnx";
+        }
     }
     if (!rec_model || !rec_model[0]) {
-        rec_model = FF_DEFAULT_REC_MODEL;
+        if (access(FF_DEFAULT_REC_MODEL, R_OK) == 0) {
+            rec_model = FF_DEFAULT_REC_MODEL;
+        } else if (access("models/w600k_mbf.onnx", R_OK) == 0) {
+            rec_model = "models/w600k_mbf.onnx";
+        } else {
+            rec_model = "/usr/share/irlume/models/glintr100.onnx";
+        }
     }
     if (intra_threads < 1) {
         intra_threads = 1;

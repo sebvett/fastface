@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -31,6 +32,7 @@ extern char **environ;
 #define FF_PAM_DEFAULT_TIMEOUT_MS 2500
 #define FF_PAM_MIN_TIMEOUT_MS     100
 #define FF_PAM_MAX_TIMEOUT_MS     5000
+#define FF_PAM_CONFIRM_WAIT_MS    15000
 #define FF_FPRINTD_VERIFY_PATH    "/usr/bin/fprintd-verify"
 
 struct ff_pam_opts {
@@ -40,6 +42,8 @@ struct ff_pam_opts {
     int         no_ssh_bypass;
     int         debug;
     int         kwallet_hook;
+    int         confirm;
+    int         no_hud;
 };
 
 enum ff_sock_state {
@@ -88,6 +92,10 @@ static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
             opts->debug = 1;
         } else if (strcmp(a, "kwallet_hook") == 0) {
             opts->kwallet_hook = 1;
+        } else if (strcmp(a, "confirm") == 0) {
+            opts->confirm = 1;
+        } else if (strcmp(a, "no_hud") == 0) {
+            opts->no_hud = 1;
         }
     }
 }
@@ -209,6 +217,59 @@ static int reap_fprintd_nonblock(pid_t *pid, int *pidfd, int *exit_ok) {
     return 1; /* Finished */
 }
 
+static int open_hud_sock(const char *user) {
+    struct passwd pwd;
+    struct passwd *res = NULL;
+    char buf[4096];
+    if (getpwnam_r(user, &pwd, buf, sizeof(buf), &res) != 0 || !res) {
+        return -1;
+    }
+    char path[108];
+    int n = snprintf(path, sizeof(path), "/run/user/%lu/fastface-hud.sock",
+                     (unsigned long)res->pw_uid);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, (size_t)n + 1);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 ||
+        errno == EINPROGRESS) {
+        return fd;
+    }
+    close(fd);
+    return -1;
+}
+
+static void hud_send_line(int hud_fd, const char *line) {
+    if (hud_fd < 0 || !line) return;
+    size_t len = strlen(line);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = send(hud_fd, line + off, len - off, MSG_NOSIGNAL);
+        if (w > 0) {
+            off += (size_t)w;
+        } else if (w < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static const char *get_pam_service(pam_handle_t *pamh) {
+    const void *item = NULL;
+    if (pam_get_item(pamh, PAM_SERVICE, &item) == PAM_SUCCESS &&
+        item != NULL && ((const char *)item)[0] != '\0') {
+        return (const char *)item;
+    }
+    return "auth";
+}
+
 static void maybe_apply_kwallet_hook(pam_handle_t *pamh, const struct ff_pam_opts *opts) {
     if (!opts->kwallet_hook) return;
     /*
@@ -245,6 +306,24 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         return PAM_IGNORE;
     }
 
+    const char *service = get_pam_service(pamh);
+    int hud_fd = -1;
+    if (!opts.no_hud) {
+        hud_fd = open_hud_sock(user);
+        if (hud_fd >= 0) {
+            char start_msg[128];
+            snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d\n",
+                     service, opts.confirm ? 1 : 0, opts.race_fprintd ? 1 : 0);
+            hud_send_line(hud_fd, start_msg);
+        } else if (opts.confirm) {
+            pam_dbg(&opts, "confirm required but fastface-hud unavailable; falling back to password");
+            return PAM_IGNORE;
+        }
+    } else if (opts.confirm) {
+        pam_dbg(&opts, "confirm and no_hud both set; falling back to password");
+        return PAM_IGNORE;
+    }
+
     struct ff_request req;
     memset(&req, 0, sizeof(req));
     req.magic = FF_PROTO_MAGIC;
@@ -276,6 +355,10 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     }
 
     if (sock_fd < 0 && fprint_pid <= 0) {
+        if (hud_fd >= 0) {
+            hud_send_line(hud_fd, "DONE fail\n");
+            close(hud_fd);
+        }
         return PAM_IGNORE;
     }
 
@@ -283,12 +366,19 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     memset(&resp, 0, sizeof(resp));
     size_t req_off = 0;
     size_t resp_off = 0;
+    char hud_buf[256];
+    size_t hud_off = 0;
+
+    int bio_ok = 0;
+    int user_confirmed = opts.confirm ? 0 : 1;
+    int cancelled = 0;
 
     /* Allow slight grace period over daemon deadline for clean response delivery. */
     double deadline = pam_now_ms() + (double)opts.timeout_ms + 500.0;
     int pam_rc = PAM_IGNORE;
 
-    while (sock_fd >= 0 || fprint_pid > 0) {
+    while ((sock_fd >= 0 || fprint_pid > 0 || (bio_ok && opts.confirm && !user_confirmed && hud_fd >= 0)) &&
+           !cancelled) {
         double now = pam_now_ms();
         if (now >= deadline) {
             pam_dbg(&opts, "authentication deadline reached");
@@ -300,10 +390,11 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
             wait_ms = 50; /* Fallback polling interval if pidfd_open is unavailable. */
         }
 
-        struct pollfd fds[2];
+        struct pollfd fds[3];
         int nfds = 0;
         int sock_idx = -1;
         int pid_idx = -1;
+        int hud_idx = -1;
 
         if (sock_fd >= 0) {
             sock_idx = nfds;
@@ -319,12 +410,69 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
             fds[nfds].revents = 0;
             nfds++;
         }
+        if (hud_fd >= 0) {
+            hud_idx = nfds;
+            fds[nfds].fd = hud_fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
 
         int pr = poll(fds, (nfds_t)nfds, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             pam_dbg(&opts, "poll error: %s", strerror(errno));
             break;
+        }
+
+        /* Handle HUD responses (order-independent Enter confirmation / Esc cancel). */
+        if (hud_idx >= 0 && fds[hud_idx].revents != 0) {
+            short hre = fds[hud_idx].revents;
+            if (hre & POLLIN) {
+                while (hud_off < sizeof(hud_buf) - 1) {
+                    ssize_t r = read(hud_fd, hud_buf + hud_off, sizeof(hud_buf) - 1 - hud_off);
+                    if (r > 0) {
+                        hud_off += (size_t)r;
+                        hud_buf[hud_off] = '\0';
+                        if (strstr(hud_buf, "CANCELLED") != NULL) {
+                            cancelled = 1;
+                            break;
+                        }
+                        if (strstr(hud_buf, "CONFIRMED") != NULL) {
+                            user_confirmed = 1;
+                            pam_dbg(&opts, "user confirmed via HUD");
+                            if (bio_ok) {
+                                hud_send_line(hud_fd, "DONE ok\n");
+                                close(hud_fd);
+                                hud_fd = -1;
+                                maybe_apply_kwallet_hook(pamh, &opts);
+                                return PAM_SUCCESS;
+                            }
+                            /* Clear consumed buffer to avoid re-matching */
+                            hud_off = 0;
+                            hud_buf[0] = '\0';
+                        }
+                    } else if (r < 0 && errno == EINTR) {
+                        continue;
+                    } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        break;
+                    } else {
+                        close(hud_fd);
+                        hud_fd = -1;
+                        if (opts.confirm && !user_confirmed) {
+                            cancelled = 1;
+                        }
+                        break;
+                    }
+                }
+            } else if (hre & (POLLHUP | POLLERR)) {
+                close(hud_fd);
+                hud_fd = -1;
+                if (opts.confirm && !user_confirmed) {
+                    cancelled = 1;
+                }
+            }
+            if (cancelled) break;
         }
 
         /* Handle fastfaced Unix socket progress. */
@@ -397,11 +545,19 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         pam_dbg(&opts, "face match won (%ums sim=%.3f live=%.3f)",
                                 resp.latency_ms, resp.identity_score, resp.live_score);
                         kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
-                        maybe_apply_kwallet_hook(pamh, &opts);
-                        return PAM_SUCCESS;
+                        bio_ok = 1;
+                        hud_send_line(hud_fd, "BIO_OK face\n");
+                        if (!opts.confirm || user_confirmed) {
+                            hud_send_line(hud_fd, "DONE ok\n");
+                            if (hud_fd >= 0) close(hud_fd);
+                            maybe_apply_kwallet_hook(pamh, &opts);
+                            return PAM_SUCCESS;
+                        }
+                        deadline = pam_now_ms() + (double)FF_PAM_CONFIRM_WAIT_MS;
+                    } else {
+                        pam_dbg(&opts, "face verification failed status=%u msg=%s",
+                                resp.status, resp.message);
                     }
-                    pam_dbg(&opts, "face verification failed status=%u msg=%s",
-                            resp.status, resp.message);
                 }
             }
         }
@@ -416,16 +572,28 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         close(sock_fd);
                         sock_fd = -1;
                     }
-                    maybe_apply_kwallet_hook(pamh, &opts);
-                    return PAM_SUCCESS;
+                    bio_ok = 1;
+                    hud_send_line(hud_fd, "BIO_OK finger\n");
+                    if (!opts.confirm || user_confirmed) {
+                        hud_send_line(hud_fd, "DONE ok\n");
+                        if (hud_fd >= 0) close(hud_fd);
+                        maybe_apply_kwallet_hook(pamh, &opts);
+                        return PAM_SUCCESS;
+                    }
+                    deadline = pam_now_ms() + (double)FF_PAM_CONFIRM_WAIT_MS;
+                } else {
+                    pam_dbg(&opts, "fprintd-verify exited without match");
                 }
-                pam_dbg(&opts, "fprintd-verify exited without match");
             }
         }
     }
 
     if (sock_fd >= 0) close(sock_fd);
     kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
+    if (hud_fd >= 0) {
+        hud_send_line(hud_fd, cancelled ? "DONE cancel\n" : "DONE fail\n");
+        close(hud_fd);
+    }
     return pam_rc;
 }
 

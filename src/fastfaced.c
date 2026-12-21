@@ -603,6 +603,10 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     if (!dry_run && !cancelled && !g_stop && req->user[0] != '\0') {
         record_verify_result(d, req->user, (enum ff_resp_status)resp->status, ff_now_ms());
     }
+    log_msg("verify user=%s status=%u (%s) latency=%ums frames=%u sim=%.3f live=%.3f blink=%u ir_only=%u",
+            req->user[0] ? req->user : "-", resp->status, resp->message,
+            resp->latency_ms, resp->frames_used, resp->identity_score,
+            resp->live_score, resp->blink_seen, resp->used_ir_only);
 
     free(crop_bgr);
     free(fp);
@@ -740,6 +744,9 @@ static void handle_enroll(struct ff_daemon *d, int client_fd,
         }
     }
 
+    log_msg("enroll user=%s status=%u (%s) latency=%ums ir=%u rgb=%u",
+            req->user[0] ? req->user : "-", resp->status, resp->message,
+            resp->latency_ms, resp->enrolled_ir, resp->enrolled_rgb);
     free(crop_bgr);
     free(fp);
     free(ring);

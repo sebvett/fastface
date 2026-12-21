@@ -27,6 +27,7 @@ typedef struct pam_handle pam_handle_t;
 #define PAM_SILENT            0x8000
 
 /* Item types */
+#define PAM_SERVICE           1
 #define PAM_USER              2
 #define PAM_TTY               3
 #define PAM_RHOST             4

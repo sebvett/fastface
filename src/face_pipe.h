@@ -8,8 +8,8 @@
 #define FF_EMB_DIM        512
 #define FF_MAX_TEMPLATES  8
 
-#define FF_DEFAULT_DET_MODEL "/usr/share/irlume/models/face_detection_yunet_2023mar.onnx"
-#define FF_DEFAULT_REC_MODEL "/usr/share/irlume/models/glintr100.onnx"
+#define FF_DEFAULT_DET_MODEL "/var/lib/fastface/models/face_detection_yunet_2023mar.onnx"
+#define FF_DEFAULT_REC_MODEL "/var/lib/fastface/models/w600k_mbf.onnx"
 
 struct ff_face_det {
     float x;

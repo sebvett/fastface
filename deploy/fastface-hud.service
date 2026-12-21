@@ -1,0 +1,13 @@
+[Unit]
+Description=FastFace Biometric HUD & Sudo Confirmation Overlay
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fastface-hud
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

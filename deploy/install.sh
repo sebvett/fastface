@@ -18,14 +18,27 @@ TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="/var/lib/fastface/pam-backup-${STAMP}"
 
-echo "[1/7] Installing binaries, PAM module, and model..."
-install -d -m 0755 /usr/local/bin /usr/local/lib64/security
+echo "[1/7] Installing binaries, HUD, PAM module, and models..."
+install -d -m 0755 /usr/local/bin /usr/local/lib64/security /etc/systemd/user
 install -d -m 0755 /var/lib/fastface /var/lib/fastface/models
 install -d -m 0700 /var/lib/fastface/templates
 
 install -m 0755 "$REPO_DIR/build/fastface" /usr/local/bin/fastface
 install -m 0755 "$REPO_DIR/build/fastfaced" /usr/local/bin/fastfaced
 install -m 0755 "$REPO_DIR/build/pam_fastface.so" /usr/local/lib64/security/pam_fastface.so
+if [[ -f "$REPO_DIR/build/fastface-hud" ]]; then
+    install -m 0755 "$REPO_DIR/build/fastface-hud" /usr/local/bin/fastface-hud
+    install -m 0644 "$REPO_DIR/deploy/fastface-hud.service" /etc/systemd/user/fastface-hud.service
+else
+    echo "ERROR: $REPO_DIR/build/fastface-hud missing" >&2
+    exit 1
+fi
+if [[ -f "$REPO_DIR/models/face_detection_yunet_2023mar.onnx" ]]; then
+    install -m 0644 "$REPO_DIR/models/face_detection_yunet_2023mar.onnx" /var/lib/fastface/models/face_detection_yunet_2023mar.onnx
+else
+    echo "ERROR: $REPO_DIR/models/face_detection_yunet_2023mar.onnx missing" >&2
+    exit 1
+fi
 if [[ -f "$REPO_DIR/models/w600k_mbf.onnx" ]]; then
     install -m 0644 "$REPO_DIR/models/w600k_mbf.onnx" /var/lib/fastface/models/w600k_mbf.onnx
 else
@@ -37,6 +50,8 @@ echo "[2/7] Migrating enrolled template & calibration for user '$TARGET_USER'...
 if [[ -f "$TARGET_HOME/.local/share/fastface/user.fftpl" ]]; then
     install -m 0600 "$TARGET_HOME/.local/share/fastface/user.fftpl" "/var/lib/fastface/templates/${TARGET_USER}.fftpl"
     echo "  -> /var/lib/fastface/templates/${TARGET_USER}.fftpl"
+elif [[ -f "/var/lib/fastface/templates/${TARGET_USER}.fftpl" ]]; then
+    echo "  -> keeping existing /var/lib/fastface/templates/${TARGET_USER}.fftpl"
 else
     echo "  (warning: no user.fftpl found at $TARGET_HOME/.local/share/fastface/user.fftpl)"
 fi
@@ -45,16 +60,17 @@ if [[ -f "$TARGET_HOME/.local/share/fastface/calibration.bin" ]]; then
     echo "  -> /var/lib/fastface/calibration.bin"
 fi
 
-echo "[3/7] Disabling conflicting irlume units..."
+echo "[3/7] Disabling conflicting irlume units (keeping irlume package installed for comparison)..."
 for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
     systemctl stop "$u" 2>/dev/null || true
     systemctl disable "$u" 2>/dev/null || true
 done
 
-echo "[4/7] Installing and starting fastfaced.service..."
+echo "[4/7] Installing and restarting fastfaced.service..."
 install -m 0644 "$REPO_DIR/deploy/fastfaced.service" /etc/systemd/system/fastfaced.service
 systemctl daemon-reload
-systemctl enable --now fastfaced.service
+systemctl enable fastfaced.service
+systemctl restart fastfaced.service
 sleep 0.8
 systemctl is-active --quiet fastfaced.service
 /usr/local/bin/fastface status --user "$TARGET_USER"
@@ -67,12 +83,14 @@ for f in sudo polkit-1 kde plasmalogin; do
     fi
 done
 
-echo "[6/7] Installing fastface PAM configs (with fprintd racing + SSH bypass + password fallback)..."
-PAM_MOD="/usr/local/lib64/security/pam_fastface.so race_fprintd"
+echo "[6/7] Installing fastface PAM configs..."
+PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm"
+PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd"
+PAM_KDE="/usr/local/lib64/security/pam_fastface.so"
 
 cat > /etc/pam.d/sudo <<EOF
 #%PAM-1.0
-auth       sufficient                   $PAM_MOD
+auth       sufficient                   $PAM_SUDO
 auth       include      system-auth
 account    include      system-auth
 password   include      system-auth
@@ -83,7 +101,7 @@ EOF
 
 cat > /etc/pam.d/polkit-1 <<EOF
 #%PAM-1.0
-auth       sufficient                   $PAM_MOD
+auth       sufficient                   $PAM_POLKIT
 auth       include      system-auth
 account    include      system-auth
 password   include      system-auth
@@ -92,8 +110,9 @@ EOF
 
 cat > /etc/pam.d/kde <<EOF
 #%PAM-1.0
-auth       [success=1 default=ignore]   $PAM_MOD
+auth       [success=1 default=ignore]   $PAM_KDE
 auth       substack     password-auth
+auth       optional     pam_permit.so
 auth       include      postlogin
 
 account    required     pam_nologin.so
@@ -113,8 +132,9 @@ EOF
 cat > /etc/pam.d/plasmalogin <<EOF
 #%PAM-1.0
 auth       [success=done ignore=ignore default=bad] pam_selinux_permit.so
-auth       [success=1 default=ignore]   $PAM_MOD
+auth       [success=1 default=ignore]   $PAM_KDE
 auth       substack     password-auth
+auth       optional     pam_permit.so
 -auth      optional     pam_gnome_keyring.so
 -auth      optional     pam_kwallet5.so
 -auth      optional     pam_kwallet.so
@@ -142,8 +162,9 @@ EOF
 
 echo "[7/7] Relabeling SELinux contexts..."
 if command -v restorecon >/dev/null 2>&1; then
-    restorecon -Rv /usr/local/bin/fastface /usr/local/bin/fastfaced /usr/local/lib64/security/pam_fastface.so /var/lib/fastface /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/plasmalogin /etc/systemd/system/fastfaced.service >/dev/null 2>&1 || true
+    restorecon -Rv /usr/local/bin/fastface /usr/local/bin/fastfaced /usr/local/bin/fastface-hud /usr/local/lib64/security/pam_fastface.so /var/lib/fastface /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/plasmalogin /etc/systemd/system/fastfaced.service /etc/systemd/user/fastface-hud.service >/dev/null 2>&1 || true
 fi
 
 echo "Done! Backup saved at $BACKUP_DIR"
+echo "Now enable the user HUD service: systemctl --user daemon-reload && systemctl --user enable --now fastface-hud.service"
 echo "Rollback anytime with: sudo $REPO_DIR/deploy/uninstall.sh"

@@ -36,11 +36,24 @@ static const char *default_store_path(char *buf, size_t sz) {
     return buf;
 }
 
+static const char *default_det_model(void) {
+    if (access(FF_DEFAULT_DET_MODEL, R_OK) == 0) {
+        return FF_DEFAULT_DET_MODEL;
+    }
+    if (access("models/face_detection_yunet_2023mar.onnx", R_OK) == 0) {
+        return "models/face_detection_yunet_2023mar.onnx";
+    }
+    return "/usr/share/irlume/models/face_detection_yunet_2023mar.onnx";
+}
+
 static const char *default_rec_model(void) {
+    if (access(FF_DEFAULT_REC_MODEL, R_OK) == 0) {
+        return FF_DEFAULT_REC_MODEL;
+    }
     if (access("models/w600k_mbf.onnx", R_OK) == 0) {
         return "models/w600k_mbf.onnx";
     }
-    return FF_DEFAULT_REC_MODEL;
+    return "/usr/share/irlume/models/glintr100.onnx";
 }
 
 static void ensure_parent_dir(const char *path) {
@@ -822,7 +835,7 @@ int main(int argc, char **argv) {
     char cal_buf[512];
     const char *store = default_store_path(store_buf, sizeof(store_buf));
     const char *cal_path = NULL;
-    const char *det_model = FF_DEFAULT_DET_MODEL;
+    const char *det_model = default_det_model();
     const char *rec_model = default_rec_model();
     int threads = 4;
     int timeout_ms = 2500;
