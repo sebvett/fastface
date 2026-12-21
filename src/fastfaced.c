@@ -28,7 +28,7 @@
 
 #define FF_DEFAULT_THREADS      4
 #define FF_DEFAULT_TIMEOUT_MS   2500u
-#define FF_MAX_TIMEOUT_MS       15000u
+#define FF_MAX_TIMEOUT_MS       60000u
 #define FF_ENROLL_TIMEOUT_MS    5000u
 #define FF_ENROLL_TARGET_FRAMES 6
 #define FF_ENROLL_MAX_SIM       0.96f

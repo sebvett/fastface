@@ -15,17 +15,23 @@ Window {
     NumberAnimation on phase {
         from: 0.0
         to: Math.PI * 2.0
-        duration: 1400
+        duration: 1500
         loops: Animation.Infinite
-        running: root.visible && hud.state !== "ok" && hud.state !== "fail" && hud.state !== "idle"
+        running: root.visible && hud.state !== "idle" && hud.state !== "fail"
     }
 
-    onPhaseChanged: iconCanvas.requestPaint()
+    onPhaseChanged: {
+        topBarCanvas.requestPaint()
+        faceCanvas.requestPaint()
+        fingerCanvas.requestPaint()
+    }
 
     Connections {
         target: hud
         function onChanged() {
-            iconCanvas.requestPaint()
+            topBarCanvas.requestPaint()
+            faceCanvas.requestPaint()
+            fingerCanvas.requestPaint()
             if (root.visible) {
                 keyCatcher.forceActiveFocus()
             }
@@ -35,7 +41,9 @@ Window {
     onVisibleChanged: {
         if (visible) {
             keyCatcher.forceActiveFocus()
-            iconCanvas.requestPaint()
+            topBarCanvas.requestPaint()
+            faceCanvas.requestPaint()
+            fingerCanvas.requestPaint()
         }
     }
 
@@ -53,119 +61,184 @@ Window {
             anchors.fill: parent
             anchors.margins: 2
             radius: 18
+            clip: true
             color: "#ec181c22"
             border.width: 1.5
             border.color: {
-                if (hud.state === "ok") return "#d934d399"
-                if (hud.state === "fail") return "#d9f87171"
-                if (hud.state === "wait_enter" || hud.state === "confirmed_early") return "#b334d399"
-                return "#733daee9"
+                if (hud.state === "ok" || hud.state === "wait_enter") return "#cc34d399"
+                if (hud.state === "fail") return "#ccf87171"
+                if (hud.state === "confirmed_early") return "#9934d399"
+                return "#663daee9"
+            }
+
+            /* Top-edge camera-side light bar */
+            Canvas {
+                id: topBarCanvas
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: 5
+
+                onPaint: {
+                    const ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+
+                    if (hud.state === "fail") {
+                        ctx.fillStyle = "#f87171"
+                        ctx.fillRect(0, 0, width, 3)
+                        return
+                    }
+
+                    if (hud.state === "wait_enter" || hud.state === "ok") {
+                        const breathe = hud.state === "ok"
+                            ? 1.0
+                            : (0.65 + 0.35 * (0.5 + 0.5 * Math.sin(root.phase * 1.5)))
+                        ctx.fillStyle = `rgba(52, 211, 153, ${breathe})`
+                        ctx.fillRect(0, 0, width, 3)
+                        const glow = ctx.createLinearGradient(0, 0, 0, height)
+                        glow.addColorStop(0.0, `rgba(52, 211, 153, ${0.45 * breathe})`)
+                        glow.addColorStop(1.0, "rgba(52, 211, 153, 0.0)")
+                        ctx.fillStyle = glow
+                        ctx.fillRect(0, 0, width, height)
+                        return
+                    }
+
+                    /* Scanning / confirmed_early: sweeping glowing light beam under the camera */
+                    const isGreen = (hud.state === "confirmed_early")
+                    const rgb = isGreen ? "52, 211, 153" : "61, 174, 233"
+                    ctx.fillStyle = `rgba(${rgb}, 0.16)`
+                    ctx.fillRect(0, 0, width, 3)
+
+                    const sweep = 0.5 + 0.5 * Math.sin(root.phase)
+                    const beamW = Math.max(96, width * 0.32)
+                    const bx = (width - beamW) * sweep
+                    const grad = ctx.createLinearGradient(bx, 0, bx + beamW, 0)
+                    grad.addColorStop(0.0, `rgba(${rgb}, 0.0)`)
+                    grad.addColorStop(0.5, `rgba(${rgb}, 0.98)`)
+                    grad.addColorStop(1.0, `rgba(${rgb}, 0.0)`)
+                    ctx.fillStyle = grad
+                    ctx.fillRect(bx, 0, beamW, 3.5)
+                }
             }
 
             RowLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 16
                 anchors.rightMargin: 16
+                anchors.topMargin: 3
                 spacing: 12
 
-                Canvas {
-                    id: iconCanvas
-                    Layout.preferredWidth: 40
-                    Layout.preferredHeight: 40
+                /* Biometric indicator icons (face + optional fingerprint) */
+                Row {
                     Layout.alignment: Qt.AlignVCenter
+                    spacing: 6
 
-                    onPaint: {
-                        const ctx = getContext("2d")
-                        ctx.clearRect(0, 0, width, height)
-                        const cx = width / 2
-                        const cy = height / 2
+                    Canvas {
+                        id: faceCanvas
+                        width: 26
+                        height: 26
 
-                        if (hud.state === "ok") {
-                            ctx.fillStyle = "rgba(16, 185, 129, 0.24)"
+                        onPaint: {
+                            const ctx = getContext("2d")
+                            ctx.clearRect(0, 0, width, height)
+
+                            const authed = (hud.state === "wait_enter" || hud.state === "ok")
+                            const isFaceWin = authed && (hud.bioMethod === "face" || hud.bioMethod === "")
+                            const isOtherWin = authed && hud.bioMethod === "finger"
+                            const isFail = (hud.state === "fail")
+
+                            let col = "rgba(226, 238, 248, 0.92)"
+                            if (isFaceWin) col = "#34d399"
+                            else if (isOtherWin) col = "rgba(160, 176, 192, 0.28)"
+                            else if (isFail) col = "#f87171"
+                            else if (hud.state === "confirmed_early") col = "#7ee6bc"
+
+                            ctx.strokeStyle = col
+                            ctx.fillStyle = col
+                            ctx.lineWidth = 1.9
+                            ctx.lineCap = "round"
+                            ctx.lineJoin = "round"
+
+                            const m = 3, l = 5.5, w = width, h = height
+                            /* Corner brackets */
                             ctx.beginPath()
-                            ctx.arc(cx, cy, 17, 0, Math.PI * 2)
+                            ctx.moveTo(m, m + l); ctx.lineTo(m, m); ctx.lineTo(m + l, m)
+                            ctx.moveTo(w - m - l, m); ctx.lineTo(w - m, m); ctx.lineTo(w - m, m + l)
+                            ctx.moveTo(m, h - m - l); ctx.lineTo(m, h - m); ctx.lineTo(m + l, h - m)
+                            ctx.moveTo(w - m - l, h - m); ctx.lineTo(w - m, h - m); ctx.lineTo(w - m, h - m - l)
+                            ctx.stroke()
+
+                            /* Eyes */
+                            ctx.beginPath()
+                            ctx.arc(w * 0.36, h * 0.42, 1.35, 0, Math.PI * 2)
+                            ctx.fill()
+                            ctx.beginPath()
+                            ctx.arc(w * 0.64, h * 0.42, 1.35, 0, Math.PI * 2)
                             ctx.fill()
 
-                            ctx.strokeStyle = "#34d399"
-                            ctx.lineWidth = 2.6
+                            /* Nose bridge + subtle smile */
+                            ctx.lineWidth = 1.5
                             ctx.beginPath()
-                            ctx.arc(cx, cy, 16, 0, Math.PI * 2)
+                            ctx.moveTo(w * 0.50, h * 0.40)
+                            ctx.lineTo(w * 0.50, h * 0.56)
                             ctx.stroke()
 
                             ctx.beginPath()
-                            ctx.moveTo(cx - 7, cy + 0.5)
-                            ctx.lineTo(cx - 1.5, cy + 6)
-                            ctx.lineTo(cx + 8, cy - 5.5)
+                            ctx.arc(w * 0.50, h * 0.53, 4.4, Math.PI * 0.22, Math.PI * 0.78)
                             ctx.stroke()
-                            return
                         }
+                    }
 
-                        if (hud.state === "fail") {
-                            ctx.fillStyle = "rgba(248, 113, 113, 0.22)"
+                    Canvas {
+                        id: fingerCanvas
+                        width: 26
+                        height: 26
+                        visible: hud.raceFprintd
+
+                        onPaint: {
+                            const ctx = getContext("2d")
+                            ctx.clearRect(0, 0, width, height)
+
+                            const authed = (hud.state === "wait_enter" || hud.state === "ok")
+                            const isFingerWin = authed && hud.bioMethod === "finger"
+                            const isOtherWin = authed && (hud.bioMethod === "face" || hud.bioMethod === "")
+                            const isFail = (hud.state === "fail")
+
+                            let col = "rgba(226, 238, 248, 0.92)"
+                            if (isFingerWin) col = "#34d399"
+                            else if (isOtherWin) col = "rgba(160, 176, 192, 0.28)"
+                            else if (isFail) col = "#f87171"
+                            else if (hud.state === "confirmed_early") col = "#7ee6bc"
+
+                            ctx.strokeStyle = col
+                            ctx.lineWidth = 1.7
+                            ctx.lineCap = "round"
+
+                            const cx = width / 2
+                            const cy = height / 2 + 1.5
+
+                            /* Concentric fingerprint ridge arcs */
+                            const radii = [3.2, 6.2, 9.2]
+                            const spans = [
+                                [Math.PI * 1.15, Math.PI * 1.95],
+                                [Math.PI * 0.98, Math.PI * 2.12],
+                                [Math.PI * 1.05, Math.PI * 1.95]
+                            ]
+                            for (let i = 0; i < radii.length; i++) {
+                                ctx.beginPath()
+                                ctx.arc(cx, cy - 0.5, radii[i], spans[i][0], spans[i][1])
+                                ctx.stroke()
+                            }
+                            /* Lower ridge tails */
                             ctx.beginPath()
-                            ctx.arc(cx, cy, 17, 0, Math.PI * 2)
-                            ctx.fill()
-
-                            ctx.strokeStyle = "#f87171"
-                            ctx.lineWidth = 2.6
-                            ctx.beginPath()
-                            ctx.arc(cx, cy, 16, 0, Math.PI * 2)
-                            ctx.stroke()
-
-                            ctx.beginPath()
-                            ctx.moveTo(cx - 6, cy - 6)
-                            ctx.lineTo(cx + 6, cy + 6)
-                            ctx.moveTo(cx + 6, cy - 6)
-                            ctx.lineTo(cx - 6, cy + 6)
-                            ctx.stroke()
-                            return
-                        }
-
-                        const pulse = 0.5 + 0.5 * Math.sin(root.phase * 2.0)
-                        const isGreen = (hud.state === "wait_enter" || hud.state === "confirmed_early")
-                        const haloCol = isGreen
-                            ? `rgba(52, 211, 153, ${0.14 + 0.14 * pulse})`
-                            : `rgba(61, 174, 233, ${0.14 + 0.14 * pulse})`
-                        const ringCol = isGreen ? "rgba(52, 211, 153, 0.28)" : "rgba(61, 174, 233, 0.28)"
-                        const arcCol = isGreen ? "#34d399" : "#3daee9"
-
-                        ctx.fillStyle = haloCol
-                        ctx.beginPath()
-                        ctx.arc(cx, cy, 15 + 3 * pulse, 0, Math.PI * 2)
-                        ctx.fill()
-
-                        ctx.strokeStyle = ringCol
-                        ctx.lineWidth = 2.0
-                        ctx.beginPath()
-                        ctx.arc(cx, cy, 15, 0, Math.PI * 2)
-                        ctx.stroke()
-
-                        ctx.strokeStyle = arcCol
-                        ctx.lineWidth = 2.6
-                        ctx.beginPath()
-                        ctx.arc(cx, cy, 15, root.phase, root.phase + Math.PI * 0.72)
-                        ctx.stroke()
-
-                        if (hud.state === "wait_enter") {
-                            ctx.strokeStyle = "#34d399"
-                            ctx.lineWidth = 2.2
-                            ctx.beginPath()
-                            ctx.moveTo(cx - 6, cy + 0.5)
-                            ctx.lineTo(cx - 1.5, cy + 5)
-                            ctx.lineTo(cx + 6.5, cy - 4.5)
-                            ctx.stroke()
-                        } else {
-                            ctx.fillStyle = "rgba(245, 247, 250, 0.88)"
-                            ctx.beginPath()
-                            ctx.arc(cx - 4.2, cy - 2.0, 1.5, 0, Math.PI * 2)
-                            ctx.fill()
-                            ctx.beginPath()
-                            ctx.arc(cx + 4.2, cy - 2.0, 1.5, 0, Math.PI * 2)
-                            ctx.fill()
-                            ctx.strokeStyle = "rgba(245, 247, 250, 0.88)"
-                            ctx.lineWidth = 1.6
-                            ctx.beginPath()
-                            ctx.arc(cx, cy + 1.5, 4.8, Math.PI * 0.18, Math.PI * 0.82)
+                            ctx.moveTo(cx - 3.0, cy + 1.2)
+                            ctx.quadraticCurveTo(cx - 2.6, cy + 6.5, cx + 0.5, cy + 8.6)
+                            ctx.moveTo(cx, cy - 0.8)
+                            ctx.quadraticCurveTo(cx + 0.4, cy + 4.8, cx + 3.4, cy + 7.2)
+                            ctx.moveTo(cx + 3.2, cy + 1.2)
+                            ctx.quadraticCurveTo(cx + 3.8, cy + 4.6, cx + 6.0, cy + 6.0)
+                            ctx.moveTo(cx - 6.0, cy + 0.6)
+                            ctx.quadraticCurveTo(cx - 6.0, cy + 5.2, cx - 3.0, cy + 8.0)
                             ctx.stroke()
                         }
                     }
@@ -183,15 +256,14 @@ Window {
                         font.weight: Font.DemiBold
                         elide: Text.ElideRight
                         text: {
-                            const methodStr = hud.raceFprintd ? "face or finger" : "face"
                             if (hud.state === "scanning")
-                                return hud.confirmRequired ? `Approve ${hud.service}?` : `Verifying ${methodStr}…`
+                                return hud.confirmRequired ? `Approve ${hud.service}?` : "Authenticating…"
                             if (hud.state === "confirmed_early")
-                                return `${hud.service} approved`
+                                return "Approved — verifying…"
                             if (hud.state === "wait_enter")
-                                return `Verified (${hud.bioMethod || methodStr})`
+                                return "Verified — press Enter"
                             if (hud.state === "ok")
-                                return `Unlocked (${hud.bioMethod || "biometric"})`
+                                return "Unlocked"
                             if (hud.state === "fail")
                                 return "Not recognized"
                             return ""
@@ -204,21 +276,17 @@ Window {
                         font.pixelSize: 11
                         elide: Text.ElideRight
                         text: {
-                            const methodStr = hud.raceFprintd ? "face or finger" : "face"
                             const hasDetail = hud.detail.length > 0
-                            if (hud.state === "scanning") {
-                                if (hud.confirmRequired)
-                                    return hasDetail ? `${hud.detail} • Enter to allow` : `Scanning ${methodStr} • Press Enter to allow`
-                                return hasDetail ? hud.detail : `Authentication for ${hud.service}`
-                            }
+                            if (hud.state === "scanning")
+                                return hasDetail ? hud.detail : (hud.confirmRequired ? "Press Enter to allow" : hud.service)
                             if (hud.state === "confirmed_early")
-                                return hasDetail ? `Finishing ${methodStr} • ${hud.detail}` : `Finishing ${methodStr} check…`
+                                return hasDetail ? hud.detail : hud.service
                             if (hud.state === "wait_enter")
-                                return hasDetail ? `Enter to run: ${hud.detail}` : `Press Enter to run ${hud.service} • Esc to cancel`
+                                return hasDetail ? hud.detail : `Enter to run ${hud.service} • Esc to cancel`
                             if (hud.state === "ok")
                                 return hasDetail ? hud.detail : hud.service
                             if (hud.state === "fail")
-                                return `Falling back to password (${hud.service})`
+                                return `Password fallback (${hud.service})`
                             return ""
                         }
                     }

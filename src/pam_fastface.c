@@ -31,7 +31,7 @@ extern char **environ;
 
 #define FF_PAM_DEFAULT_TIMEOUT_MS 2500
 #define FF_PAM_MIN_TIMEOUT_MS     100
-#define FF_PAM_MAX_TIMEOUT_MS     15000
+#define FF_PAM_MAX_TIMEOUT_MS     60000
 #define FF_FPRINTD_VERIFY_PATH    "/usr/bin/fprintd-verify"
 
 struct ff_pam_opts {
