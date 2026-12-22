@@ -75,13 +75,19 @@ sleep 0.8
 systemctl is-active --quiet fastfaced.service
 /usr/local/bin/fastface status --user "$TARGET_USER"
 
-echo "[5/7] Backing up /etc/pam.d/{sudo,polkit-1,kde,plasmalogin} to $BACKUP_DIR..."
-install -d -m 0700 "$BACKUP_DIR"
-for f in sudo polkit-1 kde plasmalogin; do
-    if [[ -f "/etc/pam.d/$f" ]]; then
-        cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"
-    fi
-done
+EXISTING_BACKUP="$(ls -1d /var/lib/fastface/pam-backup-* 2>/dev/null | sort | head -n 1 || true)"
+if [[ -n "$EXISTING_BACKUP" && -d "$EXISTING_BACKUP" ]]; then
+    BACKUP_DIR="$EXISTING_BACKUP"
+    echo "[5/7] Keeping existing pre-fastface PAM backup at $BACKUP_DIR..."
+else
+    echo "[5/7] Backing up /etc/pam.d/{sudo,polkit-1,kde,plasmalogin} to $BACKUP_DIR..."
+    install -d -m 0700 "$BACKUP_DIR"
+    for f in sudo polkit-1 kde plasmalogin; do
+        if [[ -f "/etc/pam.d/$f" ]]; then
+            cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"
+        fi
+    done
+fi
 
 echo "[6/7] Installing fastface PAM configs..."
 PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm timeout=30000"
