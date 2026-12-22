@@ -36,7 +36,10 @@ jobs:
         run: |
           mkdir -p ~/rpmbuild/{SOURCES,RPMS,SRPMS}
           VERSION="$(awk '/^Version:/ {print $2}' packaging/fastface.spec)"
-          git archive --format=tar.gz --prefix="fastface-${VERSION}/" -o "$HOME/rpmbuild/SOURCES/fastface-${VERSION}.tar.gz" HEAD
+          mkdir -p "/tmp/fastface-${VERSION}"
+          cp -a . "/tmp/fastface-${VERSION}/"
+          rm -rf "/tmp/fastface-${VERSION}/.git" "/tmp/fastface-${VERSION}/public"
+          tar -C /tmp -czf "$HOME/rpmbuild/SOURCES/fastface-${VERSION}.tar.gz" "fastface-${VERSION}"
           rpmbuild -ba packaging/fastface.spec
           mkdir -p public/rpm
           cp -v ~/rpmbuild/RPMS/x86_64/*.rpm public/rpm/
