@@ -1,4 +1,5 @@
 build/
+exports/
 models/
 data/
 *.o

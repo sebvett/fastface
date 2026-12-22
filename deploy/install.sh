@@ -12,7 +12,11 @@ if [[ -n "${SUDO_USER:-}" ]]; then
 elif [[ -n "${PKEXEC_UID:-}" ]]; then
     TARGET_USER="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
 else
-    TARGET_USER="$(logname 2>/dev/null || echo sebastian)"
+    TARGET_USER="$(logname 2>/dev/null || true)"
+fi
+if [[ -z "${TARGET_USER:-}" ]]; then
+    echo "ERROR: could not determine target username (run via sudo/pkexec or set SUDO_USER)." >&2
+    exit 1
 fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 STAMP="$(date +%Y%m%d-%H%M%S)"

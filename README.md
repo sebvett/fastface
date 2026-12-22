@@ -1,33 +1,88 @@
 # fastface
 
-Low-latency, continuous-video dual-camera (IR + RGB) face authentication for Linux.
+Sub-500 ms, continuous-video, dual-camera (850 nm IR + RGB) face authentication for Linux — written from scratch in C11 with a native Qt6/`LayerShellQt` HUD and KDE Plasma 6 System Settings module.
 
-See [SPEC.md](SPEC.md) for the full design, measured hardware baseline, and phased plan.
+> **Benchmark highlight (Intel i7-1370P, same laptop & camera, 3 warm daemon runs):**  
+> **`412 ms` mean cold-open unlock** (`390 ms` best, right above the `360 ms` camera hardware floor) — **9.2× faster**, **10.9× less RAM**, and **46× smaller models** than `irlume 0.16.0`.
 
-Built from scratch in C for:
-- **Continuous streaming:** V4L2 `MMAP` ring buffer on IR (always-on in the dark) and RGB (opportunistic when lit), no multi-still cold-open batching.
-- **Fast early-exit verification:** Lightweight face detection/recognition + temporal liveness model over a short video window, unlocking as soon as confidence crosses threshold.
-- **Small footprint:** Clean C daemon + `pam_fastface.so`; TPM 2.0 sealing can be layered in later via `systemd-creds` / `tpm2-tss`.
+## Head-to-Head Results
 
-## Hardware baseline (measured)
-- Host: 13th Gen Intel Core i7-1370P (14c/20t), Iris Xe (`/dev/dri/renderD128`)
-- RGB: `/dev/video1` (`640x480 @ 30fps`, `YUYV`/`MJPG`)
-- IR: `/dev/video3` (`640x360 @ 30fps`, `GREY`)
-- Previous `irlume 0.16.0` baseline: `3.365 s` (successful match), `~35 s` (`deadline-expired` on first attempt)
+| Metric | `fastface` | `irlume 0.16.0` | Difference |
+|---|---:|---:|---|
+| Cold-open mean latency | **`411.9 ms`** (`390.2 ms` best) | `3,772.2 ms` (`3,358.6 ms` best) | **`9.2× faster`** |
+| Daemon peak RSS | **`107.0 MiB`** | `1,171.4 MiB` | **`10.9× less RAM`** |
+| Total model disk size | **`13.2 MB`** | `604.1 MB` | **`46× smaller`** |
+| Reliability (3-run bench) | **`3/3` (100%)** | `2/3` (`run 1` exited `rc=1`) | `0` failures |
+| Human impostor rejection | **`177/177` frames rejected** | — | `max 0.231` vs `0.690–0.770` genuine |
+| Phone screen spoof | **`0` IR face detections** | ViT PAD | Blocked natively at Stage 1 |
+
+## Key Features
+- **Continuous synchronized dual-camera streaming:** Parallel `pthread` V4L2 `MMAP` open (`134 ms` combined) on auto-discovered stable `/dev/v4l/by-path/*-video-index0` IR (`GREY`) + RGB (`YUYV`) pairs (`Δt ≈ 0.5 ms` @ `30 fps`). Cameras stay **OFF at 0 W** when idle.
+- **Fast lightweight ONNX pipeline (CPU):** YuNet 5-point detector (`~5 ms`), Umeyama `112×112` alignment, and MobileFaceNet `w600k_mbf.onnx` (`~8 ms`, `13 MB`, `~0.45 GFLOPs`) — zero iGPU wake overhead.
+- **Calibrated cross-spectral + temporal liveness (`0.03 ms/frame`):** Checks 850 nm IR reflectance vs RGB Y-plane (blocks emissive screens), Laplacian texture/glare, OLS-calibrated 3D stereo parallax (`dx`, `dy` vs inverse depth `d_norm`), micro-motion/yaw parallax, and blink fast-confirm bonus (never a mandatory wait). Seamless dark IR-only fallback when RGB luminance `< 20`.
+- **Native KDE Plasma 6 integration:**
+  - `fastface-hud`: Qt6/QML + `LayerShellQt` top-center pill pinned to the built-in laptop display (`eDP-*`) right below the camera bezel, with top-edge light-bar animation, face + fingerprint icons, caller/command display (`/proc/<ppid>/comm` + `/proc/self/cmdline`), and **order-independent Enter confirmation** on `sudo` & `pkexec` (guards against accidental/rogue background prompts).
+  - `kcm_fastface`: Native Plasma 6 System Settings module (`KQuickConfigModule` + Kirigami `FormCard`) under **Security & Privacy → Face Authentication**.
+- **Linux auth & security:** `SO_PEERCRED`-authenticated Unix socket daemon (`fastfaced`), hardened systemd unit, automatic SSH/remote bypass (`PAM_IGNORE`), parallel `fprintd-verify` racing on `sudo`/`polkit-1`, TPM 2.0 sealing (`systemd-creds`) for templates and optional KWallet `PAM_AUTHTOK` unsealing.
+
+## Default Settings
+
+| Setting | Default | Notes |
+|---|---|---|
+| Recognition model | `w600k_mbf.onnx` | 13 MB MobileFaceNet, 512-D L2-normalized embedding |
+| Detector model | `face_detection_yunet_2023mar.onnx` | 228 KB, fixed `640×640` input |
+| ONNX CPU threads | `4` | `inter_op=1`, `ORT_ENABLE_ALL` |
+| Lit / dark cosine threshold | `0.42` / `0.40` | Genuine: `0.69–0.77`, tested impostors: `0.02–0.23` |
+| Dark IR-only luma threshold | `20.0` | RGB Y-plane below `20` falls back to IR-only + temporal PAD |
+| Stereo sync tolerance | `5.0 ms` | Measured steady-state jitter is `0.4–0.6 ms` |
+| Scan timeout (`sudo`/`polkit-1`) | `30 s` | `Esc` cancels immediately to password; Enter wait is indefinite |
+| Scan timeout (`kde`/`plasmalogin`) | `4 s` | Hands-free; KDE's own `kde-fingerprint` runs in parallel |
+| Cooldown | `1 s` after `3` consecutive fails | Per-user rate limiting |
+| SSH / remote bypass | **ON** | Returns `PAM_IGNORE` if `PAM_RHOST`/`SSH_*` is set |
+| TPM 2.0 sealing | Optional (`--tpm-seal`) | Uses `systemd-creds` with `/dev/tpmrm0` |
 
 ## Build
+
+Requires `gcc`, `make`, `libonnxruntime.so.1` (system or bundled), and `libpam.so.0`. For the Qt6 HUD and Plasma 6 KCM, build inside a container/toolbox with `cmake`, `extra-cmake-modules`, `qt6-qtbase-devel`, `qt6-qtdeclarative-devel`, `layer-shell-qt-devel`, `kf6-kcmutils-devel`, `kf6-ki18n-devel`, `kf6-kcoreaddons-devel`, and `kf6-kirigami-addons-devel` (see [kcm/README.md](kcm/README.md)).
+
 ```sh
+# Core C binaries + PAM module (zero warnings, -Wall -Wextra -Werror)
 make
+
+# Offline liveness + real-clip impostor regression suite
+make test
+
+# Qt6/LayerShellQt HUD
+cmake -S hud -B build/hud -DCMAKE_BUILD_TYPE=Release
+cmake --build build/hud -j$(nproc)
+cp build/hud/fastface-hud build/fastface-hud
+
+# Place ONNX models in models/
+# - face_detection_yunet_2023mar.onnx
+# - w600k_mbf.onnx (InsightFace buffalo_sc)
 ```
 
-## Benchmarks
-```sh
-# Phase 1: V4L2 dual-camera streaming & sync benchmark
-./build/cam_bench 1500
+## Onboarding (First-Time Setup)
 
-# Phase 2: ONNX Runtime model latency sweep (1/2/4/6 threads)
-./build/ort_bench
+1. **Verify camera discovery:** `./build/fastface discover` (resolves stable `/dev/v4l/by-path/*-video-index0` IR + RGB pair).
+2. **Enroll your face:** `./build/fastface enroll` (captures 6 settled IR + up to 6 RGB embeddings, mode `0600`).
+3. **Calibrate stereo parallax (10 s):** `./build/fastface calibrate --seconds 10` (look Center → Up → Right → Down → Left → Far → Near; add `--save-video` only if collecting dev training data).
+4. **Verify standalone:** `./build/fastface verify` (confirm sub-500 ms match in lit and dark rooms).
+5. **Install daemon, HUD, and PAM configs:** `sudo ./deploy/install.sh` (automatically backs up `/etc/pam.d/{sudo,polkit-1,kde,plasmalogin}` once under `/var/lib/fastface/pam-backup-*` and relabels SELinux contexts), then enable the user HUD:
+   ```sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now fastface-hud.service
+   ```
+6. **Optional TPM 2.0 sealing:** `sudo fastface seal-templates` / `sudo fastface seal-wallet`.
+7. **Rollback anytime:** `sudo ./deploy/uninstall.sh`.
 
-# Phase 2: Parallel camera open + paired ring buffer + live ORT pipeline
-./build/ort_bench --live
-```
+## Documentation & Tooling
+- [SPEC.md](SPEC.md) — Architecture, hardware measurements, GPU/power/FLOPs analysis, and phased plan.
+- [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) — Candid comparison vs `irlume` and `howdy`, threat model, and residual risks.
+- [deploy/pam-snippets.md](deploy/pam-snippets.md) — Safe PAM cutover guide.
+- [kcm/README.md](kcm/README.md) — KDE Plasma 6 System Settings module build/install guide.
+- [tools/train_liveness.py](tools/train_liveness.py) — Compact (`< 500 KB` ONNX) PyTorch temporal + cross-spectral PAD trainer.
+- [tools/make_parallax_demo.py](tools/make_parallax_demo.py) & [tools/make_comparison_video.py](tools/make_comparison_video.py) — Demo/benchmark video generators.
+
+## License
+[MIT](LICENSE)

@@ -81,7 +81,7 @@ Low-latency, continuous-video, dual-camera (IR + RGB) face authentication for Li
   toolbox run -c fedora-toolbox-44 make
   toolbox run -c fedora-toolbox-44 ./build/cam_bench 1500
   ```
-- **Repo:** `/home/sebastian/dev/fastface` (branch `main`).
+- **Repo:** `<repo-root>` (branch `main`).
 - **Existing files:**
   - `src/cam_bench.c` — working dual-camera V4L2 `MMAP` streaming & timestamp-sync benchmark (commit `344d0a9`).
   - `src/cam_ring.{h,c}` — parallel-open dual-camera paired ring buffer (`5 ms` sync tolerance, IR-only dark fallback).
