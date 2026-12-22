@@ -25,10 +25,11 @@ static void print_usage(const char *prog) {
             "  %s enroll [--store FILE] [--rec-model PATH] [--det-model PATH] [--threads N] [--dark-thresh V]\n"
             "  %s verify [--dry-run] [--store FILE] [--cal-file PATH] [--rec-model PATH] [--det-model PATH] [--threads N] [--timeout MS] [--sim-thresh V] [--dark-thresh V]\n"
             "  %s calibrate [--save-video] [--cal-file PATH] [--seconds N] [--out-dir DIR] [--det-model PATH]\n"
+            "  %s setup [--seconds N] [--store FILE] [--cal-file PATH] [--save-video] [--out-dir DIR] [--det-model PATH] [--rec-model PATH]\n"
             "  %s record <label> <seconds> [--note DESC] [--out-dir DIR] [--det-model PATH]\n"
             "  %s seal-templates [--in FILE] [--out FILE]\n"
             "  %s seal-wallet [--out FILE]\n",
-            prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static const char *default_store_path(char *buf, size_t sz) {
@@ -816,6 +817,214 @@ static int cmd_calibrate(const char *cal_path, double seconds, int save_video,
     return 0;
 }
 
+static int cmd_setup(const char *store_path, const char *cal_path, double seconds,
+                     int save_video, const char *out_dir,
+                     const char *det_model, const char *rec_model) {
+    static const char *const PHASE_NAMES[6] = {
+        "center", "look_up", "look_right", "look_down", "look_left", "far_to_near"
+    };
+    static const char *const PHASE_PROMPTS[6] = {
+        "Look straight at the camera",
+        "Tilt / look UP slowly",
+        "Turn / look RIGHT slowly",
+        "Tilt / look DOWN slowly",
+        "Turn / look LEFT slowly",
+        "Move FAR back, then move NEAR the camera"
+    };
+
+    char rgb[FF_PATH_MAX] = {0}, ir[FF_PATH_MAX] = {0};
+    if (ff_v4l2_discover(rgb, sizeof(rgb), ir, sizeof(ir)) != 0) {
+        fprintf(stderr, "No IR camera found.\n");
+        return 1;
+    }
+    struct ff_face_pipe *pipe = ff_face_pipe_open(det_model, rec_model, 4, 0);
+    if (!pipe) return 1;
+
+    FILE *meta = NULL;
+    char clip_dir[512] = "";
+    if (save_video) {
+        snprintf(clip_dir, sizeof(clip_dir), "%s/calibration/clip_%ld", out_dir, (long)time(NULL));
+        char meta_path[560];
+        snprintf(meta_path, sizeof(meta_path), "%s/meta.json", clip_dir);
+        ensure_parent_dir(meta_path);
+        meta = fopen(meta_path, "w");
+        if (meta) {
+            fputs("{\"label\":\"setup\",\"note\":\"unified enroll + 360 + far_to_near\",\"frames\":[\n", meta);
+        }
+    }
+
+    struct ff_cam_ring *ring = calloc(1, sizeof(*ring));
+    struct ff_frame_pair *pair = calloc(1, sizeof(*pair));
+    struct cal_sample *samples = calloc(512, sizeof(*samples));
+    if (!ring || !pair || !samples || ff_cam_ring_start(ring, rgb[0] ? rgb : NULL, ir, 20.0) != 0) {
+        if (meta) fclose(meta);
+        free(samples);
+        free(ring);
+        free(pair);
+        ff_face_pipe_close(pipe);
+        return 1;
+    }
+
+    struct ff_template_store st;
+    memset(&st, 0, sizeof(st));
+    printf("Starting unified face setup (%.0f s)%s...\n",
+           seconds, save_video ? " [recording dev video]" : "");
+    fflush(stdout);
+
+    double t0 = ff_now_ms();
+    double deadline = t0 + seconds * 1000.0;
+    int last_phase = -1;
+    int seen_ir_frames = 0;
+    int n_samples = 0;
+    int vid_idx = 0;
+    double last_enroll_ms = 0.0;
+    struct ff_face_det ir_dets[4], rgb_dets[4];
+    uint8_t crop[112 * 112 * 3], g64[64 * 64];
+    float emb[FF_EMB_DIM];
+
+    while (ff_now_ms() < deadline && n_samples < 512) {
+        double now = ff_now_ms();
+        double elapsed_s = (now - t0) / 1000.0;
+        double frac = elapsed_s / seconds;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 0.999) frac = 0.999;
+        int phase = (int)(frac * 6.0);
+        if (phase != last_phase) {
+            last_phase = phase;
+            printf("PHASE %d %s %d%% — %s\n", phase, PHASE_NAMES[phase],
+                   (int)(frac * 100.0), PHASE_PROMPTS[phase]);
+            fflush(stdout);
+        }
+
+        if (ff_cam_ring_pop(ring, pair, 150) <= 0) continue;
+        seen_ir_frames++;
+        if (seen_ir_frames <= 2 && pair->ir_luma < 35.0) continue;
+
+        int ni = ff_detect_grey(pipe, pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline,
+                                0.65f, ir_dets, 4);
+        if (ni <= 0) continue;
+
+        int nr = 0;
+        if (pair->has_rgb && pair->rgb_luma >= 20.0) {
+            nr = ff_detect_yuyv(pipe, pair->rgb, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline,
+                                0.60f, rgb_dets, 4);
+        }
+
+        /* Collect up to 6 diverse IR + 6 RGB embeddings spread across the sweep. */
+        if (st.n_ir < 6 && (now - last_enroll_ms >= 900.0 || st.n_ir == 0)) {
+            ff_align_grey_112(pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline, ir_dets[0].kps, crop);
+            int edim = ff_rec_embed_112(pipe, crop, emb);
+            if (edim > 0 && ff_templates_add(&st, 1, emb, edim) == 0) {
+                last_enroll_ms = now;
+                if (nr > 0 && st.n_rgb < 6) {
+                    ff_align_yuyv_112(pair->rgb, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline, rgb_dets[0].kps, crop);
+                    if (ff_rec_embed_112(pipe, crop, emb) == edim) {
+                        (void)ff_templates_add(&st, 0, emb, edim);
+                    }
+                }
+            }
+        }
+
+        /* Collect paired RGB+IR stereo parallax samples. */
+        if (nr > 0) {
+            float ir_ed = eye_dist_f(&ir_dets[0]);
+            float rgb_ed = eye_dist_f(&rgb_dets[0]);
+            if (ir_ed >= 8.0f && rgb_ed >= 8.0f) {
+                float ir_cx = (ir_dets[0].x + 0.5f * ir_dets[0].w) / (float)pair->ir_w;
+                float ir_cy = (ir_dets[0].y + 0.5f * ir_dets[0].h) / (float)pair->ir_h;
+                float rgb_cx = (rgb_dets[0].x + 0.5f * rgb_dets[0].w) / (float)pair->rgb_w;
+                float rgb_cy = (rgb_dets[0].y + 0.5f * rgb_dets[0].h) / (float)pair->rgb_h;
+                float ir_diag = hypotf((float)pair->ir_w, (float)pair->ir_h);
+                float rgb_diag = hypotf((float)pair->rgb_w, (float)pair->rgb_h);
+
+                struct cal_sample *cs = &samples[n_samples++];
+                cs->d_norm = (double)(ir_ed / (float)pair->ir_w);
+                cs->dx = (double)(rgb_cx - ir_cx);
+                cs->dy = (double)(rgb_cy - ir_cy);
+                cs->scale_ratio = (double)((rgb_ed / rgb_diag) / (ir_ed / ir_diag));
+
+                if (meta) {
+                    char ir_file[64], rgb_file[64], full[600];
+                    snprintf(ir_file, sizeof(ir_file), "f_%04d_ir.raw", vid_idx);
+                    snprintf(rgb_file, sizeof(rgb_file), "f_%04d_rgb.raw", vid_idx);
+                    ff_align_grey_112(pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline, ir_dets[0].kps, crop);
+                    downsample_64(crop, g64);
+                    snprintf(full, sizeof(full), "%s/%s", clip_dir, ir_file);
+                    FILE *f = fopen(full, "wb");
+                    if (f) { fwrite(g64, 1, sizeof(g64), f); fclose(f); }
+                    ff_align_yuyv_112(pair->rgb, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline, rgb_dets[0].kps, crop);
+                    downsample_64(crop, g64);
+                    snprintf(full, sizeof(full), "%s/%s", clip_dir, rgb_file);
+                    f = fopen(full, "wb");
+                    if (f) { fwrite(g64, 1, sizeof(g64), f); fclose(f); }
+                    fprintf(meta,
+                            "%s{\"ts_ms\":%.2f,\"phase\":\"%s\",\"has_rgb\":1,\"ir_file\":\"%s\",\"rgb_file\":\"%s\","
+                            "\"d_norm\":%.4f,\"dx\":%.4f,\"dy\":%.4f,\"scale_ratio\":%.4f}\n",
+                            vid_idx ? "," : "", pair->ir_ktime_ms, PHASE_NAMES[phase], ir_file, rgb_file,
+                            cs->d_norm, cs->dx, cs->dy, cs->scale_ratio);
+                    vid_idx++;
+                }
+            }
+        }
+    }
+
+    if (meta) {
+        fprintf(meta, "]}\n");
+        fclose(meta);
+    }
+    ff_cam_ring_stop(ring);
+    free(ring);
+    free(pair);
+    ff_face_pipe_close(pipe);
+
+    if (st.n_ir < 2) {
+        fprintf(stderr, "Setup failed: only %u IR templates captured.\n", st.n_ir);
+        free(samples);
+        return 1;
+    }
+    ensure_parent_dir(store_path);
+    if (ff_templates_save(store_path, &st) != 0) {
+        fprintf(stderr, "Setup failed: could not save templates to %s\n", store_path);
+        free(samples);
+        return 1;
+    }
+
+    if (n_samples >= 10) {
+        struct ff_parallax_cal cal;
+        memset(&cal, 0, sizeof(cal));
+        cal.magic = FF_CAL_MAGIC;
+        cal.version = FF_CAL_VERSION;
+        cal.samples = (uint32_t)n_samples;
+        fit_ols(samples, n_samples, 0, &cal.ax, &cal.bx, &cal.tol_x);
+        fit_ols(samples, n_samples, 1, &cal.ay, &cal.by, &cal.tol_y);
+        double sr_sum = 0.0, sr_sum2 = 0.0;
+        for (int i = 0; i < n_samples; i++) {
+            sr_sum += samples[i].scale_ratio;
+            sr_sum2 += samples[i].scale_ratio * samples[i].scale_ratio;
+        }
+        double sr_mean = sr_sum / (double)n_samples;
+        double sr_var = sr_sum2 / (double)n_samples - sr_mean * sr_mean;
+        if (sr_var < 0.0) sr_var = 0.0;
+        double sr_rel = (sr_mean > 1e-6) ? (3.5 * sqrt(sr_var) / sr_mean) : 0.25;
+        if (sr_rel < 0.18) sr_rel = 0.18;
+        if (sr_rel > 0.45) sr_rel = 0.45;
+        cal.scale_ratio = (float)sr_mean;
+        cal.tol_scale = (float)sr_rel;
+        ensure_parent_dir(cal_path);
+        (void)ff_parallax_save(cal_path, &cal);
+    }
+    free(samples);
+
+    printf("PHASE 6 done 100%%\n");
+    printf("\n--- Unified Setup Summary ---\n");
+    printf("  templates   : %u IR + %u RGB saved to %s (mode 0600)\n", st.n_ir, st.n_rgb, store_path);
+    printf("  calibration : %d paired RGB+IR samples -> %s\n", n_samples, cal_path);
+    if (save_video && vid_idx > 0) {
+        printf("  dev_video   : %d aligned pairs saved to %s\n", vid_idx, clip_dir);
+    }
+    return 0;
+}
+
 static int cmd_seal_templates(const char *in_path, const char *out_path) {
     if (!ff_tpm_available()) {
         fprintf(stderr, "TPM 2.0 (/dev/tpmrm0) or systemd-creds not available.\n");
@@ -942,6 +1151,21 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--dark-thresh") == 0 && i + 1 < argc) dark_thresh = atof(argv[++i]);
         }
         return cmd_verify(dry_run, store, cal_path, det_model, rec_model, threads, timeout_ms, sim_thresh, dark_thresh);
+    }
+    if (strcmp(cmd, "setup") == 0) {
+        int save_video = 0;
+        double secs = 10.0;
+        const char *cpath = default_cal_path(cal_buf, sizeof(cal_buf));
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--save-video") == 0) save_video = 1;
+            else if (strcmp(argv[i], "--store") == 0 && i + 1 < argc) store = argv[++i];
+            else if (strcmp(argv[i], "--cal-file") == 0 && i + 1 < argc) cpath = argv[++i];
+            else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) secs = atof(argv[++i]);
+            else if (strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) out_dir = argv[++i];
+            else if (strcmp(argv[i], "--det-model") == 0 && i + 1 < argc) det_model = argv[++i];
+            else if (strcmp(argv[i], "--rec-model") == 0 && i + 1 < argc) rec_model = argv[++i];
+        }
+        return cmd_setup(store, cpath, secs >= 4.0 ? secs : 10.0, save_video, out_dir, det_model, rec_model);
     }
     if (strcmp(cmd, "calibrate") == 0) {
         int save_video = 0;

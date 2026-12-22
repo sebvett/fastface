@@ -41,7 +41,23 @@ Sub-500 ms, continuous-video, dual-camera (850 nm IR + RGB) face authentication 
 | SSH / remote bypass | **ON** | Returns `PAM_IGNORE` if `PAM_RHOST`/`SSH_*` is set |
 | TPM 2.0 sealing | Optional (`--tpm-seal`) | Uses `systemd-creds` with `/dev/tpmrm0` |
 
-## Build
+## Install (Fedora / Aurora / Bazzite RPM Repo)
+
+```sh
+sudo curl -fsSL https://sebvett.github.io/fastface/fastface.repo -o /etc/yum.repos.d/fastface.repo
+sudo dnf install fastface fastface-hud fastface-kcm
+# (or on rpm-ostree / Aurora: sudo rpm-ostree install fastface fastface-hud fastface-kcm)
+
+sudo fastface-fetch-models
+sudo systemctl enable --now fastfaced.service
+systemctl --user enable --now fastface-hud.service
+```
+
+Then open **System Settings → Security & Privacy → Face Authentication** and click **Set Up Face Authentication** (runs enrollment + 360°/far-to-near stereo parallax calibration in a single 10-second sweep), then flip **Enable for Login, Lock Screen & sudo**!
+
+*(On GNOME/XFCE/Sway/Hyprland or from CLI, run `fastface setup --seconds 10`.)*
+
+## Build from Source
 
 Requires `gcc`, `make`, `libonnxruntime.so.1` (system or bundled), and `libpam.so.0`. For the Qt6 HUD and Plasma 6 KCM, build inside a container/toolbox with `cmake`, `extra-cmake-modules`, `qt6-qtbase-devel`, `qt6-qtdeclarative-devel`, `layer-shell-qt-devel`, `kf6-kcmutils-devel`, `kf6-ki18n-devel`, `kf6-kcoreaddons-devel`, and `kf6-kirigami-addons-devel` (see [kcm/README.md](kcm/README.md)).
 
@@ -65,16 +81,15 @@ cp build/hud/fastface-hud build/fastface-hud
 ## Onboarding (First-Time Setup)
 
 1. **Verify camera discovery:** `./build/fastface discover` (resolves stable `/dev/v4l/by-path/*-video-index0` IR + RGB pair).
-2. **Enroll your face:** `./build/fastface enroll` (captures 6 settled IR + up to 6 RGB embeddings, mode `0600`).
-3. **Calibrate stereo parallax (10 s):** `./build/fastface calibrate --seconds 10` (look Center → Up → Right → Down → Left → Far → Near; add `--save-video` only if collecting dev training data).
-4. **Verify standalone:** `./build/fastface verify` (confirm sub-500 ms match in lit and dark rooms).
-5. **Install daemon, HUD, and PAM configs:** `sudo ./deploy/install.sh` (automatically backs up `/etc/pam.d/{sudo,polkit-1,kde,plasmalogin}` once under `/var/lib/fastface/pam-backup-*` and relabels SELinux contexts), then enable the user HUD:
+2. **One-shot setup (enroll + parallax calibration):** `./build/fastface setup --seconds 10` (look Center → Up → Right → Down → Left → Far → Near; captures 6 settled IR + up to 6 RGB templates and fits `calibration.bin`, both mode `0600`). *(Or run `enroll` and `calibrate` separately.)*
+3. **Verify standalone:** `./build/fastface verify` (confirm sub-500 ms match in lit and dark rooms).
+4. **Install daemon, HUD, and PAM configs:** `sudo ./deploy/install.sh` (automatically backs up `/etc/pam.d/{sudo,polkit-1,kde,plasmalogin}` once under `/var/lib/fastface/pam-backup-*` and relabels SELinux contexts), then enable the user HUD:
    ```sh
    systemctl --user daemon-reload
    systemctl --user enable --now fastface-hud.service
    ```
-6. **Optional TPM 2.0 sealing:** `sudo fastface seal-templates` / `sudo fastface seal-wallet`.
-7. **Rollback anytime:** `sudo ./deploy/uninstall.sh`.
+5. **Optional TPM 2.0 sealing:** `sudo fastface seal-templates` / `sudo fastface seal-wallet`.
+6. **Rollback anytime:** `sudo ./deploy/uninstall.sh`.
 
 ## Documentation & Tooling
 - [SPEC.md](SPEC.md) — Architecture, hardware measurements, GPU/power/FLOPs analysis, and phased plan.

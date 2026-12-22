@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ACTION="${1:-status}"
+BACKUP_ROOT="/var/lib/fastface"
+
+if [[ -f /usr/lib64/security/pam_fastface.so ]]; then
+    PAM_SO="/usr/lib64/security/pam_fastface.so"
+elif [[ -f /usr/local/lib64/security/pam_fastface.so ]]; then
+    PAM_SO="/usr/local/lib64/security/pam_fastface.so"
+else
+    echo "ERROR: pam_fastface.so not found in /usr/lib64/security or /usr/local/lib64/security" >&2
+    exit 1
+fi
+
+is_enabled() {
+    grep -q "pam_fastface\.so" /etc/pam.d/sudo 2>/dev/null
+}
+
+case "$ACTION" in
+status)
+    if is_enabled; then
+        echo "enabled"
+        exit 0
+    else
+        echo "disabled"
+        exit 1
+    fi
+    ;;
+enable)
+    if [[ $EUID -ne 0 ]]; then
+        echo "Run as root: pkexec $0 enable" >&2
+        exit 1
+    fi
+    EXISTING_BACKUP="$(ls -1d "$BACKUP_ROOT"/pam-backup-* 2>/dev/null | sort | head -n 1 || true)"
+    if [[ -z "$EXISTING_BACKUP" ]]; then
+        BACKUP_DIR="$BACKUP_ROOT/pam-backup-$(date +%Y%m%d-%H%M%S)"
+        install -d -m 0700 "$BACKUP_DIR"
+        for f in sudo polkit-1 kde plasmalogin; do
+            [[ -f "/etc/pam.d/$f" ]] && cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"
+        done
+    fi
+    for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
+        systemctl disable --now "$u" 2>/dev/null || true
+    done
+    PAM_SUDO="$PAM_SO race_fprintd confirm timeout=30000"
+    PAM_POLKIT="$PAM_SO race_fprintd confirm timeout=30000"
+    PAM_KDE="$PAM_SO timeout=4000"
+
+    cat > /etc/pam.d/sudo <<EOF
+#%PAM-1.0
+auth       sufficient                   $PAM_SUDO
+auth       include      password-auth
+account    include      system-auth
+password   include      system-auth
+session    optional     pam_keyinit.so revoke
+session    required     pam_limits.so
+session    include      system-auth
+EOF
+
+    cat > /etc/pam.d/polkit-1 <<EOF
+#%PAM-1.0
+auth       sufficient                   $PAM_POLKIT
+auth       include      password-auth
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth
+EOF
+
+    cat > /etc/pam.d/kde <<EOF
+#%PAM-1.0
+auth       [success=1 default=ignore]   $PAM_KDE
+auth       substack     password-auth
+auth       optional     pam_permit.so
+auth       include      postlogin
+
+account    required     pam_nologin.so
+account    include      password-auth
+
+password   include      password-auth
+
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+session    required     pam_selinux.so open
+session    optional     pam_keyinit.so force revoke
+session    required     pam_namespace.so
+session    include      password-auth
+session    include      postlogin
+EOF
+
+    cat > /etc/pam.d/plasmalogin <<EOF
+#%PAM-1.0
+auth       [success=done ignore=ignore default=bad] pam_selinux_permit.so
+auth       [success=1 default=ignore]   $PAM_KDE
+auth       substack     password-auth
+auth       optional     pam_permit.so
+-auth      optional     pam_gnome_keyring.so
+-auth      optional     pam_kwallet5.so
+-auth      optional     pam_kwallet.so
+-auth      optional     pam_oo7.so
+auth       include      postlogin
+
+account    required     pam_nologin.so
+account    include      password-auth
+
+password   include      password-auth
+
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+-session   optional     pam_ck_connector.so
+session    required     pam_selinux.so open
+session    optional     pam_keyinit.so force revoke
+session    required     pam_namespace.so
+session    include      password-auth
+-session   optional     pam_gnome_keyring.so auto_start
+-session   optional     pam_kwallet5.so auto_start
+-session   optional     pam_kwallet.so auto_start
+-session   optional     pam_oo7.so auto_start
+session    include      postlogin
+EOF
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/plasmalogin 2>/dev/null || true
+    fi
+    systemctl enable --now fastfaced.service 2>/dev/null || true
+    echo "enabled"
+    ;;
+disable)
+    if [[ $EUID -ne 0 ]]; then
+        echo "Run as root: pkexec $0 disable" >&2
+        exit 1
+    fi
+    BACKUP_DIR="$(ls -1d "$BACKUP_ROOT"/pam-backup-* 2>/dev/null | sort | head -n 1 || true)"
+    if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+        for f in sudo polkit-1 kde plasmalogin; do
+            [[ -f "$BACKUP_DIR/$f" ]] && cp -a "$BACKUP_DIR/$f" "/etc/pam.d/$f"
+        done
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/plasmalogin 2>/dev/null || true
+        fi
+        echo "disabled (restored from $BACKUP_DIR)"
+    else
+        echo "ERROR: no PAM backup found under $BACKUP_ROOT/pam-backup-*" >&2
+        exit 1
+    fi
+    ;;
+*)
+    echo "Usage: $0 <status|enable|disable>" >&2
+    exit 2
+    ;;
+esac

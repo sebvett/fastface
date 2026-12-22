@@ -2,7 +2,7 @@ CC      := gcc
 CFLAGS  := -O2 -Wall -Wextra -Werror -std=gnu11 -D_POSIX_C_SOURCE=200809L -isystem third_party -pthread
 LDFLAGS := -pthread
 ORT_LD  := -ldl -lm -pthread
-PAM_LIB := /usr/lib64/libpam.so.0
+PAM_LIB ?= $(shell test -f /usr/include/security/pam_modules.h && echo -lpam || echo /usr/lib64/libpam.so.0)
 BUILD   := build
 
 CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c

@@ -42,6 +42,7 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(double calibrationProgress READ calibrationProgress NOTIFY calibrationChanged)
     Q_PROPERTY(QString calibrationHint READ calibrationHint NOTIFY calibrationChanged)
     Q_PROPERTY(bool saveDevVideo READ saveDevVideo WRITE setSaveDevVideo NOTIFY calibrationChanged)
+    Q_PROPERTY(bool pamEnabled READ pamEnabled NOTIFY pamChanged)
 
     Q_PROPERTY(quint32 flagAllowDarkIr READ flagAllowDarkIr CONSTANT)
     Q_PROPERTY(quint32 flagRaceFprintd READ flagRaceFprintd CONSTANT)
@@ -102,6 +103,8 @@ public:
     Q_INVOKABLE void setOption(quint32 flag, bool enabled);
     Q_INVOKABLE void startCalibration();
     Q_INVOKABLE void stopCalibration();
+    Q_INVOKABLE void setPamEnabled(bool enabled);
+    bool pamEnabled() const;
 
 Q_SIGNALS:
     void socketPathChanged();
@@ -111,6 +114,7 @@ Q_SIGNALS:
     void resultChanged();
     void optionsChanged();
     void calibrationChanged();
+    void pamChanged();
 
 private Q_SLOTS:
     void onSocketConnected();
@@ -160,7 +164,8 @@ private:
     int m_calPhase = 0;
     double m_calProgress = 0.0;
     QString m_calHint;
-    bool m_saveDevVideo = true;
+    bool m_saveDevVideo = false;
+    bool m_pamEnabled = false;
     QProcess *m_calProc = nullptr;
     QByteArray m_calBuf;
 

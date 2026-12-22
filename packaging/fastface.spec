@@ -1,0 +1,140 @@
+Name:           fastface
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Sub-500 ms dual-camera (850 nm IR + RGB) face authentication for Linux
+License:        MIT
+URL:            https://github.com/sebvett/fastface
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  gcc
+BuildRequires:  gcc-c++
+BuildRequires:  make
+BuildRequires:  cmake
+BuildRequires:  extra-cmake-modules
+BuildRequires:  pam-devel
+BuildRequires:  systemd-rpm-macros
+BuildRequires:  qt6-qtbase-devel
+BuildRequires:  qt6-qtdeclarative-devel
+BuildRequires:  layer-shell-qt-devel
+BuildRequires:  kf6-kcmutils-devel
+BuildRequires:  kf6-ki18n-devel
+BuildRequires:  kf6-kcoreaddons-devel
+BuildRequires:  kf6-kirigami-addons-devel
+
+Requires:       onnxruntime
+Requires:       pam
+Requires:       polkit
+Requires:       curl
+Requires:       unzip
+
+%description
+Low-latency, continuous-video, dual-camera (850 nm IR + RGB) face authentication
+for Linux written in C11. Features parallel V4L2 MMAP streaming, OLS-calibrated
+stereo parallax liveness, TPM 2.0 template/KWallet sealing via systemd-creds,
+and automatic SSH/remote bypass.
+
+%package hud
+Summary:        Native Qt6/LayerShellQt HUD & sudo confirmation pill for fastface
+Requires:       %{name} = %{version}-%{release}
+Requires:       layer-shell-qt
+
+%description hud
+Minimal top-center Wayland overlay anchored under the laptop camera bezel with
+animated scanning bar, face/fingerprint icons, caller/command display, and
+order-independent Enter confirmation for sudo and pkexec.
+
+%package kcm
+Summary:        KDE Plasma 6 System Settings module for fastface
+Requires:       %{name} = %{version}-%{release}
+Requires:       kf6-kirigami-addons
+
+%description kcm
+Native Plasma 6 System Settings module (Security & Privacy -> Face Authentication)
+with unified 1-click enrollment + 360-degree stereo parallax calibration and
+one-click PAM enable/disable toggle.
+
+%prep
+%autosetup
+
+%build
+# Core C binaries + PAM module
+%make_build PAM_LIB=-lpam
+
+# Native Qt6 / LayerShellQt HUD
+cmake -S hud -B build/hud -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=%{_prefix}
+cmake --build build/hud %{?_smp_mflags}
+
+# Native KDE Plasma 6 System Settings KCM
+cmake -S kcm -B build/kcm -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=%{_prefix}
+cmake --build build/kcm %{?_smp_mflags}
+
+%install
+# Core binaries & PAM
+install -D -m 0755 build/fastface %{buildroot}%{_bindir}/fastface
+install -D -m 0755 build/fastfaced %{buildroot}%{_bindir}/fastfaced
+install -D -m 0755 deploy/fastface-fetch-models %{buildroot}%{_bindir}/fastface-fetch-models
+install -D -m 0755 deploy/fastface-pam-ctl %{buildroot}%{_libexecdir}/fastface-pam-ctl
+install -D -m 0755 build/pam_fastface.so %{buildroot}%{_libdir}/security/pam_fastface.so
+install -D -m 0644 deploy/uk.sebvett.fastface.policy %{buildroot}%{_datadir}/polkit-1/actions/uk.sebvett.fastface.policy
+
+# Runtime / state directories
+install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface
+install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface/models
+install -d -m 0700 %{buildroot}%{_sharedstatedir}/fastface/templates
+
+# Systemd system unit (rewrite /usr/local/bin -> /usr/bin)
+install -d -m 0755 %{buildroot}%{_unitdir}
+sed 's|/usr/local/bin/fastfaced|%{_bindir}/fastfaced|g' deploy/fastfaced.service \
+    > %{buildroot}%{_unitdir}/fastfaced.service
+chmod 0644 %{buildroot}%{_unitdir}/fastfaced.service
+
+# HUD binary + systemd user unit
+install -D -m 0755 build/hud/fastface-hud %{buildroot}%{_bindir}/fastface-hud
+install -d -m 0755 %{buildroot}%{_userunitdir}
+sed 's|/usr/local/bin/fastface-hud|%{_bindir}/fastface-hud|g' deploy/fastface-hud.service \
+    > %{buildroot}%{_userunitdir}/fastface-hud.service
+chmod 0644 %{buildroot}%{_userunitdir}/fastface-hud.service
+
+# KDE Plasma 6 KCM
+DESTDIR=%{buildroot} cmake --install build/kcm
+
+%post
+%systemd_post fastfaced.service
+
+%preun
+%systemd_preun fastfaced.service
+
+%postun
+%systemd_postun_with_restart fastfaced.service
+
+%post hud
+%systemd_user_post fastface-hud.service
+
+%preun hud
+%systemd_user_preun fastface-hud.service
+
+%files
+%license LICENSE
+%doc README.md SPEC.md docs/SECURITY_AUDIT.md
+%{_bindir}/fastface
+%{_bindir}/fastfaced
+%{_bindir}/fastface-fetch-models
+%{_libexecdir}/fastface-pam-ctl
+%{_libdir}/security/pam_fastface.so
+%{_unitdir}/fastfaced.service
+%{_datadir}/polkit-1/actions/uk.sebvett.fastface.policy
+%dir %{_sharedstatedir}/fastface
+%dir %{_sharedstatedir}/fastface/models
+%dir %attr(0700,root,root) %{_sharedstatedir}/fastface/templates
+
+%files hud
+%{_bindir}/fastface-hud
+%{_userunitdir}/fastface-hud.service
+
+%files kcm
+%{_libdir}/qt6/plugins/plasma/kcms/systemsettings/kcm_fastface.so
+%{_datadir}/applications/kcm_fastface.desktop
+
+%changelog
+* Mon Dec 21 2026 Sebastian Vetterlein <dev@sebvett.uk> - 0.1.0-1
+- Initial release: dual-camera IR+RGB auth, parallax calibration, Qt6 LayerShellQt HUD, Plasma 6 KCM, TPM 2.0 sealing

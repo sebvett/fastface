@@ -1,0 +1,6 @@
+[fastface]
+name=fastface — Fast dual-camera IR+RGB face authentication
+baseurl=https://sebvett.github.io/fastface/rpm/
+enabled=1
+gpgcheck=0
+repo_gpgcheck=0

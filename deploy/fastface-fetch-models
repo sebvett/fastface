@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODEL_DIR="${FASTFACE_MODEL_DIR:-/var/lib/fastface/models}"
+mkdir -p "$MODEL_DIR"
+
+YUNET_URL="https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+MBF_ZIP_URL="https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip"
+
+if [[ ! -s "$MODEL_DIR/face_detection_yunet_2023mar.onnx" ]]; then
+    echo "Downloading face_detection_yunet_2023mar.onnx..."
+    curl -fsSL -o "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp" "$YUNET_URL"
+    chmod 0644 "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp"
+    mv "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp" "$MODEL_DIR/face_detection_yunet_2023mar.onnx"
+else
+    echo "OK: face_detection_yunet_2023mar.onnx already present"
+fi
+
+if [[ ! -s "$MODEL_DIR/w600k_mbf.onnx" ]]; then
+    echo "Downloading w600k_mbf.onnx (InsightFace buffalo_sc)..."
+    TMPZIP="$(mktemp /tmp/fastface-mbf.XXXXXX.zip)"
+    trap 'rm -f "$TMPZIP"' EXIT
+    curl -fsSL -o "$TMPZIP" "$MBF_ZIP_URL"
+    unzip -o -j "$TMPZIP" "w600k_mbf.onnx" -d "$MODEL_DIR"
+    chmod 0644 "$MODEL_DIR/w600k_mbf.onnx"
+else
+    echo "OK: w600k_mbf.onnx already present"
+fi
+
+echo "Models ready in $MODEL_DIR"

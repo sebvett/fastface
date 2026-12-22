@@ -240,9 +240,9 @@ Kirigami.ScrollablePage {
             }
         }
 
-        /* Section 3: Guided Stereo Parallax Calibration */
+        /* Section 3: One-Click Face Setup (Enroll + 360° Calibration) */
         FormCard.FormHeader {
-            title: i18n("Stereo Parallax Calibration")
+            title: i18n("One-Click Face Setup")
         }
 
         FormCard.FormCard {
@@ -358,12 +358,27 @@ Kirigami.ScrollablePage {
 
                 contentItem: RowLayout {
                     QQC2.Button {
-                        text: kcm.calibrating ? i18n("Stop Calibration") : i18n("Run 360° + Far/Near Calibration")
+                        text: kcm.calibrating ? i18n("Stop Setup") : i18n("Set Up Face Authentication")
                         icon.name: kcm.calibrating ? "process-stop" : "camera-web"
+                        highlighted: !kcm.calibrating
                         enabled: !kcm.busy
                         onClicked: kcm.calibrating ? kcm.stopCalibration() : kcm.startCalibration()
                     }
                     Item { Layout.fillWidth: true }
+                }
+            }
+
+            FormCard.FormDelegateSeparator { above: calBtnRow; below: pamSwitch }
+
+            FormCard.FormSwitchDelegate {
+                id: pamSwitch
+                text: i18n("Enable for Login, Lock Screen & sudo")
+                description: i18n("Wires pam_fastface.so into sudo, polkit, KDE lock screen, and plasmalogin with password fallback.")
+                checked: kcm.pamEnabled
+                enabled: !kcm.calibrating
+                onToggled: {
+                    kcm.setPamEnabled(checked);
+                    checked = Qt.binding(() => kcm.pamEnabled);
                 }
             }
         }

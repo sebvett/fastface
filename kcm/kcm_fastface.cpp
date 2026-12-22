@@ -3,6 +3,7 @@
 #include <KLocalizedString>
 #include <KPluginFactory>
 
+#include <QFile>
 #include <QRegularExpression>
 #include <QTimer>
 
@@ -45,6 +46,12 @@ FastfaceKcm::FastfaceKcm(QObject *parent, const KPluginMetaData &metaData)
             this, &FastfaceKcm::onSocketError);
     connect(m_timeoutTimer, &QTimer::timeout,
             this, &FastfaceKcm::onRequestTimeout);
+
+    m_pamEnabled = false;
+    QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
+    if (sudoPam.open(QIODevice::ReadOnly)) {
+        m_pamEnabled = sudoPam.readAll().contains("pam_fastface.so");
+    }
 
     QTimer::singleShot(0, this, &FastfaceKcm::refreshStatus);
 }
@@ -130,11 +137,14 @@ void FastfaceKcm::startCalibration()
     Q_EMIT calibrationChanged();
 
     QStringList args;
-    args << QStringLiteral("calibrate") << QStringLiteral("--seconds") << QStringLiteral("10");
+    args << QStringLiteral("setup") << QStringLiteral("--seconds") << QStringLiteral("10");
     if (m_saveDevVideo) {
         args << QStringLiteral("--save-video");
     }
-    m_calProc->start(QStringLiteral("/usr/local/bin/fastface"), args);
+    const QString bin = QFile::exists(QStringLiteral("/usr/bin/fastface"))
+        ? QStringLiteral("/usr/bin/fastface")
+        : QStringLiteral("/usr/local/bin/fastface");
+    m_calProc->start(bin, args);
 }
 
 void FastfaceKcm::stopCalibration()
@@ -142,6 +152,36 @@ void FastfaceKcm::stopCalibration()
     if (m_calProc && m_calProc->state() != QProcess::NotRunning) {
         m_calProc->terminate();
     }
+}
+
+bool FastfaceKcm::pamEnabled() const
+{
+    return m_pamEnabled;
+}
+
+void FastfaceKcm::setPamEnabled(bool enabled)
+{
+    const QString ctl = QFile::exists(QStringLiteral("/usr/libexec/fastface-pam-ctl"))
+        ? QStringLiteral("/usr/libexec/fastface-pam-ctl")
+        : QStringLiteral("/usr/local/libexec/fastface-pam-ctl");
+    auto *proc = new QProcess(this);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc, enabled](int exitCode, QProcess::ExitStatus st) {
+        proc->deleteLater();
+        if (st == QProcess::NormalExit && exitCode == 0) {
+            m_pamEnabled = enabled;
+            m_lastMessage = enabled
+                ? i18n("Enabled fastface for sudo, polkit, lock screen, and login.")
+                : i18n("Disabled fastface PAM integration (restored original PAM configs).");
+            m_lastStatus = static_cast<int>(FF_RESP_OK);
+        } else {
+            m_lastMessage = i18n("Failed to update PAM configuration.");
+            m_lastStatus = static_cast<int>(FF_RESP_ERROR);
+        }
+        Q_EMIT pamChanged();
+        Q_EMIT resultChanged();
+    });
+    proc->start(QStringLiteral("pkexec"), { ctl, enabled ? QStringLiteral("enable") : QStringLiteral("disable") });
 }
 
 QString FastfaceKcm::socketPath() const

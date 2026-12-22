@@ -1,0 +1,78 @@
+name: Build & Publish RPM Repo
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-rpm:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          dnf install -y \
+            rpm-build createrepo_c tar gzip \
+            gcc gcc-c++ make cmake extra-cmake-modules \
+            pam-devel systemd-rpm-macros \
+            qt6-qtbase-devel qt6-qtdeclarative-devel layer-shell-qt-devel \
+            kf6-kcmutils-devel kf6-ki18n-devel kf6-kcoreaddons-devel kf6-kirigami-addons-devel
+
+      - name: Build RPMs and DNF repodata
+        run: |
+          mkdir -p ~/rpmbuild/{SOURCES,RPMS,SRPMS}
+          VERSION="$(awk '/^Version:/ {print $2}' packaging/fastface.spec)"
+          git archive --format=tar.gz --prefix="fastface-${VERSION}/" -o "$HOME/rpmbuild/SOURCES/fastface-${VERSION}.tar.gz" HEAD
+          rpmbuild -ba packaging/fastface.spec
+          mkdir -p public/rpm
+          cp -v ~/rpmbuild/RPMS/x86_64/*.rpm public/rpm/
+          createrepo_c public/rpm/
+          cp packaging/fastface.repo public/fastface.repo
+          cat > public/index.html <<'HTML'
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>fastface RPM Repository</title>
+          <style>body{font-family:system-ui,sans-serif;max-width:680px;margin:3rem auto;padding:0 1rem;background:#0f141b;color:#e6edf3}pre{background:#1a222d;padding:1rem;border-radius:8px;overflow:auto}a{color:#38bdf8}</style>
+          <h1>fastface RPM Repository</h1>
+          <p>Install on Fedora / Aurora / Bazzite:</p>
+          <pre>sudo curl -fsSL https://sebvett.github.io/fastface/fastface.repo -o /etc/yum.repos.d/fastface.repo
+          sudo dnf install fastface fastface-hud fastface-kcm
+          # (or on rpm-ostree / Aurora: sudo rpm-ostree install fastface fastface-hud fastface-kcm)
+          sudo fastface-fetch-models</pre>
+          <p><a href="rpm/">Browse RPM directory</a></p>
+          HTML
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - name: Upload RPMs to GitHub Release (on tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: public/rpm/*.rpm
+
+  deploy-pages:
+    needs: build-rpm
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
