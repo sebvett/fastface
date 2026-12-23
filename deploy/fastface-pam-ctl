@@ -18,8 +18,220 @@ else
     exit 1
 fi
 
-is_enabled() {
+is_sudo_enabled() {
     grep -q "pam_fastface\.so" /etc/pam.d/sudo 2>/dev/null
+}
+
+is_lock_enabled() {
+    grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null
+}
+
+is_login_enabled() {
+    grep -q "pam_fastface\.so" /etc/pam.d/plasmalogin 2>/dev/null
+}
+
+is_enabled() {
+    is_sudo_enabled || is_lock_enabled || is_login_enabled
+}
+
+find_backup_dir() {
+    ls -1d "$BACKUP_ROOT"/pam-backup-* 2>/dev/null | sort | head -n 1 || true
+}
+
+ensure_backup() {
+    local existing
+    existing="$(find_backup_dir)"
+    if [[ -z "$existing" ]]; then
+        BACKUP_DIR="$BACKUP_ROOT/pam-backup-$(date +%Y%m%d-%H%M%S)"
+        install -d -m 0700 "$BACKUP_DIR"
+        for f in sudo polkit-1 kde kde-face plasmalogin; do
+            [[ -f "/etc/pam.d/$f" ]] && cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"
+        done
+        [[ -f /etc/xdg/kscreenlockerrc ]] && cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"
+    else
+        BACKUP_DIR="$existing"
+        if [[ ! -f "$BACKUP_DIR/kde-face" && -f /etc/pam.d/kde-face ]] && ! grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
+            cp -a /etc/pam.d/kde-face "$BACKUP_DIR/kde-face"
+        fi
+        if [[ ! -f "$BACKUP_DIR/kscreenlockerrc" && -f /etc/xdg/kscreenlockerrc ]] && ! grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
+            cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"
+        fi
+    fi
+}
+
+enable_sudo() {
+    local factors
+    factors="$(current_factors)"
+    local pam_sudo="$PAM_SO factors=$factors timeout=30000"
+    local pam_polkit="$PAM_SO factors=$factors timeout=30000"
+
+    cat > /etc/pam.d/sudo <<EOF
+#%PAM-1.0
+auth       sufficient                   $pam_sudo
+auth       include      password-auth
+account    include      system-auth
+password   include      system-auth
+session    optional     pam_keyinit.so revoke
+session    required     pam_limits.so
+session    include      system-auth
+EOF
+
+    cat > /etc/pam.d/polkit-1 <<EOF
+#%PAM-1.0
+auth       sufficient                   $pam_polkit
+auth       include      password-auth
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth
+EOF
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 2>/dev/null || true
+    fi
+}
+
+enable_lock() {
+    local pam_kde_face="$PAM_SO no_hud timeout=4000"
+
+    # Keep /etc/pam.d/kde as stock password auth (migrate off older fastface/irlume installs if needed).
+    if grep -qE "pam_(fastface|irlume)\.so" /etc/pam.d/kde 2>/dev/null; then
+        if [[ -f "$BACKUP_DIR/kde" ]] && ! grep -qE "pam_(fastface|irlume)\.so" "$BACKUP_DIR/kde" 2>/dev/null; then
+            cp -a "$BACKUP_DIR/kde" /etc/pam.d/kde
+        else
+            cat > /etc/pam.d/kde <<EOF
+#%PAM-1.0
+auth       substack     password-auth
+auth       include      postlogin
+
+account    required     pam_nologin.so
+account    include      password-auth
+
+password   include      password-auth
+
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+session    required     pam_selinux.so open
+session    optional     pam_keyinit.so force revoke
+session    required     pam_namespace.so
+session    include      password-auth
+session    include      postlogin
+EOF
+        fi
+    fi
+
+    cat > /etc/pam.d/kde-face <<EOF
+#%PAM-1.0
+auth       [success=done default=bad]   $pam_kde_face
+auth       required     pam_deny.so
+
+account    required     pam_nologin.so
+account    include      password-auth
+
+password   include      password-auth
+
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+session    required     pam_selinux.so open
+session    optional     pam_keyinit.so force revoke
+session    required     pam_namespace.so
+session    include      password-auth
+session    include      postlogin
+EOF
+
+    # Enable the native Face authenticator in KDE Plasma 6.8+ kscreenlocker.
+    install -d -m 0755 /etc/xdg
+    if [[ ! -f /etc/xdg/kscreenlockerrc ]] || grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
+        cat > /etc/xdg/kscreenlockerrc <<EOF
+# Managed by fastface
+[Authenticators]
+Face=true
+EOF
+    elif command -v kwriteconfig6 >/dev/null 2>&1; then
+        kwriteconfig6 --file /etc/xdg/kscreenlockerrc --group Authenticators --key Face true
+    elif ! grep -q "^\[Authenticators\]" /etc/xdg/kscreenlockerrc 2>/dev/null; then
+        printf '\n[Authenticators]\nFace=true\n' >> /etc/xdg/kscreenlockerrc
+    fi
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/kde /etc/pam.d/kde-face /etc/xdg/kscreenlockerrc 2>/dev/null || true
+    fi
+}
+
+enable_login() {
+    local pam_login="$PAM_SO timeout=4000"
+
+    cat > /etc/pam.d/plasmalogin <<EOF
+#%PAM-1.0
+auth       [success=done ignore=ignore default=bad] pam_selinux_permit.so
+auth       [success=1 default=ignore]   $pam_login
+auth       substack     password-auth
+auth       optional     pam_permit.so
+-auth      optional     pam_gnome_keyring.so
+-auth      optional     pam_kwallet5.so
+-auth      optional     pam_kwallet.so
+-auth      optional     pam_oo7.so
+auth       include      postlogin
+
+account    required     pam_nologin.so
+account    include      password-auth
+
+password   include      password-auth
+
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+-session   optional     pam_ck_connector.so
+session    required     pam_selinux.so open
+session    optional     pam_keyinit.so force revoke
+session    required     pam_namespace.so
+session    include      password-auth
+-session   optional     pam_gnome_keyring.so auto_start
+-session   optional     pam_kwallet5.so auto_start
+-session   optional     pam_kwallet.so auto_start
+-session   optional     pam_oo7.so auto_start
+session    include      postlogin
+EOF
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/plasmalogin 2>/dev/null || true
+    fi
+}
+
+disable_sudo() {
+    local backup_dir="$1"
+    for f in sudo polkit-1; do
+        [[ -f "$backup_dir/$f" ]] && cp -a "$backup_dir/$f" "/etc/pam.d/$f"
+    done
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 2>/dev/null || true
+    fi
+}
+
+disable_lock() {
+    local backup_dir="$1"
+    [[ -f "$backup_dir/kde" ]] && cp -a "$backup_dir/kde" /etc/pam.d/kde
+    if [[ -f "$backup_dir/kde-face" ]]; then
+        cp -a "$backup_dir/kde-face" /etc/pam.d/kde-face
+    elif [[ -f /etc/pam.d/kde-face ]] && grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
+        rm -f /etc/pam.d/kde-face
+    fi
+    if [[ -f "$backup_dir/kscreenlockerrc" ]]; then
+        cp -a "$backup_dir/kscreenlockerrc" /etc/xdg/kscreenlockerrc
+    elif [[ -f /etc/xdg/kscreenlockerrc ]] && grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
+        rm -f /etc/xdg/kscreenlockerrc
+    fi
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/kde 2>/dev/null || true
+        [[ -f /etc/pam.d/kde-face ]] && restorecon /etc/pam.d/kde-face 2>/dev/null || true
+        [[ -f /etc/xdg/kscreenlockerrc ]] && restorecon /etc/xdg/kscreenlockerrc 2>/dev/null || true
+    fi
+}
+
+disable_login() {
+    local backup_dir="$1"
+    [[ -f "$backup_dir/plasmalogin" ]] && cp -a "$backup_dir/plasmalogin" /etc/pam.d/plasmalogin
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/plasmalogin 2>/dev/null || true
+    fi
 }
 
 # Required steps for sudo/polkit: any of face, finger, hand, enter; all selected are
@@ -77,187 +289,65 @@ normalize)        # print the canonical form of a factor list, or fail
     normalize_factors "${2:-}"
     ;;
 status)
-    if is_enabled; then
-        echo "enabled"
-        exit 0
-    else
-        echo "disabled"
-        exit 1
-    fi
+    TARGET="${2:-all}"
+    case "$TARGET" in
+        all)   is_enabled && { echo "enabled"; exit 0; } || { echo "disabled"; exit 1; } ;;
+        lock)  is_lock_enabled && { echo "enabled"; exit 0; } || { echo "disabled"; exit 1; } ;;
+        login) is_login_enabled && { echo "enabled"; exit 0; } || { echo "disabled"; exit 1; } ;;
+        sudo)  is_sudo_enabled && { echo "enabled"; exit 0; } || { echo "disabled"; exit 1; } ;;
+        *)     echo "Usage: $0 status [lock|login|sudo]" >&2; exit 2 ;;
+    esac
     ;;
 enable)
     if [[ $EUID -ne 0 ]]; then
-        echo "Run as root: pkexec $0 enable" >&2
+        echo "Run as root: pkexec $0 enable [lock|login|sudo]" >&2
         exit 1
     fi
-    EXISTING_BACKUP="$(ls -1d "$BACKUP_ROOT"/pam-backup-* 2>/dev/null | sort | head -n 1 || true)"
-    if [[ -z "$EXISTING_BACKUP" ]]; then
-        BACKUP_DIR="$BACKUP_ROOT/pam-backup-$(date +%Y%m%d-%H%M%S)"
-        install -d -m 0700 "$BACKUP_DIR"
-        for f in sudo polkit-1 kde kde-face plasmalogin; do
-            [[ -f "/etc/pam.d/$f" ]] && cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"
-        done
-        [[ -f /etc/xdg/kscreenlockerrc ]] && cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"
-    else
-        BACKUP_DIR="$EXISTING_BACKUP"
-        if [[ ! -f "$BACKUP_DIR/kde-face" && -f /etc/pam.d/kde-face ]] && ! grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
-            cp -a /etc/pam.d/kde-face "$BACKUP_DIR/kde-face"
-        fi
-        if [[ ! -f "$BACKUP_DIR/kscreenlockerrc" && -f /etc/xdg/kscreenlockerrc ]] && ! grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
-            cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"
-        fi
-    fi
+    TARGET="${2:-all}"
+    case "$TARGET" in
+        all|lock|login|sudo) ;;
+        *) echo "Usage: $0 enable [lock|login|sudo]" >&2; exit 2 ;;
+    esac
+    ensure_backup
     for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
         systemctl disable --now "$u" 2>/dev/null || true
     done
-    FACTORS="$(current_factors)"
-    PAM_SUDO="$PAM_SO factors=$FACTORS timeout=30000"
-    PAM_POLKIT="$PAM_SO factors=$FACTORS timeout=30000"
-    PAM_KDE_FACE="$PAM_SO no_hud timeout=4000"
-    PAM_LOGIN="$PAM_SO timeout=4000"
-
-    cat > /etc/pam.d/sudo <<EOF
-#%PAM-1.0
-auth       sufficient                   $PAM_SUDO
-auth       include      password-auth
-account    include      system-auth
-password   include      system-auth
-session    optional     pam_keyinit.so revoke
-session    required     pam_limits.so
-session    include      system-auth
-EOF
-
-    cat > /etc/pam.d/polkit-1 <<EOF
-#%PAM-1.0
-auth       sufficient                   $PAM_POLKIT
-auth       include      password-auth
-account    include      system-auth
-password   include      system-auth
-session    include      system-auth
-EOF
-
-    # Keep /etc/pam.d/kde as stock password auth (migrate off older fastface/irlume installs if needed).
-    if grep -qE "pam_(fastface|irlume)\.so" /etc/pam.d/kde 2>/dev/null; then
-        if [[ -f "$BACKUP_DIR/kde" ]] && ! grep -qE "pam_(fastface|irlume)\.so" "$BACKUP_DIR/kde" 2>/dev/null; then
-            cp -a "$BACKUP_DIR/kde" /etc/pam.d/kde
-        else
-            cat > /etc/pam.d/kde <<EOF
-#%PAM-1.0
-auth       substack     password-auth
-auth       include      postlogin
-
-account    required     pam_nologin.so
-account    include      password-auth
-
-password   include      password-auth
-
-session    required     pam_selinux.so close
-session    required     pam_loginuid.so
-session    required     pam_selinux.so open
-session    optional     pam_keyinit.so force revoke
-session    required     pam_namespace.so
-session    include      password-auth
-session    include      postlogin
-EOF
-        fi
-    fi
-
-    cat > /etc/pam.d/kde-face <<EOF
-#%PAM-1.0
-auth       [success=done default=bad]   $PAM_KDE_FACE
-auth       required     pam_deny.so
-
-account    required     pam_nologin.so
-account    include      password-auth
-
-password   include      password-auth
-
-session    required     pam_selinux.so close
-session    required     pam_loginuid.so
-session    required     pam_selinux.so open
-session    optional     pam_keyinit.so force revoke
-session    required     pam_namespace.so
-session    include      password-auth
-session    include      postlogin
-EOF
-
-    cat > /etc/pam.d/plasmalogin <<EOF
-#%PAM-1.0
-auth       [success=done ignore=ignore default=bad] pam_selinux_permit.so
-auth       [success=1 default=ignore]   $PAM_LOGIN
-auth       substack     password-auth
-auth       optional     pam_permit.so
--auth      optional     pam_gnome_keyring.so
--auth      optional     pam_kwallet5.so
--auth      optional     pam_kwallet.so
--auth      optional     pam_oo7.so
-auth       include      postlogin
-
-account    required     pam_nologin.so
-account    include      password-auth
-
-password   include      password-auth
-
-session    required     pam_selinux.so close
-session    required     pam_loginuid.so
--session   optional     pam_ck_connector.so
-session    required     pam_selinux.so open
-session    optional     pam_keyinit.so force revoke
-session    required     pam_namespace.so
-session    include      password-auth
--session   optional     pam_gnome_keyring.so auto_start
--session   optional     pam_kwallet5.so auto_start
--session   optional     pam_kwallet.so auto_start
--session   optional     pam_oo7.so auto_start
-session    include      postlogin
-EOF
-
-    # Enable the native Face authenticator in KDE Plasma 6.8+ kscreenlocker.
-    install -d -m 0755 /etc/xdg
-    if [[ ! -f /etc/xdg/kscreenlockerrc ]] || grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
-        cat > /etc/xdg/kscreenlockerrc <<EOF
-# Managed by fastface
-[Authenticators]
-Face=true
-EOF
-    elif command -v kwriteconfig6 >/dev/null 2>&1; then
-        kwriteconfig6 --file /etc/xdg/kscreenlockerrc --group Authenticators --key Face true
-    elif ! grep -q "^\[Authenticators\]" /etc/xdg/kscreenlockerrc 2>/dev/null; then
-        printf '\n[Authenticators]\nFace=true\n' >> /etc/xdg/kscreenlockerrc
-    fi
-
-    if command -v restorecon >/dev/null 2>&1; then
-        restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/kde-face /etc/pam.d/plasmalogin /etc/xdg/kscreenlockerrc 2>/dev/null || true
-    fi
+    case "$TARGET" in
+        all)
+            enable_sudo
+            enable_lock
+            enable_login
+            ;;
+        sudo)  enable_sudo ;;
+        lock)  enable_lock ;;
+        login) enable_login ;;
+    esac
     systemctl enable --now fastfaced.service 2>/dev/null || true
-    echo "enabled"
+    echo "enabled ($TARGET)"
     ;;
 disable)
     if [[ $EUID -ne 0 ]]; then
-        echo "Run as root: pkexec $0 disable" >&2
+        echo "Run as root: pkexec $0 disable [lock|login|sudo]" >&2
         exit 1
     fi
-    BACKUP_DIR="$(ls -1d "$BACKUP_ROOT"/pam-backup-* 2>/dev/null | sort | head -n 1 || true)"
+    TARGET="${2:-all}"
+    case "$TARGET" in
+        all|lock|login|sudo) ;;
+        *) echo "Usage: $0 disable [lock|login|sudo]" >&2; exit 2 ;;
+    esac
+    BACKUP_DIR="$(find_backup_dir)"
     if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
-        for f in sudo polkit-1 kde plasmalogin; do
-            [[ -f "$BACKUP_DIR/$f" ]] && cp -a "$BACKUP_DIR/$f" "/etc/pam.d/$f"
-        done
-        if [[ -f "$BACKUP_DIR/kde-face" ]]; then
-            cp -a "$BACKUP_DIR/kde-face" /etc/pam.d/kde-face
-        elif [[ -f /etc/pam.d/kde-face ]] && grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
-            rm -f /etc/pam.d/kde-face
-        fi
-        if [[ -f "$BACKUP_DIR/kscreenlockerrc" ]]; then
-            cp -a "$BACKUP_DIR/kscreenlockerrc" /etc/xdg/kscreenlockerrc
-        elif [[ -f /etc/xdg/kscreenlockerrc ]] && grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
-            rm -f /etc/xdg/kscreenlockerrc
-        fi
-        if command -v restorecon >/dev/null 2>&1; then
-            restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/plasmalogin 2>/dev/null || true
-            [[ -f /etc/pam.d/kde-face ]] && restorecon /etc/pam.d/kde-face 2>/dev/null || true
-            [[ -f /etc/xdg/kscreenlockerrc ]] && restorecon /etc/xdg/kscreenlockerrc 2>/dev/null || true
-        fi
-        echo "disabled (restored from $BACKUP_DIR)"
+        case "$TARGET" in
+            all)
+                disable_sudo "$BACKUP_DIR"
+                disable_lock "$BACKUP_DIR"
+                disable_login "$BACKUP_DIR"
+                ;;
+            sudo)  disable_sudo "$BACKUP_DIR" ;;
+            lock)  disable_lock "$BACKUP_DIR" ;;
+            login) disable_login "$BACKUP_DIR" ;;
+        esac
+        echo "disabled $TARGET (restored from $BACKUP_DIR)"
     else
         echo "ERROR: no PAM backup found under $BACKUP_ROOT/pam-backup-*" >&2
         exit 1
@@ -288,7 +378,7 @@ factors)
     chmod 0644 "$FACTORS_FILE.tmp"
     mv "$FACTORS_FILE.tmp" "$FACTORS_FILE"
     rm -f "$GESTURE_FLAG"
-    is_enabled && set_factors_opt "$F"
+    is_sudo_enabled && set_factors_opt "$F"
     echo "$F"
     ;;
 gesture-status)   # legacy
@@ -301,7 +391,7 @@ gesture-off)      # legacy alias
     exec "$0" factors face,enter
     ;;
 *)
-    echo "Usage: $0 <status|enable|disable|factors-status|factors <list>>" >&2
+    echo "Usage: $0 <status [lock|login|sudo]|enable [lock|login|sudo]|disable [lock|login|sudo]|factors-status|factors <list>>" >&2
     exit 2
     ;;
 esac

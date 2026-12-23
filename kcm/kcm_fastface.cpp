@@ -69,16 +69,6 @@ bool FastfaceKcm::calibrating() const { return m_calibrating; }
 int FastfaceKcm::calibrationPhase() const { return m_calPhase; }
 double FastfaceKcm::calibrationProgress() const { return m_calProgress; }
 QString FastfaceKcm::calibrationHint() const { return m_calHint; }
-bool FastfaceKcm::saveDevVideo() const { return m_saveDevVideo; }
-
-void FastfaceKcm::setSaveDevVideo(bool enabled)
-{
-    if (m_saveDevVideo == enabled) {
-        return;
-    }
-    m_saveDevVideo = enabled;
-    Q_EMIT calibrationChanged();
-}
 
 void FastfaceKcm::startCalibration()
 {
@@ -132,9 +122,6 @@ void FastfaceKcm::startCalibration()
 
     QStringList args;
     args << QStringLiteral("setup") << QStringLiteral("--seconds") << QStringLiteral("10");
-    if (m_saveDevVideo) {
-        args << QStringLiteral("--save-video");
-    }
     const QString bin = QFile::exists(QStringLiteral("/usr/bin/fastface"))
         ? QStringLiteral("/usr/bin/fastface")
         : QStringLiteral("/usr/local/bin/fastface");
@@ -153,38 +140,119 @@ bool FastfaceKcm::pamEnabled() const
     return m_pamEnabled;
 }
 
+bool FastfaceKcm::lockEnabled() const
+{
+    return m_lockEnabled;
+}
+
+bool FastfaceKcm::loginEnabled() const
+{
+    return m_loginEnabled;
+}
+
+bool FastfaceKcm::sudoEnabled() const
+{
+    return m_sudoEnabled;
+}
+
+bool FastfaceKcm::pamBusy() const
+{
+    return m_pamBusy;
+}
+
 void FastfaceKcm::setPamEnabled(bool enabled)
 {
     runPamCtl({ enabled ? QStringLiteral("enable") : QStringLiteral("disable") },
-              enabled ? i18n("Enabled fastface for sudo, polkit, lock screen, and login.")
-                      : i18n("Disabled fastface PAM integration (restored original PAM configs)."));
+              enabled ? i18n("Enabled face authentication for lock screen, login, and sudo.")
+                      : i18n("Disabled face authentication for lock screen, login, and sudo."));
 }
 
-/* Read which steps sudo is configured for from the fastface line in /etc/pam.d/sudo. */
-void FastfaceKcm::readPamState()
+void FastfaceKcm::setTargetEnabled(const QString &target, bool enabled)
 {
-    m_pamEnabled = false;
-    m_factors = QStringLiteral("face,enter");
-    QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
-    if (!sudoPam.open(QIODevice::ReadOnly)) {
+    QString label;
+    if (target == QStringLiteral("lock")) {
+        label = i18n("lock screen");
+    } else if (target == QStringLiteral("login")) {
+        label = i18n("login");
+    } else if (target == QStringLiteral("sudo")) {
+        label = i18n("sudo and admin prompts");
+    } else {
         return;
     }
-    const QStringList lines = QString::fromUtf8(sudoPam.readAll()).split(QLatin1Char('\n'));
+
+    const QString verb = enabled ? QStringLiteral("enable") : QStringLiteral("disable");
+    const QString msg = enabled
+        ? i18n("Enabled face authentication for %1.", label)
+        : i18n("Disabled face authentication for %1.", label);
+    runPamCtl({ verb, target }, msg);
+}
+
+bool FastfaceKcm::pamFileUsesFastface(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
     for (const QString &line : lines) {
-        if (!line.contains(QStringLiteral("pam_fastface.so")) || line.trimmed().startsWith(QLatin1Char('#'))) {
-            continue;
+        if (line.contains(QStringLiteral("pam_fastface.so")) && !line.trimmed().startsWith(QLatin1Char('#'))) {
+            return true;
         }
-        m_pamEnabled = true;
-        static const QRegularExpression fre(QStringLiteral("\\bfactors=([a-z,]+)"));
-        const auto m = fre.match(line);
-        if (m.hasMatch()) {
-            m_factors = m.captured(1);
-        } else if (line.contains(QStringLiteral("gesture_confirm"))) {
-            m_factors = QStringLiteral("face,hand");
-        } else if (!line.contains(QStringLiteral(" confirm"))) {
-            m_factors = QStringLiteral("face");
+    }
+    return false;
+}
+
+/* Read per-target enable state from each PAM file and the configured steps from
+ * /etc/pam.d/sudo (falling back to /var/lib/fastface/factors when sudo is off). */
+void FastfaceKcm::readPamState()
+{
+    const QString prevFactors = m_factors;
+
+    m_lockEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/kde-face"));
+    m_loginEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/plasmalogin"));
+    m_sudoEnabled = false;
+    m_factors = QStringLiteral("face,enter");
+
+    bool factorsFromSudo = false;
+    QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
+    if (sudoPam.open(QIODevice::ReadOnly)) {
+        const QStringList lines = QString::fromUtf8(sudoPam.readAll()).split(QLatin1Char('\n'));
+        for (const QString &line : lines) {
+            if (!line.contains(QStringLiteral("pam_fastface.so")) || line.trimmed().startsWith(QLatin1Char('#'))) {
+                continue;
+            }
+            m_sudoEnabled = true;
+            static const QRegularExpression fre(QStringLiteral("\\bfactors=([a-z,]+)"));
+            const auto m = fre.match(line);
+            if (m.hasMatch()) {
+                m_factors = m.captured(1);
+                factorsFromSudo = true;
+            } else if (line.contains(QStringLiteral("gesture_confirm"))) {
+                m_factors = QStringLiteral("face,hand");
+                factorsFromSudo = true;
+            } else if (!line.contains(QStringLiteral(" confirm"))) {
+                m_factors = QStringLiteral("face");
+                factorsFromSudo = true;
+            }
+            break;
         }
-        break;
+    }
+
+    if (!factorsFromSudo) {
+        QFile factorsFile(QStringLiteral("/var/lib/fastface/factors"));
+        if (factorsFile.open(QIODevice::ReadOnly)) {
+            const QString saved = QString::fromUtf8(factorsFile.readAll()).trimmed();
+            static const QRegularExpression ok(QStringLiteral("^(face|finger|hand|enter)(,(face|finger|hand|enter))*$"));
+            if (ok.match(saved).hasMatch()) {
+                m_factors = saved;
+            }
+        }
+    }
+
+    m_pamEnabled = m_lockEnabled || m_loginEnabled || m_sudoEnabled;
+
+    if (m_factors != prevFactors) {
+        Q_EMIT factorsChanged();
     }
 }
 
@@ -206,9 +274,15 @@ void FastfaceKcm::setFactors(const QString &factors)
 }
 
 /* PAM changes are root-only and go through pkexec + polkit (auth_admin). Afterwards
- * re-read /etc/pam.d/sudo so the switches show what is actually configured. */
+ * re-read each PAM file so switches reflect what is actually configured. */
 void FastfaceKcm::runPamCtl(const QStringList &args, const QString &okMessage)
 {
+    if (m_pamBusy) {
+        return;
+    }
+    m_pamBusy = true;
+    Q_EMIT pamBusyChanged();
+
     const QString ctl = QFile::exists(QStringLiteral("/usr/libexec/fastface-pam-ctl"))
         ? QStringLiteral("/usr/libexec/fastface-pam-ctl")
         : QStringLiteral("/usr/local/libexec/fastface-pam-ctl");
@@ -217,14 +291,20 @@ void FastfaceKcm::runPamCtl(const QStringList &args, const QString &okMessage)
             this, [this, proc, okMessage](int exitCode, QProcess::ExitStatus st) {
         const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
         proc->deleteLater();
+        m_pamBusy = false;
+        m_hasResult = false;
         readPamState();
         if (st == QProcess::NormalExit && exitCode == 0) {
             m_lastMessage = okMessage;
             m_lastStatus = static_cast<int>(FF_RESP_OK);
+        } else if (exitCode == 126 || exitCode == 127) {
+            m_lastMessage = i18n("Authentication cancelled or denied.");
+            m_lastStatus = static_cast<int>(FF_RESP_DENIED);
         } else {
             m_lastMessage = err.isEmpty() ? i18n("Failed to update PAM configuration.") : err;
             m_lastStatus = static_cast<int>(FF_RESP_ERROR);
         }
+        Q_EMIT pamBusyChanged();
         Q_EMIT pamChanged();
         Q_EMIT resultChanged();
     });

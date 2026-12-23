@@ -43,9 +43,12 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(int calibrationPhase READ calibrationPhase NOTIFY calibrationChanged)
     Q_PROPERTY(double calibrationProgress READ calibrationProgress NOTIFY calibrationChanged)
     Q_PROPERTY(QString calibrationHint READ calibrationHint NOTIFY calibrationChanged)
-    Q_PROPERTY(bool saveDevVideo READ saveDevVideo WRITE setSaveDevVideo NOTIFY calibrationChanged)
     Q_PROPERTY(bool pamEnabled READ pamEnabled NOTIFY pamChanged)
-    Q_PROPERTY(QString factors READ factors NOTIFY pamChanged)
+    Q_PROPERTY(bool lockEnabled READ lockEnabled NOTIFY pamChanged)
+    Q_PROPERTY(bool loginEnabled READ loginEnabled NOTIFY pamChanged)
+    Q_PROPERTY(bool sudoEnabled READ sudoEnabled NOTIFY pamChanged)
+    Q_PROPERTY(bool pamBusy READ pamBusy NOTIFY pamBusyChanged)
+    Q_PROPERTY(QString factors READ factors NOTIFY factorsChanged)
 
     Q_PROPERTY(quint32 flagAllowDarkIr READ flagAllowDarkIr CONSTANT)
     Q_PROPERTY(quint32 flagRaceFprintd READ flagRaceFprintd CONSTANT)
@@ -95,8 +98,6 @@ public:
     int calibrationPhase() const;
     double calibrationProgress() const;
     QString calibrationHint() const;
-    bool saveDevVideo() const;
-    void setSaveDevVideo(bool enabled);
 
     quint32 flagAllowDarkIr() const { return FF_FLAG_ALLOW_DARK_IR; }
     quint32 flagRaceFprintd() const { return FF_FLAG_RACE_FPRINTD; }
@@ -113,8 +114,13 @@ public:
     Q_INVOKABLE void startCalibration();
     Q_INVOKABLE void stopCalibration();
     Q_INVOKABLE void setPamEnabled(bool enabled);
+    Q_INVOKABLE void setTargetEnabled(const QString &target, bool enabled);
     Q_INVOKABLE void setFactors(const QString &factors);
     bool pamEnabled() const;
+    bool lockEnabled() const;
+    bool loginEnabled() const;
+    bool sudoEnabled() const;
+    bool pamBusy() const;
     QString factors() const;
 
 Q_SIGNALS:
@@ -126,6 +132,8 @@ Q_SIGNALS:
     void optionsChanged();
     void calibrationChanged();
     void pamChanged();
+    void pamBusyChanged();
+    void factorsChanged();
 
 private Q_SLOTS:
     void onSocketConnected();
@@ -178,9 +186,13 @@ private:
     int m_calPhase = 0;
     double m_calProgress = 0.0;
     QString m_calHint;
-    bool m_saveDevVideo = false;
     bool m_pamEnabled = false;
+    bool m_lockEnabled = false;
+    bool m_loginEnabled = false;
+    bool m_sudoEnabled = false;
+    bool m_pamBusy = false;
     QString m_factors = QStringLiteral("face,enter");
+    static bool pamFileUsesFastface(const QString &path);
     void readPamState();
     void runPamCtl(const QStringList &args, const QString &okMessage);
     QProcess *m_calProc = nullptr;
