@@ -713,15 +713,28 @@ void FastfaceKcm::handleResponse(const struct ff_response &resp)
     const QString nextRgbPath = decodeFixedString(resp.rgb_path, sizeof(resp.rgb_path));
     const QString nextModelName = decodeFixedString(resp.model_name, sizeof(resp.model_name));
 
+    /* Dry-run verify responses skip template loading and report 0/0; only update
+     * enrolled counts from requests/responses that actually carry them. */
+    const bool hasEnrolledCounts =
+        m_pendingType == FF_REQ_STATUS ||
+        m_pendingType == FF_REQ_ENROLL ||
+        m_pendingType == FF_REQ_DELETE ||
+        resp.status == FF_RESP_NOT_ENROLLED ||
+        resp.enrolled_ir > 0 ||
+        resp.enrolled_rgb > 0;
+
+    const quint32 nextEnrolledIr = hasEnrolledCounts ? resp.enrolled_ir : m_enrolledIr;
+    const quint32 nextEnrolledRgb = hasEnrolledCounts ? resp.enrolled_rgb : m_enrolledRgb;
+
     const bool statusChangedNow =
-        m_enrolledIr != resp.enrolled_ir ||
-        m_enrolledRgb != resp.enrolled_rgb ||
+        m_enrolledIr != nextEnrolledIr ||
+        m_enrolledRgb != nextEnrolledRgb ||
         m_irPath != nextIrPath ||
         m_rgbPath != nextRgbPath ||
         m_modelName != nextModelName;
 
-    m_enrolledIr = resp.enrolled_ir;
-    m_enrolledRgb = resp.enrolled_rgb;
+    m_enrolledIr = nextEnrolledIr;
+    m_enrolledRgb = nextEnrolledRgb;
     m_irPath = nextIrPath;
     m_rgbPath = nextRgbPath;
     m_modelName = nextModelName;
