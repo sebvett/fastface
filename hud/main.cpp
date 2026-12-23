@@ -47,6 +47,9 @@ class HudController : public QObject
     Q_PROPERTY(QStringList steps READ steps NOTIFY changed)
     Q_PROPERTY(QStringList doneSteps READ doneSteps NOTIFY changed)
     Q_PROPERTY(QString nextStep READ nextStep NOTIFY changed)
+    Q_PROPERTY(QStringList activeSteps READ activeSteps NOTIFY changed)
+    Q_PROPERTY(QStringList rowItems READ rowItems NOTIFY changed)
+    Q_PROPERTY(bool fingerIsAlternative READ fingerIsAlternative NOTIFY changed)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY changed)
     Q_PROPERTY(bool fingerAvailable READ fingerAvailable NOTIFY changed)
     Q_PROPERTY(QString source READ source NOTIFY changed)
@@ -104,6 +107,53 @@ public:
     QString failReason() const { return m_failReason; }
     int timeoutMs() const { return m_timeoutMs; }
     int session() const { return m_session; }
+
+    bool fingerIsAlternative() const { return m_race && !m_steps.contains(QStringLiteral("finger")); }
+
+    /* Steps being waited on right now. The face and the fingerprint are checked in
+     * parallel (either order), so while the camera steps are pending a live fingerprint
+     * reader is listed alongside them and the notch stacks them. */
+    QStringList activeSteps() const
+    {
+        if (m_state != QStringLiteral("active")) {
+            return {};
+        }
+        QStringList a;
+        const QString n = nextStep();
+        if (!n.isEmpty()) {
+            a << n;
+        }
+        const bool cameraPending = (n == QStringLiteral("face") || n == QStringLiteral("hand"));
+        const bool fingerPending = !m_fingerLost && !m_altFinger &&
+                                   !m_done.contains(QStringLiteral("finger")) &&
+                                   (m_steps.contains(QStringLiteral("finger")) || m_race);
+        if (cameraPending && fingerPending && !a.contains(QStringLiteral("finger"))) {
+            a << QStringLiteral("finger");
+        }
+        return a;
+    }
+
+    /* Status row: finished steps (completion order), "@active" for the stacked group
+     * being waited on, then upcoming steps. */
+    QStringList rowItems() const
+    {
+        const QStringList act = activeSteps();
+        QStringList out;
+        for (const QString &s : steps()) {
+            if (m_done.contains(s)) {
+                out << s;
+            }
+        }
+        if (!act.isEmpty()) {
+            out << QStringLiteral("@active");
+        }
+        for (const QString &s : steps()) {
+            if (!m_done.contains(s) && !act.contains(s)) {
+                out << s;
+            }
+        }
+        return out;
+    }
 
     QString nextStep() const
     {
@@ -459,7 +509,15 @@ private:
             Q_EMIT changed();
             showWindow();
         } else if (cmd == QStringLiteral("FROM")) {
-            m_source = rest.left(64);
+            /* Only worth showing when it is unexpected (a script, an app, a package
+             * manager calling sudo); an interactive shell is the normal case. */
+            static const QStringList shells = {
+                QStringLiteral("bash"), QStringLiteral("zsh"), QStringLiteral("fish"), QStringLiteral("sh"),
+                QStringLiteral("dash"), QStringLiteral("ksh"), QStringLiteral("tcsh"), QStringLiteral("csh"),
+                QStringLiteral("nu"), QStringLiteral("xonsh"), QStringLiteral("elvish"),
+            };
+            const QString name = rest.left(64).trimmed();
+            m_source = shells.contains(name) ? QString() : name;
             Q_EMIT changed();
         } else if (cmd == QStringLiteral("CMD")) {
             if (m_service.startsWith(QStringLiteral("polkit"))) {

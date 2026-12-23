@@ -132,48 +132,66 @@ Window {
                 spacing: 8
 
                 Repeater {
-                    model: hud.steps
+                    model: hud.rowItems
                     delegate: RowLayout {
+                        id: item
                         required property string modelData
                         required property int index
+                        readonly property bool isActive: modelData === "@active"
                         readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
-                        readonly property bool isNext: root.active && hud.nextStep === modelData
                         spacing: 6
 
                         Text {
-                            visible: index > 0
+                            visible: item.index > 0
                             text: "›"
                             color: root.cMuted
                             font.pixelSize: 16
                         }
-                        Item {
-                            implicitWidth: icon.width
-                            implicitHeight: 32
-                            StepIcon {
-                                id: icon
-                                anchors.verticalCenter: parent.verticalCenter
-                                kind: parent.parent.modelData
-                                width: parent.parent.isNext ? 30 : 18
-                                height: width
-                                color: parent.parent.done ? root.cOk
-                                     : (parent.parent.isNext ? root.cAccent : root.cMuted)
-                                Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
 
-                                SequentialAnimation on opacity {
-                                    running: parent.parent.isNext
-                                    loops: Animation.Infinite
-                                    alwaysRunToEnd: true
-                                    NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
-                                    NumberAnimation { from: 0.55; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
+                        /* Finished or upcoming step: small icon. */
+                        StepIcon {
+                            visible: !item.isActive
+                            kind: item.isActive ? "face" : item.modelData
+                            width: 18
+                            height: 18
+                            color: item.done ? root.cOk : root.cMuted
+                        }
+
+                        /* What we are waiting for now: one or more icons, stacked. */
+                        ColumnLayout {
+                            visible: item.isActive
+                            spacing: 2
+                            Repeater {
+                                model: item.isActive ? hud.activeSteps : []
+                                delegate: RowLayout {
+                                    id: act
+                                    required property string modelData
+                                    spacing: 8
+                                    StepIcon {
+                                        kind: act.modelData
+                                        width: 30
+                                        height: 30
+                                        color: root.cAccent
+                                        SequentialAnimation on opacity {
+                                            running: root.active
+                                            loops: Animation.Infinite
+                                            alwaysRunToEnd: true
+                                            NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
+                                            NumberAnimation { from: 0.55; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
+                                        }
+                                    }
+                                    /* Face and fingerprint icons speak for themselves; only the
+                                     * hand (where to put it) and Enter keep a label. */
+                                    Text {
+                                        visible: text.length > 0
+                                        text: (act.modelData === "hand" || act.modelData === "enter")
+                                              ? root.stepLabel(act.modelData) : ""
+                                        color: root.cText
+                                        font.pixelSize: 15
+                                        font.weight: Font.DemiBold
+                                    }
                                 }
                             }
-                        }
-                        Text {
-                            visible: parent.isNext
-                            text: root.stepLabel(parent.modelData)
-                            color: root.cText
-                            font.pixelSize: 15
-                            font.weight: Font.DemiBold
                         }
                     }
                 }
@@ -207,28 +225,14 @@ Window {
                 }
 
                 Item { Layout.fillWidth: true }
-
-                Text {
-                    text: hud.service
-                    color: root.cMuted
-                    font.pixelSize: 12
-                    Layout.alignment: Qt.AlignVCenter
-                }
             }
 
-            Text {
-                Layout.fillWidth: true
-                visible: root.active && hud.raceFprintd && hud.fingerAvailable && hud.nextStep === "face"
-                text: qsTr("or touch the fingerprint sensor")
-                color: root.cMuted
-                font.pixelSize: 12
-            }
-
-            /* Who asked: a hint only, since any process can call itself anything. */
+            /* Who asked, only when unexpected (not an interactive shell). A hint only:
+             * any process can call itself anything. */
             Text {
                 Layout.fillWidth: true
                 visible: hud.source.length > 0 && hud.command.length > 0
-                text: qsTr("from %1").arg(hud.source)
+                text: qsTr("started by %1").arg(hud.source)
                 color: root.cMuted
                 font.pixelSize: 12
                 elide: Text.ElideRight
