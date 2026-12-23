@@ -55,6 +55,7 @@ struct ff_pam_opts {
     int         debug;
     int         kwallet_hook;
     int         confirm;
+    int         gesture_confirm;
     int         no_hud;
 };
 
@@ -106,9 +107,20 @@ static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
             opts->kwallet_hook = 1;
         } else if (strcmp(a, "confirm") == 0) {
             opts->confirm = 1;
+        } else if (strcmp(a, "gesture_confirm") == 0) {
+            opts->gesture_confirm = 1;
         } else if (strcmp(a, "no_hud") == 0) {
             opts->no_hud = 1;
         }
+    }
+    /*
+     * gesture_confirm replaces the HUD Enter press. The HUD runs as the user and can be
+     * impersonated by any of the user's processes, so in this mode nothing it sends can
+     * lead to success: the daemon only answers "verified" after seeing the matched user
+     * raise a hand beside their face. The HUD becomes display-only (Esc still cancels).
+     */
+    if (opts->gesture_confirm) {
+        opts->confirm = 0;
     }
 }
 
@@ -481,6 +493,8 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     }
 
     const char *service = get_pam_service(pamh);
+    /* HUD mode: 0 = no confirmation, 1 = press Enter, 2 = raise a hand. */
+    int hud_mode = opts.gesture_confirm ? 2 : (opts.confirm ? 1 : 0);
     int hud_fd = -1;
     if (!opts.no_hud) {
         hud_fd = open_hud_sock(user);
@@ -490,10 +504,10 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
             char start_msg[256];
             if (detail[0]) {
                 snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d %.110s\n",
-                         service, opts.confirm ? 1 : 0, opts.race_fprintd ? 1 : 0, detail);
+                         service, hud_mode, opts.race_fprintd ? 1 : 0, detail);
             } else {
                 snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d\n",
-                         service, opts.confirm ? 1 : 0, opts.race_fprintd ? 1 : 0);
+                         service, hud_mode, opts.race_fprintd ? 1 : 0);
             }
             hud_send_line(hud_fd, start_msg);
         } else if (opts.confirm) {
@@ -512,7 +526,8 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     req.type = FF_REQ_VERIFY;
     req.flags = (opts.race_fprintd ? FF_FLAG_RACE_FPRINTD : 0u) |
                 (opts.no_ssh_bypass ? 0u : FF_FLAG_SSH_BYPASS) |
-                (opts.kwallet_hook ? FF_FLAG_REQUEST_TOKEN : 0u);
+                (opts.kwallet_hook ? FF_FLAG_REQUEST_TOKEN : 0u) |
+                (opts.gesture_confirm ? FF_FLAG_GESTURE_CONFIRM : 0u);
     req.timeout_ms = (uint32_t)opts.timeout_ms;
     memcpy(req.user, user, strlen(user) + 1);
 

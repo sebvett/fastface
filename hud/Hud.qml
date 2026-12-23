@@ -259,7 +259,7 @@ Window {
                         elide: Text.ElideRight
                         text: {
                             if (hud.state === "scanning")
-                                return hud.confirmRequired ? `Approve ${hud.service}?` : "Authenticating…"
+                                return (hud.confirmRequired || hud.gestureRequired) ? `Approve ${hud.service}?` : "Authenticating…"
                             if (hud.state === "confirmed_early")
                                 return "Approved — verifying…"
                             if (hud.state === "wait_enter")
@@ -280,7 +280,9 @@ Window {
                         text: {
                             const hasDetail = hud.detail.length > 0
                             if (hud.state === "scanning")
-                                return hasDetail ? hud.detail : (hud.confirmRequired ? "Press Enter to allow" : hud.service)
+                                return hud.gestureRequired
+                                    ? (hasDetail ? `Raise your hand to allow • ${hud.detail}` : "Raise your hand to allow • Esc to cancel")
+                                    : (hasDetail ? hud.detail : (hud.confirmRequired ? "Press Enter to allow" : hud.service))
                             if (hud.state === "confirmed_early")
                                 return hasDetail ? hud.detail : hud.service
                             if (hud.state === "wait_enter")
@@ -290,6 +292,33 @@ Window {
                             if (hud.state === "fail")
                                 return `Password fallback (${hud.service})`
                             return ""
+                        }
+                    }
+                }
+
+                /* Raised-hand mode: a hand badge replaces the Enter key. It is not clickable;
+                 * only the camera can approve. */
+                Rectangle {
+                    visible: hud.gestureRequired && hud.state === "scanning"
+                    Layout.alignment: Qt.AlignVCenter
+                    implicitWidth: 34
+                    implicitHeight: 26
+                    radius: 8
+                    color: "#333daee9"
+                    border.width: 1
+                    border.color: "#8c3daee9"
+
+                    Text {
+                        id: handGlyph
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        y: 3
+                        font.pixelSize: 15
+                        text: "\u270B"
+                        SequentialAnimation on y {
+                            running: hud.gestureRequired && hud.state === "scanning"
+                            loops: Animation.Infinite
+                            NumberAnimation { from: 5; to: 1; duration: 520; easing.type: Easing.OutQuad }
+                            NumberAnimation { from: 1; to: 5; duration: 520; easing.type: Easing.InQuad }
                         }
                     }
                 }

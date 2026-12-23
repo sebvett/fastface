@@ -48,7 +48,9 @@ FastfaceKcm::FastfaceKcm(QObject *parent, const KPluginMetaData &metaData)
     m_pamEnabled = false;
     QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
     if (sudoPam.open(QIODevice::ReadOnly)) {
-        m_pamEnabled = sudoPam.readAll().contains("pam_fastface.so");
+        const QByteArray cfg = sudoPam.readAll();
+        m_pamEnabled = cfg.contains("pam_fastface.so");
+        m_gestureConfirm = cfg.contains("gesture_confirm");
     }
 
     QTimer::singleShot(0, this, &FastfaceKcm::refreshStatus);
@@ -159,27 +161,52 @@ bool FastfaceKcm::pamEnabled() const
 
 void FastfaceKcm::setPamEnabled(bool enabled)
 {
+    runPamCtl(enabled ? QStringLiteral("enable") : QStringLiteral("disable"),
+              enabled ? i18n("Enabled fastface for sudo, polkit, lock screen, and login.")
+                      : i18n("Disabled fastface PAM integration (restored original PAM configs)."));
+}
+
+bool FastfaceKcm::gestureConfirm() const
+{
+    return m_gestureConfirm;
+}
+
+void FastfaceKcm::setGestureConfirm(bool enabled)
+{
+    runPamCtl(enabled ? QStringLiteral("gesture-on") : QStringLiteral("gesture-off"),
+              enabled ? i18n("sudo and admin prompts now need a raised hand instead of Enter.")
+                      : i18n("sudo and admin prompts are back to the Enter confirmation."));
+}
+
+/* PAM changes are root-only and go through pkexec + polkit (auth_admin). Afterwards
+ * re-read /etc/pam.d/sudo so the switches show what is actually configured. */
+void FastfaceKcm::runPamCtl(const QString &action, const QString &okMessage)
+{
     const QString ctl = QFile::exists(QStringLiteral("/usr/libexec/fastface-pam-ctl"))
         ? QStringLiteral("/usr/libexec/fastface-pam-ctl")
         : QStringLiteral("/usr/local/libexec/fastface-pam-ctl");
     auto *proc = new QProcess(this);
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, proc, enabled](int exitCode, QProcess::ExitStatus st) {
+            this, [this, proc, okMessage](int exitCode, QProcess::ExitStatus st) {
+        const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
         proc->deleteLater();
+        QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
+        if (sudoPam.open(QIODevice::ReadOnly)) {
+            const QByteArray cfg = sudoPam.readAll();
+            m_pamEnabled = cfg.contains("pam_fastface.so");
+            m_gestureConfirm = cfg.contains("gesture_confirm");
+        }
         if (st == QProcess::NormalExit && exitCode == 0) {
-            m_pamEnabled = enabled;
-            m_lastMessage = enabled
-                ? i18n("Enabled fastface for sudo, polkit, lock screen, and login.")
-                : i18n("Disabled fastface PAM integration (restored original PAM configs).");
+            m_lastMessage = okMessage;
             m_lastStatus = static_cast<int>(FF_RESP_OK);
         } else {
-            m_lastMessage = i18n("Failed to update PAM configuration.");
+            m_lastMessage = err.isEmpty() ? i18n("Failed to update PAM configuration.") : err;
             m_lastStatus = static_cast<int>(FF_RESP_ERROR);
         }
         Q_EMIT pamChanged();
         Q_EMIT resultChanged();
     });
-    proc->start(QStringLiteral("pkexec"), { ctl, enabled ? QStringLiteral("enable") : QStringLiteral("disable") });
+    proc->start(QStringLiteral("pkexec"), { ctl, action });
 }
 
 QString FastfaceKcm::socketPath() const

@@ -4,7 +4,7 @@ After=local-fs.target systemd-udev-settle.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/fastfaced --socket /run/fastface/fastfaced.sock --store-dir /var/lib/fastface/templates --cal-file /var/lib/fastface/calibration.bin --det-model /var/lib/fastface/models/face_detection_yunet_2023mar.onnx --rec-model /var/lib/fastface/models/w600k_mbf.onnx --threads 4
+ExecStart=/usr/local/bin/fastfaced --socket /run/fastface/fastfaced.sock --store-dir /var/lib/fastface/templates --cal-file /var/lib/fastface/calibration.bin --det-model /var/lib/fastface/models/face_detection_yunet_2023mar.onnx --rec-model /var/lib/fastface/models/w600k_mbf.onnx --palm-model /var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx --threads 4
 Restart=on-failure
 RestartSec=2
 

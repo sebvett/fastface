@@ -15,6 +15,7 @@
 | `timeout=<ms>` | `2500` | Per-request verification deadline (`100..5000`) |
 | `race_fprintd` | off | Race `/usr/bin/fprintd-verify` in parallel with face verification |
 | `confirm` | off | Require explicit Enter confirmation via `fastface-hud` (e.g. `sudo`, `polkit-1`) |
+| `gesture_confirm` | off | Approve by raising an open hand beside your face, checked by `fastfaced` from the camera. Replaces `confirm`; the HUD becomes display-only, so user-level software cannot approve. Needs the palm model (`fastface-fetch-models`) |
 | `no_hud` | off | Skip connecting to `fastface-hud.sock` (used for lockscreen `kde-face`) |
 | `no_ssh_bypass` | off | Disable automatic SSH/remote session bypass (not recommended) |
 | `kwallet_hook` | off | Reserved for Phase 5 TPM-sealed keyring/KWallet `PAM_AUTHTOK` hook |

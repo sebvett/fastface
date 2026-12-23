@@ -46,6 +46,7 @@ enum ff_resp_status {
 #define FF_FLAG_REQUEST_TOKEN      (1u << 4)
 #define FF_FLAG_LOCK_ON_SPOOF      (1u << 5) /* Alpha: lock session on sustained high-confidence spoof */
 #define FF_FLAG_LOCK_ON_IMPOSTOR   (1u << 6) /* Experimental: lock session on sustained unknown face (<0.25) */
+#define FF_FLAG_GESTURE_CONFIRM    (1u << 7) /* Only verify once the matched user raises a hand beside their face */
 
 /* Response-only flags (returned in ff_response.flags) */
 #define FF_RESP_FLAG_LOCK_SESSION  (1u << 31)

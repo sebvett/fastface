@@ -2,6 +2,7 @@
 
 #include "cam_ring.h"
 #include "face_pipe.h"
+#include "gesture.h"
 #include "liveness.h"
 #include "proto.h"
 #include "tpm_seal.h"
@@ -59,6 +60,7 @@ struct ff_daemon_cfg {
     const char *secrets_dir;
     const char *det_model;
     const char *rec_model;
+    const char *palm_model;
     const char *rgb_override;
     const char *ir_override;
     const char *cal_path;
@@ -431,6 +433,13 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     double t_start = ff_now_ms();
     int dry_run = (req->flags & FF_FLAG_DRY_RUN) != 0;
     int allow_dark_ir = ((d->config_flags | req->flags) & FF_FLAG_ALLOW_DARK_IR) != 0;
+    int want_gesture = !dry_run && (req->flags & FF_FLAG_GESTURE_CONFIRM) != 0;
+    if (want_gesture && !ff_face_pipe_has_palm(d->pipe)) {
+        /* Fail closed: the caller asked for a raised hand and we cannot check for one. */
+        resp->status = FF_RESP_ERROR;
+        copy_str(resp->message, sizeof(resp->message), "gesture model unavailable");
+        return;
+    }
 
     uint32_t timeout_ms = req->timeout_ms ? req->timeout_ms : FF_DEFAULT_TIMEOUT_MS;
     if (timeout_ms > FF_MAX_TIMEOUT_MS) timeout_ms = FF_MAX_TIMEOUT_MS;
@@ -541,8 +550,12 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
     struct ff_face_det ir_dets[FF_MAX_DETS];
     struct ff_face_det rgb_dets[FF_MAX_DETS];
+    struct ff_palm_det palms[FF_MAX_PALMS];
     float emb[FF_EMB_DIM];
     float rgb_emb[FF_EMB_DIM];
+    int face_verified = 0;
+    struct ff_gesture_hold hold;
+    ff_gesture_hold_reset(&hold);
 
     while (!g_stop) {
         double now = ff_now_ms();
@@ -563,6 +576,9 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
         int n_ir = ff_detect_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
                                   FF_DET_SCORE_VERIFY, ir_dets, FF_MAX_DETS);
+        if (n_ir <= 0 && want_gesture) {
+            (void)ff_gesture_hold_update(&hold, now, 0);
+        }
         if (n_ir <= 0) continue;
 
         ff_align_grey_112(fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
@@ -653,7 +669,36 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         resp->blink_seen = (uint32_t)blink_seen;
         resp->used_ir_only = last_used_ir_only;
 
-        if (lr.ready_early_exit && eff_sim >= thresh && (use_rgb || allow_dark_ir)) {
+        int face_ok_now = lr.ready_early_exit && eff_sim >= thresh && (use_rgb || allow_dark_ir);
+        if (want_gesture) {
+            if (face_ok_now && !face_verified) {
+                face_verified = 1;
+                log_msg("verify user=%s face accepted; waiting for raised hand", req->user);
+            }
+            if (!face_verified) continue;
+            /* The hand must belong to the matched person: identity must hold in this
+             * very frame, and the palm must sit beside that face in the same image. */
+            int raised = 0;
+            if (sim >= thresh) {
+                int on_rgb = (use_rgb && n_rgb > 0);
+                int n_palm = on_rgb
+                    ? ff_detect_palm_yuyv(d->pipe, fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
+                                          FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS)
+                    : ff_detect_palm_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
+                                          FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS);
+                const struct ff_face_det *ref = on_rgb ? &rgb_dets[0] : &ir_dets[0];
+                for (int k = 0; k < n_palm && !raised; k++) {
+                    raised = ff_hand_raised_beside_face(ref, &palms[k]);
+                }
+            }
+            if (!ff_gesture_hold_update(&hold, now, raised)) continue;
+            resp->status = FF_RESP_OK;
+            copy_str(resp->message, sizeof(resp->message), "verified (raised hand)");
+            matched = 1;
+            break;
+        }
+
+        if (face_ok_now) {
             resp->status = FF_RESP_OK;
             copy_str(resp->message, sizeof(resp->message),
                      use_rgb ? "verified" : "verified (dark IR-only)");
@@ -674,7 +719,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         resp->status = FF_RESP_CANCELLED;
         copy_str(resp->message, sizeof(resp->message), "cancelled");
     } else if (!matched) {
-        if (!saw_face) {
+        if (want_gesture && face_verified) {
+            /* Right person, but no deliberate confirmation: not a failed match. */
+            resp->status = FF_RESP_TIMEOUT;
+            copy_str(resp->message, sizeof(resp->message), "face matched; no raised hand");
+        } else if (!saw_face) {
             resp->status = FF_RESP_NO_FACE;
             copy_str(resp->message, sizeof(resp->message), "no face detected");
         } else if (last_reason != FF_SPOOF_NONE &&
@@ -1054,6 +1103,7 @@ static void print_usage(const char *prog) {
             "  --store-dir <dir>      Template directory (default: %s)\n"
             "  --det-model <path>     Detector ONNX model path\n"
             "  --rec-model <path>     Recognizer ONNX model path\n"
+            "  --palm-model <path>    Palm detector ONNX model (raised-hand confirmation)\n"
             "  --threads <n>          ONNX intra-op threads (default: %d)\n"
             "  --rgb <path>           Override RGB V4L2 device path\n"
             "  --ir <path>            Override IR V4L2 device path\n"
@@ -1085,6 +1135,7 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
         { "cal-file",      required_argument, NULL, 'C' },
         { "det-model",     required_argument, NULL, 'D' },
         { "rec-model",     required_argument, NULL, 'R' },
+        { "palm-model",    required_argument, NULL, 'P' },
         { "threads",       required_argument, NULL, 't' },
         { "rgb",           required_argument, NULL, 'c' },
         { "ir",            required_argument, NULL, 'i' },
@@ -1107,6 +1158,7 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
         case 'T': cfg->tpm_seal = 1; break;
         case 'D': cfg->det_model = optarg; break;
         case 'R': cfg->rec_model = optarg; break;
+        case 'P': cfg->palm_model = optarg; break;
         case 't':
             cfg->threads = atoi(optarg);
             if (cfg->threads < 1) cfg->threads = 1;
@@ -1167,6 +1219,11 @@ int main(int argc, char **argv) {
     if (!daemon.pipe) {
         log_msg("failed to initialize ONNX face pipeline");
         return 1;
+    }
+    if (ff_face_pipe_load_palm(daemon.pipe, daemon.cfg.palm_model, daemon.cfg.threads) == 0) {
+        log_msg("loaded palm detector (raised-hand confirmation available)");
+    } else {
+        log_msg("no palm detector; requests needing a raised hand will be refused");
     }
     log_msg("loaded model=%s emb_dim=%d threads=%d",
             ff_face_pipe_rec_name(daemon.pipe),

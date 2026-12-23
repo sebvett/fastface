@@ -381,6 +381,20 @@ Kirigami.ScrollablePage {
                     checked = Qt.binding(() => kcm.pamEnabled);
                 }
             }
+
+            FormCard.FormDelegateSeparator { above: pamSwitch; below: gestureSwitch }
+
+            FormCard.FormSwitchDelegate {
+                id: gestureSwitch
+                text: i18n("Raise a hand to approve sudo & admin prompts")
+                description: i18n("Replaces the Enter key with a raised open hand beside your face, checked by the camera. Software running as you can fake a key press but not a hand. A fingerprint still works on its own.")
+                checked: kcm.gestureConfirm
+                enabled: kcm.pamEnabled && !kcm.calibrating
+                onToggled: {
+                    kcm.setGestureConfirm(checked);
+                    checked = Qt.binding(() => kcm.gestureConfirm);
+                }
+            }
         }
 
         /* Section 4: Authentication Options */

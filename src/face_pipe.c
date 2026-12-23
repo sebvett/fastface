@@ -82,6 +82,22 @@ struct ff_face_pipe {
     const char *rec_in_names[1];
     const char **rec_out_names;
     OrtValue **rec_outs;
+
+    /* Optional palm detector (raised-hand confirmation). */
+    struct ort_sess palm;
+    int palm_loaded;
+    int palm_nhwc;
+    uint32_t palm_sz;
+    float *palm_buf;
+    OrtValue *palm_in;
+    const char *palm_in_names[1];
+    const char **palm_out_names;
+    OrtValue **palm_outs;
+    int palm_reg_idx;
+    int palm_score_idx;
+    size_t palm_n_anchors;
+    float *palm_anchors; /* (cx, cy) normalized, palm_n_anchors pairs */
+    struct ff_palm_det *palm_cands;
 };
 
 static int ort_check(const OrtApi *ort, OrtStatus *status, const char *what) {
@@ -489,8 +505,12 @@ void ff_face_pipe_close(struct ff_face_pipe *p) {
         if (p->rec_in) {
             p->ort->ReleaseValue(p->rec_in);
         }
+        if (p->palm_in) {
+            p->ort->ReleaseValue(p->palm_in);
+        }
         sess_close(p->ort, &p->det);
         sess_close(p->ort, &p->rec);
+        sess_close(p->ort, &p->palm);
         if (p->env) {
             p->ort->ReleaseEnv(p->env);
         }
@@ -502,6 +522,11 @@ void ff_face_pipe_close(struct ff_face_pipe *p) {
     free(p->rec_buf);
     free(p->rec_out_names);
     free(p->rec_outs);
+    free(p->palm_buf);
+    free(p->palm_out_names);
+    free(p->palm_outs);
+    free(p->palm_anchors);
+    free(p->palm_cands);
     if (p->ort_dl) {
         dlclose(p->ort_dl);
     }
@@ -908,6 +933,261 @@ int ff_detect_yuyv(struct ff_face_pipe *p, const uint8_t *yuyv,
     }
     float scale = letterbox_yuyv(yuyv, w, h, bpl, p->det_buf, p->det_w, p->det_h);
     return run_yunet_decode(p, scale, score_thresh, out, max_dets);
+}
+
+/* ---------------------------------------------------------------------------
+ * Palm detection (MediaPipe palm_detection, 192x192, 2016 SSD anchors).
+ * Anchors: stride 8 -> 24x24 grid x 2, then stride 16 -> 12x12 grid x 6
+ * (three merged stride-16 layers), centred at (x+0.5)/grid, fixed size.
+ * ------------------------------------------------------------------------- */
+
+static size_t palm_gen_anchors(float *out, uint32_t in_sz) {
+    static const struct { uint32_t stride; int per_cell; } layers[2] = { { 8, 2 }, { 16, 6 } };
+    size_t n = 0;
+    for (int l = 0; l < 2; l++) {
+        uint32_t g = in_sz / layers[l].stride;
+        for (uint32_t y = 0; y < g; y++) {
+            for (uint32_t x = 0; x < g; x++) {
+                for (int a = 0; a < layers[l].per_cell; a++) {
+                    if (out) {
+                        out[2 * n] = ((float)x + 0.5f) / (float)g;
+                        out[2 * n + 1] = ((float)y + 0.5f) / (float)g;
+                    }
+                    n++;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+int ff_face_pipe_has_palm(const struct ff_face_pipe *p) {
+    return p && p->palm_loaded;
+}
+
+int ff_face_pipe_load_palm(struct ff_face_pipe *p, const char *model_path, int intra_threads) {
+    if (!p || !p->ort) return -1;
+    if (!model_path || !model_path[0]) model_path = FF_DEFAULT_PALM_MODEL;
+    if (access(model_path, R_OK) != 0) return -1;
+    if (intra_threads < 1) intra_threads = 1;
+    if (sess_open(p, &p->palm, model_path, intra_threads) != 0) return -1;
+
+    const struct tensor_desc *in = &p->palm.in[0];
+    if (in->ndims != 4 || in->elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) goto fail;
+    if (in->dims[3] == 3) {
+        p->palm_nhwc = 1;
+        p->palm_sz = (uint32_t)(in->dims[1] > 0 ? in->dims[1] : 192);
+    } else if (in->dims[1] == 3) {
+        p->palm_nhwc = 0;
+        p->palm_sz = (uint32_t)(in->dims[2] > 0 ? in->dims[2] : 192);
+    } else {
+        goto fail;
+    }
+    if (p->palm_sz != 192) goto fail;
+
+    p->palm_n_anchors = palm_gen_anchors(NULL, p->palm_sz);
+    p->palm_reg_idx = -1;
+    p->palm_score_idx = -1;
+    for (size_t i = 0; i < p->palm.n_out; i++) {
+        const struct tensor_desc *o = &p->palm.out[i];
+        if (o->ndims < 2) continue;
+        int64_t last = o->dims[o->ndims - 1];
+        int64_t cnt = o->dims[o->ndims - 2];
+        if (cnt > 0 && (size_t)cnt != p->palm_n_anchors) continue;
+        if (last == 18) p->palm_reg_idx = (int)i;
+        else if (last == 1) p->palm_score_idx = (int)i;
+    }
+    if (p->palm_reg_idx < 0 || p->palm_score_idx < 0) goto fail;
+
+    size_t elems = 3u * (size_t)p->palm_sz * (size_t)p->palm_sz;
+    int64_t dims[4];
+    if (p->palm_nhwc) {
+        dims[0] = 1; dims[1] = p->palm_sz; dims[2] = p->palm_sz; dims[3] = 3;
+    } else {
+        dims[0] = 1; dims[1] = 3; dims[2] = p->palm_sz; dims[3] = p->palm_sz;
+    }
+    p->palm_buf = calloc(elems, sizeof(float));
+    p->palm_anchors = malloc(p->palm_n_anchors * 2 * sizeof(float));
+    p->palm_cands = malloc(p->palm_n_anchors * sizeof(*p->palm_cands));
+    p->palm_out_names = calloc(p->palm.n_out, sizeof(*p->palm_out_names));
+    p->palm_outs = calloc(p->palm.n_out, sizeof(*p->palm_outs));
+    if (!p->palm_buf || !p->palm_anchors || !p->palm_cands || !p->palm_out_names || !p->palm_outs) {
+        goto fail;
+    }
+    palm_gen_anchors(p->palm_anchors, p->palm_sz);
+    if (ort_check(p->ort, p->ort->CreateTensorWithDataAsOrtValue(
+                      p->palm.mem, p->palm_buf, elems * sizeof(float),
+                      dims, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &p->palm_in),
+                  "CreateTensor(palm)") != 0) {
+        goto fail;
+    }
+    p->palm_in_names[0] = p->palm.in[0].name;
+    for (size_t i = 0; i < p->palm.n_out; i++) {
+        p->palm_out_names[i] = p->palm.out[i].name;
+    }
+    p->palm_loaded = 1;
+    return 0;
+
+fail:
+    fprintf(stderr, "fastface: unsupported palm model %s\n", model_path);
+    if (p->palm_in) { p->ort->ReleaseValue(p->palm_in); p->palm_in = NULL; }
+    sess_close(p->ort, &p->palm);
+    free(p->palm_buf); p->palm_buf = NULL;
+    free(p->palm_anchors); p->palm_anchors = NULL;
+    free(p->palm_cands); p->palm_cands = NULL;
+    free(p->palm_out_names); p->palm_out_names = NULL;
+    free(p->palm_outs); p->palm_outs = NULL;
+    return -1;
+}
+
+static inline void palm_store(struct ff_face_pipe *p, uint32_t x, uint32_t y,
+                              float r, float g, float b) {
+    size_t sz = p->palm_sz;
+    if (p->palm_nhwc) {
+        float *px = p->palm_buf + ((size_t)y * sz + x) * 3u;
+        px[0] = r; px[1] = g; px[2] = b;
+    } else {
+        size_t plane = sz * sz;
+        size_t i = (size_t)y * sz + x;
+        p->palm_buf[i] = r;
+        p->palm_buf[plane + i] = g;
+        p->palm_buf[2 * plane + i] = b;
+    }
+}
+
+/* Top-left letterbox, nearest-neighbour, RGB in [0,1]. Returns the scale used. */
+static float palm_letterbox(struct ff_face_pipe *p, const uint8_t *img, uint32_t w, uint32_t h,
+                            uint32_t bpl, int is_yuyv) {
+    uint32_t sz = p->palm_sz;
+    float scale = fminf((float)sz / (float)w, (float)sz / (float)h);
+    uint32_t nw = (uint32_t)lrintf((float)w * scale);
+    uint32_t nh = (uint32_t)lrintf((float)h * scale);
+    if (nw > sz) nw = sz;
+    if (nh > sz) nh = sz;
+    memset(p->palm_buf, 0, 3u * (size_t)sz * (size_t)sz * sizeof(float));
+    float inv = 1.0f / scale;
+    for (uint32_t y = 0; y < nh; y++) {
+        uint32_t sy = (uint32_t)((float)y * inv);
+        if (sy >= h) sy = h - 1;
+        const uint8_t *row = img + (size_t)sy * bpl;
+        for (uint32_t x = 0; x < nw; x++) {
+            uint32_t sx = (uint32_t)((float)x * inv);
+            if (sx >= w) sx = w - 1;
+            if (is_yuyv) {
+                float b, g, r;
+                yuyv_sample_bgr(row, sx, &b, &g, &r);
+                palm_store(p, x, y, r / 255.0f, g / 255.0f, b / 255.0f);
+            } else {
+                float v = (float)row[sx] / 255.0f;
+                palm_store(p, x, y, v, v, v);
+            }
+        }
+    }
+    return scale;
+}
+
+static float palm_iou(const struct ff_palm_det *a, const struct ff_palm_det *b) {
+    float x1 = fmaxf(a->x, b->x), y1 = fmaxf(a->y, b->y);
+    float x2 = fminf(a->x + a->w, b->x + b->w), y2 = fminf(a->y + a->h, b->y + b->h);
+    if (x2 <= x1 || y2 <= y1) return 0.0f;
+    float inter = (x2 - x1) * (y2 - y1);
+    float u = a->w * a->h + b->w * b->h - inter;
+    return u > 0.0f ? inter / u : 0.0f;
+}
+
+static int cmp_palm_desc(const void *a, const void *b) {
+    float sa = ((const struct ff_palm_det *)a)->score;
+    float sb = ((const struct ff_palm_det *)b)->score;
+    return (sa < sb) ? 1 : (sa > sb) ? -1 : 0;
+}
+
+static int palm_run_decode(struct ff_face_pipe *p, float scale, uint32_t img_w, uint32_t img_h,
+                           float score_thresh, struct ff_palm_det *out, int max_dets) {
+    const OrtApi *ort = p->ort;
+    memset(p->palm_outs, 0, p->palm.n_out * sizeof(*p->palm_outs));
+    int rc = 0;
+    if (ort_check(ort, ort->Run(p->palm.session, NULL, p->palm_in_names,
+                                (const OrtValue *const *)&p->palm_in, 1,
+                                p->palm_out_names, p->palm.n_out, p->palm_outs),
+                  "Run(palm)") != 0) {
+        rc = -1;
+        goto release;
+    }
+    const float *reg = NULL, *sc = NULL;
+    size_t n_reg = 0, n_sc = 0;
+    if (get_tensor_f32(ort, p->palm_outs[p->palm_reg_idx], &reg, &n_reg) != 0 ||
+        get_tensor_f32(ort, p->palm_outs[p->palm_score_idx], &sc, &n_sc) != 0 ||
+        n_reg < p->palm_n_anchors * 18 || n_sc < p->palm_n_anchors) {
+        rc = -1;
+        goto release;
+    }
+
+    float sz = (float)p->palm_sz;
+    float inv = scale > 0.0f ? 1.0f / scale : 1.0f;
+    size_t n = 0;
+    for (size_t i = 0; i < p->palm_n_anchors; i++) {
+        float raw = sc[i];
+        if (raw < -80.0f) continue;
+        if (raw > 80.0f) raw = 80.0f;
+        float score = 1.0f / (1.0f + expf(-raw));
+        if (score < score_thresh) continue;
+        const float *r = reg + i * 18;
+        float ax = p->palm_anchors[2 * i] * sz;
+        float ay = p->palm_anchors[2 * i + 1] * sz;
+        float cx = ax + r[0], cy = ay + r[1];
+        float bw = r[2], bh = r[3];
+        if (!isfinite(cx) || !isfinite(cy) || !(bw > 1.0f) || !(bh > 1.0f)) continue;
+        struct ff_palm_det *d = &p->palm_cands[n++];
+        d->x = (cx - bw * 0.5f) * inv;
+        d->y = (cy - bh * 0.5f) * inv;
+        d->w = bw * inv;
+        d->h = bh * inv;
+        d->score = score;
+        for (int k = 0; k < 7; k++) {
+            d->kps[k][0] = (ax + r[4 + 2 * k]) * inv;
+            d->kps[k][1] = (ay + r[5 + 2 * k]) * inv;
+        }
+        /* Discard boxes centred outside the real (unpadded) image. */
+        float mx = d->x + d->w * 0.5f, my = d->y + d->h * 0.5f;
+        if (mx < 0.0f || my < 0.0f || mx >= (float)img_w || my >= (float)img_h) n--;
+    }
+    if (n > 1) qsort(p->palm_cands, n, sizeof(*p->palm_cands), cmp_palm_desc);
+    for (size_t i = 0; i < n && rc < max_dets; i++) {
+        int keep = 1;
+        for (int j = 0; j < rc; j++) {
+            if (palm_iou(&p->palm_cands[i], &out[j]) > FF_NMS_THRESH) { keep = 0; break; }
+        }
+        if (keep) out[rc++] = p->palm_cands[i];
+    }
+
+release:
+    for (size_t i = 0; i < p->palm.n_out; i++) {
+        if (p->palm_outs[i]) {
+            ort->ReleaseValue(p->palm_outs[i]);
+            p->palm_outs[i] = NULL;
+        }
+    }
+    return rc;
+}
+
+int ff_detect_palm_grey(struct ff_face_pipe *p, const uint8_t *grey,
+                        uint32_t w, uint32_t h, uint32_t bpl,
+                        float score_thresh, struct ff_palm_det *out, int max_dets) {
+    if (!p || !p->palm_loaded || !grey || w == 0 || h == 0 || !out || max_dets <= 0) return -1;
+    if (bpl == 0) bpl = w;
+    if (bpl < w) return -1;
+    float scale = palm_letterbox(p, grey, w, h, bpl, 0);
+    return palm_run_decode(p, scale, w, h, score_thresh, out, max_dets);
+}
+
+int ff_detect_palm_yuyv(struct ff_face_pipe *p, const uint8_t *yuyv,
+                        uint32_t w, uint32_t h, uint32_t bpl,
+                        float score_thresh, struct ff_palm_det *out, int max_dets) {
+    if (!p || !p->palm_loaded || !yuyv || w == 0 || h == 0 || !out || max_dets <= 0) return -1;
+    if (bpl == 0) bpl = w * 2;
+    if (bpl < w * 2) return -1;
+    float scale = palm_letterbox(p, yuyv, w, h, bpl, 1);
+    return palm_run_decode(p, scale, w, h, score_thresh, out, max_dets);
 }
 
 /* Compute inverse 2D Umeyama similarity transform (dst 112x112 -> src).

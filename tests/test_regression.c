@@ -1,4 +1,5 @@
 #include "../src/face_pipe.h"
+#include "../src/gesture.h"
 #include "../src/liveness.h"
 #include "../src/tpm_seal.h"
 
@@ -876,6 +877,78 @@ static void test_impostor_clip_replay(void) {
     }
 }
 
+/* Face at (270,100) 100x120. Palm keypoints: wrist kp0 and middle-finger knuckle kp2. */
+static struct ff_palm_det make_palm(float cx, float cy, float size, float dx_up, float dy_up,
+                                    float score) {
+    struct ff_palm_det p;
+    memset(&p, 0, sizeof(p));
+    p.x = cx - size * 0.5f;
+    p.y = cy - size * 0.5f;
+    p.w = size;
+    p.h = size;
+    p.score = score;
+    p.kps[0][0] = cx - dx_up * 0.5f;
+    p.kps[0][1] = cy - dy_up * 0.5f;
+    p.kps[2][0] = cx + dx_up * 0.5f;
+    p.kps[2][1] = cy + dy_up * 0.5f;
+    return p;
+}
+
+static void test_gesture_rules(void) {
+    printf("\n=== Group 4: Raised-Hand Gesture Rules ===\n");
+    struct ff_face_det face;
+    memset(&face, 0, sizeof(face));
+    face.x = 270.0f; face.y = 100.0f; face.w = 100.0f; face.h = 120.0f; face.score = 0.9f;
+    char detail[160];
+
+    struct {
+        const char *name;
+        struct ff_palm_det palm;
+        int expect;
+    } cases[] = {
+        { "raised_beside_right",   make_palm(480.0f, 140.0f, 110.0f,   0.0f, -60.0f, 0.9f), 1 },
+        { "raised_beside_left",    make_palm(160.0f, 120.0f, 100.0f,  10.0f, -55.0f, 0.9f), 1 },
+        { "tilted_30deg_ok",       make_palm(480.0f, 140.0f, 110.0f,  30.0f, -52.0f, 0.9f), 1 },
+        { "covering_face",         make_palm(320.0f, 160.0f, 110.0f,   0.0f, -60.0f, 0.9f), 0 },
+        { "fingers_down",          make_palm(480.0f, 140.0f, 110.0f,   0.0f,  60.0f, 0.9f), 0 },
+        { "sideways_hand",         make_palm(480.0f, 140.0f, 110.0f,  60.0f,  -5.0f, 0.9f), 0 },
+        { "low_at_chest",          make_palm(480.0f, 360.0f, 110.0f,   0.0f, -60.0f, 0.9f), 0 },
+        { "tiny_far_background",   make_palm(480.0f, 140.0f,  30.0f,   0.0f, -15.0f, 0.9f), 0 },
+        { "huge_at_lens",          make_palm(560.0f, 140.0f, 300.0f,   0.0f, -150.0f, 0.9f), 0 },
+        { "far_side_of_frame",     make_palm(640.0f, 140.0f, 110.0f,   0.0f, -60.0f, 0.9f), 0 },
+        { "low_confidence",        make_palm(480.0f, 140.0f, 110.0f,   0.0f, -60.0f, 0.4f), 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int got = ff_hand_raised_beside_face(&face, &cases[i].palm);
+        snprintf(detail, sizeof(detail), "expect=%d got=%d", cases[i].expect, got);
+        char name[64];
+        snprintf(name, sizeof(name), "gesture_%s", cases[i].name);
+        record_result(got == cases[i].expect ? "PASS" : "FAIL", name, detail);
+    }
+
+    /* Hold timing: needs >= 3 frames spanning >= 450 ms; a > 250 ms gap restarts it. */
+    struct ff_gesture_hold h;
+    ff_gesture_hold_reset(&h);
+    int early = 0, fired = 0;
+    for (int i = 0; i <= 12; i++) {
+        int r = ff_gesture_hold_update(&h, 1000.0 + i * 40.0, 1);
+        if (r && i * 40 < 450) early = 1;
+        if (r) { fired = 1; break; }
+    }
+    snprintf(detail, sizeof(detail), "fired=%d early=%d", fired, early);
+    record_result(fired && !early ? "PASS" : "FAIL", "gesture_hold_450ms", detail);
+
+    ff_gesture_hold_reset(&h);
+    (void)ff_gesture_hold_update(&h, 0.0, 1);
+    (void)ff_gesture_hold_update(&h, 200.0, 1);
+    (void)ff_gesture_hold_update(&h, 300.0, 0);
+    int after_gap = ff_gesture_hold_update(&h, 600.0, 1); /* 400 ms since last raise -> restart */
+    int after_gap2 = ff_gesture_hold_update(&h, 640.0, 1);
+    snprintf(detail, sizeof(detail), "frames=%d fired=%d", h.frames, after_gap || after_gap2);
+    record_result(!(after_gap || after_gap2) && h.frames == 2 ? "PASS" : "FAIL",
+                  "gesture_gap_restarts_hold", detail);
+}
+
 int main(void) {
     uint8_t *ir_buf = (uint8_t *)calloc((size_t)IR_W * IR_H, 1);
     uint8_t *rgb_buf = (uint8_t *)calloc((size_t)RGB_W * RGB_H * 2u, 1);
@@ -889,6 +962,7 @@ int main(void) {
     test_liveness_and_calibration(ir_buf, rgb_buf);
     test_template_store_roundtrip();
     test_impostor_clip_replay();
+    test_gesture_rules();
 
     free(ir_buf);
     free(rgb_buf);

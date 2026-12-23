@@ -7,6 +7,9 @@ mkdir -p "$MODEL_DIR"
 YUNET_URL="https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 YUNET_SHA256="8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
 
+PALM_URL="https://github.com/opencv/opencv_zoo/raw/main/models/palm_detection_mediapipe/palm_detection_mediapipe_2023feb.onnx"
+PALM_SHA256="78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c"
+
 MBF_ZIP_URL="https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip"
 MBF_SHA256="9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f"
 
@@ -53,6 +56,26 @@ else
         echo "OK: w600k_mbf.onnx verified (SHA-256)"
     else
         echo "ERROR: SHA-256 mismatch for existing w600k_mbf.onnx" >&2
+        exit 1
+    fi
+fi
+
+# Palm detector for the optional raised-hand confirmation (Apache-2.0, OpenCV Zoo / MediaPipe).
+if [[ ! -s "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx" ]]; then
+    echo "Downloading palm_detection_mediapipe_2023feb.onnx..."
+    curl -fsSL -o "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx.tmp" "$PALM_URL"
+    if ! verify_sha256 "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx.tmp" "$PALM_SHA256"; then
+        rm -f "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx.tmp"
+        echo "ERROR: SHA-256 verification failed for palm_detection_mediapipe_2023feb.onnx" >&2
+        exit 1
+    fi
+    chmod 0644 "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx.tmp"
+    mv "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx.tmp" "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx"
+else
+    if verify_sha256 "$MODEL_DIR/palm_detection_mediapipe_2023feb.onnx" "$PALM_SHA256"; then
+        echo "OK: palm_detection_mediapipe_2023feb.onnx verified (SHA-256)"
+    else
+        echo "ERROR: SHA-256 mismatch for existing palm_detection_mediapipe_2023feb.onnx" >&2
         exit 1
     fi
 fi

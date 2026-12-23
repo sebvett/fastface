@@ -56,6 +56,16 @@ else
     exit 1
 fi
 
+# Optional: palm detector for raised-hand confirmation (checked against the pinned hash).
+if [[ -f "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" ]]; then
+    if echo "78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c  $REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" | sha256sum -c --status; then
+        install -m 0644 "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" /var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx
+    else
+        echo "ERROR: SHA-256 mismatch for models/palm_detection_mediapipe_2023feb.onnx" >&2
+        exit 1
+    fi
+fi
+
 echo "[2/7] Migrating enrolled template & calibration for user '$TARGET_USER'..."
 if [[ -f "$TARGET_HOME/.local/share/fastface/user.fftpl" ]]; then
     install -m 0600 "$TARGET_HOME/.local/share/fastface/user.fftpl" "/var/lib/fastface/templates/${TARGET_USER}.fftpl"

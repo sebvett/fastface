@@ -5,8 +5,8 @@ ORT_LD  := -ldl -lm -pthread
 PAM_LIB ?= $(shell test -f /usr/include/security/pam_modules.h && echo -lpam || echo /usr/lib64/libpam.so.0)
 BUILD   := build
 
-CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c
-CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h
+CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c
+CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h
 
 .PHONY: all clean run bench test fuzz
 
@@ -53,3 +53,6 @@ fuzz: $(BUILD)/fuzz_parsers
 
 clean:
 	rm -rf $(BUILD)
+
+$(BUILD)/gesture_probe: tools/gesture_probe.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/gesture_probe.c $(CORE_SRC) $(ORT_LD)

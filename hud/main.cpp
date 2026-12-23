@@ -24,6 +24,7 @@ class HudController : public QObject
     Q_PROPERTY(QString state READ state NOTIFY changed)
     Q_PROPERTY(QString service READ service NOTIFY changed)
     Q_PROPERTY(bool confirmRequired READ confirmRequired NOTIFY changed)
+    Q_PROPERTY(bool gestureRequired READ gestureRequired NOTIFY changed)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY changed)
     Q_PROPERTY(QString bioMethod READ bioMethod NOTIFY changed)
     Q_PROPERTY(QString detail READ detail NOTIFY changed)
@@ -51,6 +52,7 @@ public:
     QString state() const { return m_state; }
     QString service() const { return m_service; }
     bool confirmRequired() const { return m_confirm; }
+    bool gestureRequired() const { return m_gesture; }
     bool raceFprintd() const { return m_race; }
     QString bioMethod() const { return m_bioMethod; }
     QString detail() const { return m_detail; }
@@ -307,14 +309,17 @@ private:
         if (cmd == QStringLiteral("START")) {
             m_hideTimer->stop();
             m_service = parts.value(1, QStringLiteral("auth"));
+            /* Mode 1: press Enter. Mode 2: raise a hand; approval is decided by fastfaced
+             * from the camera, so this HUD only displays it (Esc can still cancel). */
             m_confirm = (parts.value(2) == QStringLiteral("1"));
+            m_gesture = (parts.value(2) == QStringLiteral("2"));
             m_race = (parts.value(3) == QStringLiteral("1"));
             m_detail = parts.size() > 4 ? parts.mid(4).join(QLatin1Char(' ')) : QString();
             m_userConfirmed = false;
             m_bioMethod.clear();
             m_state = QStringLiteral("scanning");
             Q_EMIT changed();
-            showWindow(m_confirm);
+            showWindow(m_confirm || m_gesture);
             if (m_confirm) {
                 m_focusTimer->start(350);
             }
@@ -357,6 +362,7 @@ private:
     QString m_state = QStringLiteral("idle");
     QString m_service = QStringLiteral("auth");
     bool m_confirm = false;
+    bool m_gesture = false;
     bool m_race = false;
     bool m_userConfirmed = false;
     QString m_bioMethod;

@@ -10,6 +10,8 @@
 
 #define FF_DEFAULT_DET_MODEL "/var/lib/fastface/models/face_detection_yunet_2023mar.onnx"
 #define FF_DEFAULT_REC_MODEL "/var/lib/fastface/models/w600k_mbf.onnx"
+#define FF_DEFAULT_PALM_MODEL "/var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx"
+#define FF_MAX_PALMS      4
 
 struct ff_face_det {
     float x;
@@ -19,6 +21,17 @@ struct ff_face_det {
     float score;
     /* 5 landmarks: right_eye, left_eye, nose_tip, right_mouth, left_mouth */
     float kps[5][2];
+};
+
+/* MediaPipe palm detection. Keypoints: 0 wrist, 1 index MCP, 2 middle MCP,
+ * 3 ring MCP, 4 pinky MCP, 5 thumb CMC, 6 thumb MCP. Image pixel coordinates. */
+struct ff_palm_det {
+    float x;
+    float y;
+    float w;
+    float h;
+    float score;
+    float kps[7][2];
 };
 
 struct ff_template_store {
@@ -54,6 +67,19 @@ int ff_detect_grey(struct ff_face_pipe *p, const uint8_t *grey,
 int ff_detect_yuyv(struct ff_face_pipe *p, const uint8_t *yuyv,
                    uint32_t w, uint32_t h, uint32_t bpl,
                    float score_thresh, struct ff_face_det *out, int max_dets);
+
+/* Optional palm detector used for the raised-hand confirmation gesture.
+ * Returns 0 on success, -1 if the model cannot be loaded (gesture unavailable). */
+int ff_face_pipe_load_palm(struct ff_face_pipe *p, const char *model_path, int intra_threads);
+int ff_face_pipe_has_palm(const struct ff_face_pipe *p);
+
+/* Detect palms. Returns count sorted by score (up to max_dets), 0 if none, -1 on error. */
+int ff_detect_palm_grey(struct ff_face_pipe *p, const uint8_t *grey,
+                        uint32_t w, uint32_t h, uint32_t bpl,
+                        float score_thresh, struct ff_palm_det *out, int max_dets);
+int ff_detect_palm_yuyv(struct ff_face_pipe *p, const uint8_t *yuyv,
+                        uint32_t w, uint32_t h, uint32_t bpl,
+                        float score_thresh, struct ff_palm_det *out, int max_dets);
 
 /* Umeyama 5-point similarity alignment + bilinear warp to 112x112 packed BGR. */
 void ff_align_grey_112(const uint8_t *grey, uint32_t w, uint32_t h, uint32_t bpl,

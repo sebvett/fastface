@@ -3,6 +3,9 @@ set -euo pipefail
 
 ACTION="${1:-status}"
 BACKUP_ROOT="/var/lib/fastface"
+# Root-owned marker: sudo/polkit approval by raised hand instead of the HUD Enter key.
+GESTURE_FLAG="/var/lib/fastface/gesture-confirm"
+PALM_MODEL="/var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx"
 
 if [[ -f /usr/lib64/security/pam_fastface.so ]]; then
     PAM_SO="/usr/lib64/security/pam_fastface.so"
@@ -15,6 +18,18 @@ fi
 
 is_enabled() {
     grep -q "pam_fastface\.so" /etc/pam.d/sudo 2>/dev/null
+}
+
+# Swap the confirmation option on fastface lines only: $1 = from, $2 = to.
+swap_confirm_opt() {
+    local f
+    for f in /etc/pam.d/sudo /etc/pam.d/polkit-1; do
+        [[ -f "$f" ]] || continue
+        sed -i -E "/pam_fastface\.so/ s/(^|[[:space:]])$1([[:space:]]|\$)/\1$2\2/" "$f"
+    done
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 2>/dev/null || true
+    fi
 }
 
 case "$ACTION" in
@@ -52,8 +67,10 @@ enable)
     for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
         systemctl disable --now "$u" 2>/dev/null || true
     done
-    PAM_SUDO="$PAM_SO race_fprintd confirm timeout=30000"
-    PAM_POLKIT="$PAM_SO race_fprintd confirm timeout=30000"
+    CONFIRM_OPT="confirm"
+    [[ -f "$GESTURE_FLAG" ]] && CONFIRM_OPT="gesture_confirm"
+    PAM_SUDO="$PAM_SO race_fprintd $CONFIRM_OPT timeout=30000"
+    PAM_POLKIT="$PAM_SO race_fprintd $CONFIRM_OPT timeout=30000"
     PAM_KDE_FACE="$PAM_SO no_hud timeout=4000"
     PAM_LOGIN="$PAM_SO timeout=4000"
 
@@ -204,8 +221,34 @@ disable)
         exit 1
     fi
     ;;
+gesture-status)
+    if [[ -f "$GESTURE_FLAG" ]]; then echo "gesture"; else echo "enter"; fi
+    ;;
+gesture-on)
+    if [[ $EUID -ne 0 ]]; then
+        echo "Run as root: pkexec $0 gesture-on" >&2
+        exit 1
+    fi
+    if [[ ! -s "$PALM_MODEL" ]]; then
+        echo "ERROR: palm model missing ($PALM_MODEL); run fastface-fetch-models first" >&2
+        exit 1
+    fi
+    install -m 0644 /dev/null "$GESTURE_FLAG"
+    is_enabled && swap_confirm_opt confirm gesture_confirm
+    systemctl try-restart fastfaced.service 2>/dev/null || true
+    echo "gesture"
+    ;;
+gesture-off)
+    if [[ $EUID -ne 0 ]]; then
+        echo "Run as root: pkexec $0 gesture-off" >&2
+        exit 1
+    fi
+    rm -f "$GESTURE_FLAG"
+    is_enabled && swap_confirm_opt gesture_confirm confirm
+    echo "enter"
+    ;;
 *)
-    echo "Usage: $0 <status|enable|disable>" >&2
+    echo "Usage: $0 <status|enable|disable|gesture-status|gesture-on|gesture-off>" >&2
     exit 2
     ;;
 esac
