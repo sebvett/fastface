@@ -24,6 +24,8 @@ enum ff_req_type {
     FF_REQ_RESET  = 7, /* root only: clear biometric lockout after a non-biometric login */
     FF_REQ_INSTALL = 8, /* root only: request is followed by a struct ff_template_store to install
                          * (from fastface setup via fastface-enroll-helper); also reloads calibration */
+    FF_REQ_PRESENCE = 9, /* is the owner still there? IR camera only. Never use it to let anyone in:
+                          * it is weaker than FF_REQ_VERIFY. Answers: see presence.h */
 };
 
 enum ff_resp_status {

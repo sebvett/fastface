@@ -108,6 +108,55 @@ Kirigami.ScrollablePage {
         }
     }
 
+    component SecondsRow: FormCard.AbstractFormDelegate {
+        id: secondsRow
+        required property int index   /* into kcm.awayTimes */
+        property int from: 1
+        property string description
+        focusPolicy: Qt.NoFocus
+        background: null
+        visible: kcm.lockWhenAway
+        contentItem: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+            ColumnLayout {
+                Layout.fillWidth: true
+                /* Under the text of the switch these belong to. */
+                Layout.leftMargin: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.largeSpacing
+                spacing: 0
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: secondsRow.text
+                    wrapMode: Text.WordWrap
+                    Accessible.ignored: true
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: secondsRow.description
+                    visible: text.length > 0
+                    color: Kirigami.Theme.disabledTextColor
+                    font: Kirigami.Theme.smallFont
+                    wrapMode: Text.WordWrap
+                }
+            }
+            QQC2.SpinBox {
+                editable: true
+                wheelEnabled: false /* scrolling the page must not change it */
+                from: secondsRow.from
+                to: 3600
+                value: kcm.awayTimes[secondsRow.index]
+                Accessible.name: secondsRow.text
+                onValueModified: {
+                    const typed = value;
+                    value = Qt.binding(() => kcm.awayTimes[secondsRow.index]);
+                    kcm.setAwayTime(secondsRow.index, typed);
+                }
+            }
+            QQC2.Label {
+                text: i18n("seconds")
+            }
+        }
+    }
+
     component StepDelegate: SwitchRow {
         required property string step
         on: root.hasStep(step)
@@ -571,6 +620,40 @@ Kirigami.ScrollablePage {
                 on: kcm.lockOnImpostor
                 enabled: kcm.connected && !kcm.busy
                 onSwitched: kcm.setOption(kcm.flagLockOnImpostor, !on)
+            }
+        }
+
+        FormCard.FormHeader {
+            title: i18n("Presence Monitoring")
+        }
+
+        FormCard.FormCard {
+            SwitchRow {
+                id: lockAwaySwitch
+                iconSource: Qt.resolvedUrl("icons/awaylock.svg")
+                text: i18n("Lock when away")
+                description: i18n("Regularly checks for your face (the camera light comes on) and locks if you're away or someone else is there (experimental)")
+                on: kcm.lockWhenAway
+                enabled: on || (kcm.connected && kcm.enrolledIr > 0)
+                onSwitched: kcm.setLockWhenAway(!on)
+            }
+
+            FormCard.FormDelegateSeparator { above: lockAwaySwitch; below: checkRow; visible: kcm.lockWhenAway }
+
+            SecondsRow {
+                id: checkRow
+                index: 0
+                from: 5
+                text: i18n("Check interval")
+            }
+
+            FormCard.FormDelegateSeparator { above: checkRow; below: nobodyRow; visible: kcm.lockWhenAway }
+
+            SecondsRow {
+                id: nobodyRow
+                index: 1
+                text: i18n("Recheck delay when nobody is seen")
+                description: i18n("Locks after 3 missed checks, or immediately if someone else is seen")
             }
         }
 

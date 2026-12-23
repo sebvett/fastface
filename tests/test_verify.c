@@ -23,6 +23,7 @@ struct step {
 };
 
 static struct step g_steps[160];
+static int g_company, g_embeds;
 static int g_n, g_pos, g_rgb_fd = 5, g_pass, g_fail, g_searches;
 static char g_used_ir[FF_PATH_MAX], g_used_rgb[FF_PATH_MAX];
 static double g_t;
@@ -119,6 +120,7 @@ int __wrap_ff_rec_embed_112(struct ff_face_pipe *p, const uint8_t *c, float *e) 
     (void)p; (void)c;
     memset(e, 0, FF_EMB_DIM * sizeof(*e));
     float s = g_steps[g_pos - 1].sim;
+    if (g_company > 0 && ++g_embeds % 2 == 1) s = 0.05f; /* first of two faces: a friend */
     e[0] = s;
     e[1] = sqrtf(1.0f - s * s);
     return FF_EMB_DIM;
@@ -258,6 +260,108 @@ static void test_rules(void) {
     check("rule_other_place_starts_fresh", ff_vp_begin_frame(&p, 132, &far_away, 0.9f, FF_VP_LIT) == 1);
 }
 
+static void presence_is(const char *name, int want) {
+    int sv[2];
+    struct ff_request q;
+    struct ff_response r;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) abort();
+    memset(&q, 0, sizeof(q));
+    q.type = FF_REQ_PRESENCE;
+    memcpy(q.user, "alice", 6);
+    init_response(&g_d, &r);
+    g_used_rgb[0] = '\0';
+    handle_presence(&g_d, sv[0], &q, &r);
+    close(sv[0]);
+    close(sv[1]);
+    int ok = r.status == want && !g_used_rgb[0] && !r.auth_token[0];
+    printf("[%s] %-44s status=%u want=%d frames=%u (%s)\n", ok ? "PASS" : "FAIL", name, r.status, want,
+           r.frames_used, r.message);
+    if (ok) g_pass++; else g_fail++;
+}
+
+/* Runs answers through the lock decision; returns the check that locks, or 0. */
+static const struct ff_pres_times g_times = FF_PRES_DEFAULTS;
+static int locks_after(const int *status, int n) {
+    int misses = 0;
+    for (int i = 0; i < n; i++) if (ff_presence_step(&g_times, &misses, status[i]) == 0) return i + 1;
+    return 0;
+}
+#define LOCKS(...) locks_after((const int[]){ __VA_ARGS__ }, \
+    (int)(sizeof((const int[]){ __VA_ARGS__ }) / sizeof(int)))
+
+static void test_presence(void) {
+    enum { OK = FF_RESP_OK, GONE = FF_RESP_NO_FACE, OTHER = FF_RESP_NO_MATCH, UNCLEAR = FF_RESP_TIMEOUT };
+    printf("=== Lock when away ===\n");
+    script(); FRAMES(10, .sim = .87f);
+    presence_is("presence_owner_ir_only", FF_RESP_OK);
+    g_rgb_fd = -1;
+    presence_is("presence_colour_camera_busy", FF_RESP_OK);
+    g_rgb_fd = 5;
+    g_company = 1;
+    script(); FRAMES(10, .sim = .87f, .bystander = 1);
+    presence_is("presence_owner_with_a_friend", FF_RESP_OK);
+    script(); FRAMES(30, .sim = .05f, .bystander = 1, .posed = 1); FRAMES(1, .sim = .5f, .bystander = 1);
+    FRAMES(10, .sim = .05f, .bystander = 1, .posed = 1); FRAMES(1, .sim = .5f, .bystander = 1);
+    presence_is("presence_owner_glimpsed_behind_other", FF_RESP_OK);
+    script(); FRAMES(30, .sim = .05f, .bystander = 1, .posed = 1); FRAMES(1, .sim = .5f, .bystander = 1);
+    presence_is("presence_one_glimpse_is_not_a_miss", FF_RESP_TIMEOUT);
+    script(); FRAMES(30, .sim = .05f, .bystander = 1, .posed = 1);
+    presence_is("presence_two_strangers", FF_RESP_NO_MATCH);
+    g_company = 0;
+    script(); FRAMES(60, .sim = ABSENT);
+    presence_is("presence_nobody", FF_RESP_NO_FACE);
+    script(); FRAMES(20, .sim = ABSENT); FRAMES(1, .sim = .1f, .posed = 1); FRAMES(60, .sim = ABSENT);
+    presence_is("presence_one_false_face", FF_RESP_NO_FACE);
+    script(); FRAMES(30, .sim = .05f, .posed = 1);
+    presence_is("presence_stranger_straight_on", FF_RESP_NO_MATCH);
+    script(); FRAMES(30, .sim = .05f, .posed = 1, .turn = .5f);
+    presence_is("presence_face_turned_away", FF_RESP_TIMEOUT);
+    script(); FRAMES(30, .sim = .33f, .posed = 1);
+    presence_is("presence_unclear_match", FF_RESP_TIMEOUT);
+    /* As recorded live: the owner alone, in a pose that mostly scores badly. */
+    script(); FRAMES(15, .sim = .05f, .posed = 1); FRAMES(1, .sim = .30f, .posed = 1); FRAMES(15, .sim = .05f, .posed = 1);
+    presence_is("presence_hint_of_owner_is_not_a_stranger", FF_RESP_TIMEOUT);
+    script(); FRAMES(9, .sim = .05f, .posed = 1);
+    presence_is("presence_too_few_frames_for_a_stranger", FF_RESP_TIMEOUT);
+    script(); FRAMES(12, .sim = .05f, .posed = 1); FRAMES(12, .sim = .05f, .posed = 1, .turn = .5f);
+    presence_is("presence_stranger_mostly_turned_away", FF_RESP_TIMEOUT);
+    script(); FRAMES(30, .sim = .87f, .posed = 1, .glare = 1);
+    presence_is("presence_poor_quality_still_owner", FF_RESP_OK);
+    script(); FRAMES(20, .sim = .05f, .posed = 1, .turn = .5f); FRAMES(10, .sim = .87f, .posed = 1);
+    presence_is("presence_owner_looks_back", FF_RESP_OK);
+
+    clear_lockout(&g_d, "alice");
+    script(); FRAMES(30, .sim = .05f, .posed = 1);
+    for (int i = 0; i < 8; i++) presence_is("presence_stranger_again", FF_RESP_NO_MATCH);
+    check("presence_never_counts_towards_lockout", find_cooldown_entry(&g_d, "alice") == NULL);
+    get_cooldown_entry(&g_d, "alice", 0.0)->match_fails = 4;
+    script(); FRAMES(10, .sim = .87f);
+    presence_is("presence_owner_with_failures", FF_RESP_OK);
+    check("presence_never_clears_failures", find_cooldown_entry(&g_d, "alice")->match_fails == 4);
+    clear_lockout(&g_d, "alice");
+
+    int p[2];
+    if (pipe(p) != 0 || write(p[1], "x", 1) != 1) abort();
+    g_d.listen_fd = p[0];
+    presence_is("presence_gives_way_to_sudo", FF_RESP_BUSY);
+    g_d.listen_fd = -1;
+    close(p[0]); close(p[1]);
+
+    struct ff_pres_times own = { 45, 7 };
+    int m = 0;
+    check("own_times_used", ff_presence_step(&own, &m, OK) == 45000 && ff_presence_step(&own, &m, GONE) == 7000 &&
+          ff_presence_step(&own, &m, OK) == 45000);
+    check("times_kept_in_range", ff_pres_clamp(0, FF_PRES_MIN_CHECK_S) == 5 && ff_pres_clamp(-9, FF_PRES_MIN_S) == 1 &&
+          ff_pres_clamp(99999, 1) == 3600 && ff_pres_clamp(45, 5) == 45);
+    check("lock_after_three_misses", LOCKS(GONE, GONE, GONE) == 3);
+    check("lock_on_first_sight_of_someone_else", LOCKS(OK, OTHER) == 2);
+    check("no_lock_if_owner_returns", LOCKS(GONE, GONE, OK, GONE, GONE) == 0);
+    check("no_lock_when_looking_away", LOCKS(UNCLEAR, UNCLEAR, UNCLEAR, UNCLEAR) == 0);
+    check("no_lock_on_camera_or_daemon_trouble",
+          LOCKS(FF_RESP_ERROR, FF_RESP_BUSY, FF_RESP_NOT_ENROLLED, FF_RESP_DENIED, FF_RESP_CANCELLED) == 0);
+    check("trouble_does_not_forgive_misses", LOCKS(GONE, GONE, FF_RESP_BUSY, GONE) == 4);
+}
+
 int main(void) {
     char dir[] = "/tmp/fastface-verify-XXXXXX";
     if (!mkdtemp(dir)) return 1;
@@ -271,6 +375,7 @@ int main(void) {
     snprintf(g_d.rgb_path, sizeof(g_d.rgb_path), "rgb");
     const uint32_t defaults = FF_FLAG_SSH_BYPASS | FF_FLAG_ALLOW_DARK_IR;
     g_d.config_flags = defaults;
+    g_d.listen_fd = -1;
 
     struct ff_template_store t;
     memset(&t, 0, sizeof(t));
@@ -281,6 +386,7 @@ int main(void) {
     if (ff_templates_save(tpl, &t) != 0) return 1;
 
     test_rules();
+    test_presence();
     printf("=== The owner gets in ===\n");
     script(); FRAMES(8, .sim = .87f);
     expect("owner_lit", 0, FF_RESP_OK, 3);

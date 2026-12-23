@@ -14,6 +14,7 @@
 #include <pwd.h>
 #include <unistd.h>
 
+#include "../src/presence_setting.h"
 #include "../src/proto.h"
 
 K_PLUGIN_CLASS_WITH_JSON(FastfaceKcm, "kcm_fastface.json")
@@ -48,6 +49,8 @@ FastfaceKcm::FastfaceKcm(QObject *parent, const KPluginMetaData &metaData)
             this, &FastfaceKcm::onRequestTimeout);
 
     readPamState();
+    m_lockWhenAway = presenceEnabled();
+    m_awayTimes = presenceTimes();
 
     QTimer::singleShot(0, this, &FastfaceKcm::refreshStatus);
 }
@@ -932,6 +935,37 @@ void FastfaceKcm::setOption(quint32 flag, bool enabled)
     }
 
     sendRequest(FF_REQ_CONFIG, nextFlags, 0, kQuickSocketTimeoutMs);
+}
+
+void FastfaceKcm::setLockWhenAway(bool enabled)
+{
+    /* fastface-hud does the checking and follows this setting. */
+    if (enabled && !QFile::exists(QStringLiteral("/run/user/%1/fastface-hud.sock").arg(getuid()))) {
+        setErrorMessage(i18n("Helper (fastface-hud) isn't running; start it to enable this."));
+        return;
+    }
+    if (!savePresence(enabled, m_awayTimes)) {
+        setErrorMessage(i18n("Could not save the setting."));
+        return;
+    }
+    m_lockWhenAway = enabled;
+    Q_EMIT optionsChanged();
+}
+
+void FastfaceKcm::setAwayTime(int index, int seconds)
+{
+    struct ff_pres_times t = m_awayTimes;
+    int *const fields[] = { &t.check, &t.nobody };
+    if (index < 0 || index > 1) {
+        return;
+    }
+    *fields[index] = ff_pres_clamp(seconds, index == 0 ? FF_PRES_MIN_CHECK_S : FF_PRES_MIN_S);
+    if (savePresence(m_lockWhenAway, t)) {
+        m_awayTimes = t;
+    } else {
+        setErrorMessage(i18n("Could not save the setting."));
+    }
+    Q_EMIT optionsChanged(); /* also puts a corrected value back in the box */
 }
 
 void FastfaceKcm::sendRequest(enum ff_req_type type, uint32_t flags, uint32_t timeoutMs, int socketTimeoutMs)

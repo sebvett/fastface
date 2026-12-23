@@ -14,6 +14,7 @@
 
 #include <cstdint>
 
+#include "../src/presence.h"
 #include "../src/proto.h"
 
 class FastfaceKcm : public KQuickConfigModule
@@ -42,6 +43,9 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(bool sshBypass READ sshBypass NOTIFY optionsChanged)
     Q_PROPERTY(bool lockOnSpoof READ lockOnSpoof NOTIFY optionsChanged)
     Q_PROPERTY(bool lockOnImpostor READ lockOnImpostor NOTIFY optionsChanged)
+    Q_PROPERTY(bool lockWhenAway READ lockWhenAway NOTIFY optionsChanged)
+    /* Seconds: between checks, and after finding nobody. */
+    Q_PROPERTY(QList<int> awayTimes READ awayTimes NOTIFY optionsChanged)
     Q_PROPERTY(bool calibrating READ calibrating NOTIFY calibrationChanged)
     Q_PROPERTY(int calibrationPhase READ calibrationPhase NOTIFY calibrationChanged)
     Q_PROPERTY(double calibrationProgress READ calibrationProgress NOTIFY calibrationChanged)
@@ -104,6 +108,8 @@ public:
     bool sshBypass() const;
     bool lockOnSpoof() const;
     bool lockOnImpostor() const;
+    bool lockWhenAway() const { return m_lockWhenAway; }
+    QList<int> awayTimes() const { return { m_awayTimes.check, m_awayTimes.nobody }; }
     bool calibrating() const;
     int calibrationPhase() const;
     double calibrationProgress() const;
@@ -126,6 +132,8 @@ public:
     Q_INVOKABLE void deleteTemplates();
     Q_INVOKABLE void cancelOperation();
     Q_INVOKABLE void setOption(quint32 flag, bool enabled);
+    Q_INVOKABLE void setLockWhenAway(bool enabled);
+    Q_INVOKABLE void setAwayTime(int index, int seconds);
     Q_INVOKABLE void startCalibration();
     Q_INVOKABLE void stopCalibration();
     Q_INVOKABLE void setPamEnabled(bool enabled);
@@ -197,6 +205,8 @@ private:
     bool m_sshBypass = false;
     bool m_lockOnSpoof = false;
     bool m_lockOnImpostor = false;
+    bool m_lockWhenAway = false;
+    struct ff_pres_times m_awayTimes = FF_PRES_DEFAULTS;
 
     bool m_calibrating = false;
     int m_calPhase = 0;

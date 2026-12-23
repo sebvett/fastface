@@ -6,6 +6,7 @@
 #include "face_pipe.h"
 #include "gesture.h"
 #include "liveness.h"
+#include "presence.h"
 #include "proto.h"
 #include "tpm_seal.h"
 #include "v4l2_discover.h"
@@ -90,6 +91,7 @@ struct ff_cooldown_entry {
 struct ff_daemon {
     struct ff_daemon_cfg     cfg;
     struct ff_face_pipe     *pipe;
+    int                      listen_fd;
     uint32_t                 config_flags;
     char                     rgb_path[FF_PATH_MAX];
     char                     ir_path[FF_PATH_MAX];
@@ -956,6 +958,148 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     free(tpl);
 }
 
+/* Somebody else is waiting for the daemon, which serves one client at a time. */
+static int client_waiting(const struct ff_daemon *d) {
+    struct pollfd pfd = { .fd = d->listen_fd, .events = POLLIN };
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0;
+}
+
+/* Looking roughly at the camera. Turned or bowed, the owner can score like a stranger. */
+static int face_straight_on(const struct ff_face_det *f) {
+    float ex = f->kps[1][0] - f->kps[0][0], ey = f->kps[1][1] - f->kps[0][1];
+    float ed2 = ex * ex + ey * ey;
+    if (!(ed2 >= 64.0f)) return 0;
+    float nx = f->kps[2][0] - 0.5f * (f->kps[0][0] + f->kps[1][0]);
+    float ny = f->kps[2][1] - 0.5f * (f->kps[0][1] + f->kps[1][1]);
+    float mx = 0.5f * (f->kps[3][0] + f->kps[4][0] - f->kps[0][0] - f->kps[1][0]);
+    float my = 0.5f * (f->kps[3][1] + f->kps[4][1] - f->kps[0][1] - f->kps[1][1]);
+    float across = (nx * ex + ny * ey) / ed2;                  /* 0 = between the eyes */
+    float nose_down = ny * ex - nx * ey, mouth_down = my * ex - mx * ey;
+    if (!(mouth_down > 0.0f)) return 0;
+    float down = nose_down / mouth_down;                       /* 0 = eyes, 1 = mouth */
+    return fabsf(across) <= 0.20f && down >= 0.35f && down <= 0.75f;
+}
+
+/*
+ * Is the owner still in front of the screen? Uses the IR camera alone, so it works while
+ * another program has the colour camera. Seeing the owner anywhere in view is enough, even
+ * small and behind somebody else: they are still watching. There is no check for a photo of
+ * the owner; whoever could hold one up could as well switch this off. So the answer may only
+ * keep a session open. It gives no token, and neither counts towards the lockout
+ * nor clears it. Gives way at once to a client that is waiting.
+ */
+static void handle_presence(struct ff_daemon *d, int client_fd, const struct ff_request *req,
+                            struct ff_response *resp) {
+    double t_start = ff_now_ms();
+    struct ff_template_store *tpl = calloc(1, sizeof(*tpl));
+    struct ff_cam_ring *ring = calloc(1, sizeof(*ring));
+    struct ff_frame_pair *fp = calloc(1, sizeof(*fp));
+    uint8_t *crop_bgr = malloc(112 * 112 * 3);
+    if (!tpl || !ring || !fp || !crop_bgr) {
+        copy_str(resp->message, sizeof(resp->message), "out of memory");
+        goto out;
+    }
+    if (ff_templates_load_any(d->cfg.store_dir, req->user, tpl) != 0 || tpl->n_ir == 0) {
+        resp->status = FF_RESP_NOT_ENROLLED;
+        copy_str(resp->message, sizeof(resp->message), "no enrolled templates");
+        goto out;
+    }
+
+    struct ff_user_devices dev;
+    load_user_devices(d, req->user, &dev);
+    if (dev.pin == FF_CAMPIN_NONE) {
+        refresh_cameras(d, 0);
+        copy_str(dev.ir, sizeof(dev.ir), d->ir_path);
+    }
+    if (dev.pin == FF_CAMPIN_BAD || !dev.ir[0] ||
+        ff_cam_ring_start(ring, NULL, dev.ir, d->cfg.dark_thresh) != 0) {
+        copy_str(resp->message, sizeof(resp->message),
+                 dev.pin == FF_CAMPIN_BAD ? FF_MSG_SETUP_AGAIN : FF_MSG_NO_IR);
+        goto out;
+    }
+
+    struct ff_face_det dets[FF_MAX_DETS];
+    float emb[FF_EMB_DIM];
+    double first_frame = 0.0;
+    float best_sim = -1.0f, best_w = 0.0f;
+    int seen = 0, others = 0;      /* frames with the owner; with only other people */
+
+    resp->status = FF_RESP_ERROR;
+    copy_str(resp->message, sizeof(resp->message), "no picture from the infrared camera");
+    while (ff_now_ms() - t_start < FF_PRES_TIMEOUT_MS) {
+        if (g_stop || client_cancelled(client_fd)) {
+            resp->status = FF_RESP_CANCELLED;
+            copy_str(resp->message, sizeof(resp->message), "cancelled");
+            break;
+        }
+        if (client_waiting(d)) {
+            resp->status = FF_RESP_BUSY;
+            copy_str(resp->message, sizeof(resp->message), "gave way to another request");
+            break;
+        }
+        int pr = ff_cam_ring_pop(ring, fp, 100);
+        if (pr < 0) break;
+        if (pr == 0 || !fp->has_ir) continue;
+        if (first_frame <= 0.0) first_frame = fp->ir_ktime_ms;
+
+        int n = ff_detect_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
+                               FF_DET_SCORE_VERIFY, dets, FF_MAX_DETS);
+        if (n < 0) continue;
+        if (n == 0) {
+            if (resp->frames_used > 0) continue;
+            if (fp->ir_ktime_ms - first_frame < FF_PRES_NO_FACE_MS) continue;
+            resp->status = FF_RESP_NO_FACE;
+            copy_str(resp->message, sizeof(resp->message), "nobody in view");
+            break;
+        }
+        float sim = -1.0f, sim_w = 0.0f;
+        int facing = 0;
+        for (int i = 0; i < n; i++) {
+            ff_align_grey_112(fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline, dets[i].kps, crop_bgr);
+            int dim = ff_rec_embed_112(d->pipe, crop_bgr, emb);
+            if (dim <= 0) continue;
+            float s = ff_templates_best_sim(tpl, 1, emb, dim);
+            if (s > sim) { sim = s; sim_w = dets[i].w; }
+            facing = facing || face_straight_on(&dets[i]);
+        }
+        if (sim_w <= 0.0f) continue;
+        resp->frames_used++;
+        if (sim > best_sim) { best_sim = sim; best_w = sim_w; }
+
+        if (sim >= d->cfg.sim_thresh && ++seen >= FF_PRES_OWNER_FRAMES) {
+            resp->status = FF_RESP_OK;
+            copy_str(resp->message, sizeof(resp->message), "present");
+            break;
+        }
+        if (facing && sim < FF_VP_STRANGER_SIM) others++;
+        if (best_sim < FF_VP_STRANGER_SIM && others >= FF_PRES_STRANGER_FRAMES &&
+            3u * (uint32_t)others >= 2u * resp->frames_used) {
+            resp->status = FF_RESP_NO_MATCH;
+            copy_str(resp->message, sizeof(resp->message), "only someone else");
+        } else {
+            resp->status = FF_RESP_TIMEOUT;
+            copy_str(resp->message, sizeof(resp->message), "a face, but not clear whose");
+        }
+    }
+    if (resp->status == FF_RESP_TIMEOUT && resp->frames_used < 3) {
+        /* The detector sees a face in an empty room now and then. */
+        resp->status = FF_RESP_NO_FACE;
+        copy_str(resp->message, sizeof(resp->message), "nobody in view");
+    }
+    ff_cam_ring_stop(ring);
+    log_msg("presence user=%s status=%u (%s) latency=%.0fms frames=%u best_sim=%.3f (%.0f px) seen=%d others=%d",
+            req->user, resp->status, resp->message, ff_now_ms() - t_start, resp->frames_used,
+            best_sim, best_w, seen, others);
+
+out:
+    resp->latency_ms = (uint32_t)(ff_now_ms() - t_start);
+    if (tpl) explicit_bzero(tpl, sizeof(*tpl));
+    free(crop_bgr);
+    free(fp);
+    free(ring);
+    free(tpl);
+}
+
 /*
  * Install a template set captured by `fastface setup` (run unprivileged, with live
  * preview). Only root may send this, i.e. fastface-enroll-helper after polkit has
@@ -1055,6 +1199,7 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
         }
         break;
     case FF_REQ_VERIFY:
+    case FF_REQ_PRESENCE:
         if (sanitize_user(req.user)) {
             uid_t target_uid = (uid_t)-1;
             if (lookup_user_uid(req.user, &target_uid) == 0) {
@@ -1116,6 +1261,9 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
                 }
             }
         }
+        break;
+    case FF_REQ_PRESENCE:
+        handle_presence(d, client_fd, &req, &resp);
         break;
     case FF_REQ_DELETE:
         handle_delete(d, &req, &resp);
@@ -1326,6 +1474,7 @@ int main(int argc, char **argv) {
         ff_face_pipe_close(daemon.pipe);
         return 1;
     }
+    daemon.listen_fd = listen_fd;
     log_msg("listening on %s (cameras idle / 0W)", daemon.cfg.socket_path);
 
     while (!g_stop) {

@@ -1,3 +1,5 @@
+#include "presence_watch.h"
+
 #include <LayerShellQt/Window>
 
 #include <KGlobalAccel>
@@ -646,6 +648,8 @@ int main(int argc, char *argv[])
     }
     auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     controller.setWindow(win);
+
+    PresenceWatch presence;
 
     return app.exec();
 }
