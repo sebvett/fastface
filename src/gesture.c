@@ -13,21 +13,25 @@ int ff_hand_raised_beside_face(const struct ff_face_det *face, const struct ff_p
     float pcx = palm->x + palm->w * 0.5f;
     float pcy = palm->y + palm->h * 0.5f;
 
-    /* Similar depth to the face: rules out a hand far behind or right at the lens. */
-    if (psz < 0.45f * fw || psz > 2.2f * fw) return 0;
+    /* Same depth as the face. Palm breadth is ~0.6 of face width in adults (recorded
+     * raises: median 0.61, 1st-99th percentile 0.51-0.75); a hand pushed towards the
+     * lens (pointing reached 1.3) or held well behind the head falls outside. */
+    if (psz < 0.45f * fw || psz > 0.9f * fw) return 0;
 
-    /* Beside the face, not covering it. */
+    /* Well out to the side: hands touching the head, ear, glasses or a phone stay
+     * within ~0.9 face widths of the face centre. */
     float dx = fabsf(pcx - fcx);
-    if (dx < 0.6f * fw || dx > 3.0f * fw) return 0;
+    if (dx < 1.2f * fw || dx > 3.0f * fw) return 0;
 
-    /* Raised: centred between just above the head and the chin. */
-    if (pcy < face->y - 0.8f * fh || pcy > face->y + 1.0f * fh) return 0;
+    /* Raised: palm centre between just above the head and shoulder height
+     * (natural raises sit level with the chin, 1.0-1.35 face heights down). */
+    if (pcy < face->y - 0.8f * fh || pcy > face->y + 1.6f * fh) return 0;
 
-    /* Upright: wrist -> middle-finger knuckle points up, within ~40 degrees of vertical. */
+    /* Upright: wrist -> middle-finger knuckle points up, within 35 degrees of vertical. */
     float vx = palm->kps[2][0] - palm->kps[0][0];
     float vy = palm->kps[2][1] - palm->kps[0][1];
     if (vy >= 0.0f) return 0;
-    if (fabsf(vx) > 0.84f * -vy) return 0;
+    if (fabsf(vx) > 0.70f * -vy) return 0;
     if (sqrtf(vx * vx + vy * vy) < 0.25f * psz) return 0;
 
     return 1;

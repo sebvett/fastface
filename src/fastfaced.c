@@ -673,11 +673,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         if (want_gesture) {
             if (face_ok_now && !face_verified) {
                 face_verified = 1;
-                log_msg("verify user=%s face accepted; waiting for raised hand", req->user);
+                log_msg("verify user=%s face accepted", req->user);
             }
-            if (!face_verified) continue;
-            /* The hand must belong to the matched person: identity must hold in this
-             * very frame, and the palm must sit beside that face in the same image. */
+            /* Look for the hand from the first frame, in parallel with face acceptance,
+             * so the two waits overlap instead of adding up. Each counted frame still needs
+             * the identity to match in that frame and the palm beside that same face. */
             int raised = 0;
             if (sim >= thresh) {
                 int on_rgb = (use_rgb && n_rgb > 0);
@@ -691,7 +691,8 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                     raised = ff_hand_raised_beside_face(ref, &palms[k]);
                 }
             }
-            if (!ff_gesture_hold_update(&hold, now, raised)) continue;
+            int held = ff_gesture_hold_update(&hold, now, raised);
+            if (!(face_verified && held)) continue;
             resp->status = FF_RESP_OK;
             copy_str(resp->message, sizeof(resp->message), "verified (raised hand)");
             matched = 1;
