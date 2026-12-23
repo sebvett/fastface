@@ -29,6 +29,7 @@
  *   FROM <process name>        display hint only (forgeable)
  *   CMD <command line>         shell-quoted, control bytes escaped as \xNN
  *   STEP face|finger|hand|enter
+ *   LOST finger                the reader stopped listening
  *   DONE ok | DONE fail <reason> | DONE cancel
  * Legacy: START <service> 0|1|2 <race> [detail], BIO_OK <method>.
  *
@@ -47,6 +48,7 @@ class HudController : public QObject
     Q_PROPERTY(QStringList doneSteps READ doneSteps NOTIFY changed)
     Q_PROPERTY(QString nextStep READ nextStep NOTIFY changed)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY changed)
+    Q_PROPERTY(bool fingerAvailable READ fingerAvailable NOTIFY changed)
     Q_PROPERTY(QString source READ source NOTIFY changed)
     Q_PROPERTY(QString command READ command NOTIFY changed)
     Q_PROPERTY(QStringList warnings READ warnings NOTIFY changed)
@@ -73,9 +75,29 @@ public:
 
     QString state() const { return m_state; }
     QString service() const { return m_service; }
-    QStringList steps() const { return m_steps; }
+    /* Display order: steps in the order they completed, then the remaining ones in
+     * configured order. So a fingerprint touched before the face moves to the front. */
+    QStringList steps() const
+    {
+        if (m_altFinger) {
+            return { QStringLiteral("finger") };
+        }
+        QStringList out;
+        for (const QString &s : m_done) {
+            if (m_steps.contains(s) && !out.contains(s)) {
+                out << s;
+            }
+        }
+        for (const QString &s : m_steps) {
+            if (!out.contains(s)) {
+                out << s;
+            }
+        }
+        return out;
+    }
     QStringList doneSteps() const { return m_done; }
     bool raceFprintd() const { return m_race; }
+    bool fingerAvailable() const { return !m_fingerLost; }
     QString source() const { return m_source; }
     QString command() const { return m_command; }
     QStringList warnings() const { return m_warnings; }
@@ -423,6 +445,8 @@ private:
             const int t = parts.value(3).toInt(&ok);
             m_timeoutMs = ok ? t : 0;
             m_done.clear();
+            m_fingerLost = false;
+            m_altFinger = false;
             m_source.clear();
             m_command.clear();
             m_warnings.clear();
@@ -447,14 +471,17 @@ private:
         } else if (cmd == QStringLiteral("STEP") || cmd == QStringLiteral("BIO_OK")) {
             const QString step = parts.value(0, QStringLiteral("face"));
             if (step == QStringLiteral("finger") && !m_steps.contains(QStringLiteral("finger"))) {
-                /* Fingerprint used as the alternative to the camera steps. */
-                markDone(QStringLiteral("face"));
-                markDone(QStringLiteral("hand"));
-                if (!m_steps.contains(QStringLiteral("finger"))) {
-                    m_altFinger = true;
-                }
+                /* Fingerprint used as the alternative to the camera steps: it replaces them. */
+                m_altFinger = true;
+                markDone(QStringLiteral("finger"));
             } else {
                 markDone(step);
+            }
+        } else if (cmd == QStringLiteral("LOST")) {
+            /* The fingerprint reader stopped listening (no match / could not claim it). */
+            if (parts.value(0) == QStringLiteral("finger")) {
+                m_fingerLost = true;
+                Q_EMIT changed();
             }
         } else if (cmd == QStringLiteral("DONE")) {
             const QString outcome = parts.value(0, QStringLiteral("cancel"));
@@ -495,6 +522,7 @@ private:
     QStringList m_done;
     bool m_race = false;
     bool m_altFinger = false;
+    bool m_fingerLost = false;
     QString m_source;
     QString m_command;
     QStringList m_warnings;

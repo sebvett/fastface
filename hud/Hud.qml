@@ -218,7 +218,7 @@ Window {
 
             Text {
                 Layout.fillWidth: true
-                visible: root.active && hud.raceFprintd && hud.nextStep === "face"
+                visible: root.active && hud.raceFprintd && hud.fingerAvailable && hud.nextStep === "face"
                 text: qsTr("or touch the fingerprint sensor")
                 color: root.cMuted
                 font.pixelSize: 12
@@ -248,14 +248,6 @@ Window {
                 elide: Text.ElideMiddle
             }
 
-            Text {
-                Layout.fillWidth: true
-                visible: hud.service.indexOf("polkit") === 0
-                text: qsTr("Administrator action: details are in the authentication dialog")
-                color: root.cMuted
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
 
             Repeater {
                 model: hud.warnings
