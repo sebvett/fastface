@@ -384,6 +384,12 @@ Kirigami.ScrollablePage {
                     id: faceCheck
                     Layout.leftMargin: Kirigami.Units.gridUnit
                     text: i18n("Face")
+                    leading: StepIcon {
+                        kind: "face"
+                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                        color: factorsDraft.face ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
+                    }
                     checked: factorsDraft.face
                     enabled: !kcm.calibrating && !kcm.pamBusy
                     onToggled: {
@@ -399,6 +405,12 @@ Kirigami.ScrollablePage {
                     Layout.leftMargin: Kirigami.Units.gridUnit * 2
                     visible: factorsDraft.face
                     text: i18n("Raised hand")
+                    leading: StepIcon {
+                        kind: "hand"
+                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                        color: factorsDraft.hand ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
+                    }
                     checked: factorsDraft.hand
                     enabled: !kcm.calibrating && !kcm.pamBusy
                     onToggled: factorsDraft.hand = checked
@@ -418,6 +430,12 @@ Kirigami.ScrollablePage {
                     id: fingerCheck
                     Layout.leftMargin: Kirigami.Units.gridUnit
                     text: i18n("Fingerprint")
+                    leading: StepIcon {
+                        kind: "finger"
+                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                        color: factorsDraft.finger ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
+                    }
                     checked: factorsDraft.finger
                     enabled: !kcm.calibrating && !kcm.pamBusy
                     onToggled: factorsDraft.finger = checked
@@ -427,6 +445,12 @@ Kirigami.ScrollablePage {
                     id: enterCheck
                     Layout.leftMargin: Kirigami.Units.gridUnit
                     text: i18n("Enter key")
+                    leading: StepIcon {
+                        kind: "enter"
+                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                        color: factorsDraft.enter ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.disabledTextColor
+                    }
                     checked: factorsDraft.enter
                     enabled: !kcm.calibrating && !kcm.pamBusy
                     onToggled: factorsDraft.enter = checked
