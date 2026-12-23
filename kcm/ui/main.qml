@@ -331,44 +331,53 @@ Kirigami.ScrollablePage {
         }
 
         FormCard.FormCard {
-            FormCard.FormSwitchDelegate {
+            FormCard.FormTextDelegate {
                 id: lockSwitch
                 text: i18n("Lock screen")
-                checked: kcm.lockEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
-                onToggled: {
-                    const want = !kcm.lockEnabled;
-                    checked = Qt.binding(() => kcm.lockEnabled);
-                    kcm.setTargetEnabled("lock", want);
+                onClicked: kcm.setTargetEnabled("lock", !kcm.lockEnabled)
+                trailing: QQC2.Switch {
+                    checked: kcm.lockEnabled
+                    enabled: lockSwitch.enabled
+                    onClicked: {
+                        checked = Qt.binding(() => kcm.lockEnabled);
+                        kcm.setTargetEnabled("lock", !kcm.lockEnabled);
+                    }
                 }
             }
 
             FormCard.FormDelegateSeparator { above: lockSwitch; below: loginSwitch }
 
-            FormCard.FormSwitchDelegate {
+            FormCard.FormTextDelegate {
                 id: loginSwitch
                 text: i18n("Login")
-                checked: kcm.loginEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
-                onToggled: {
-                    const want = !kcm.loginEnabled;
-                    checked = Qt.binding(() => kcm.loginEnabled);
-                    kcm.setTargetEnabled("login", want);
+                onClicked: kcm.setTargetEnabled("login", !kcm.loginEnabled)
+                trailing: QQC2.Switch {
+                    checked: kcm.loginEnabled
+                    enabled: loginSwitch.enabled
+                    onClicked: {
+                        checked = Qt.binding(() => kcm.loginEnabled);
+                        kcm.setTargetEnabled("login", !kcm.loginEnabled);
+                    }
                 }
             }
 
             FormCard.FormDelegateSeparator { above: loginSwitch; below: sudoSwitch }
 
-            FormCard.FormSwitchDelegate {
+            FormCard.FormTextDelegate {
                 id: sudoSwitch
                 text: i18n("sudo and admin prompts")
                 description: i18n("sudo, PolicyKit")
-                checked: kcm.sudoEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
-                onToggled: {
-                    const want = !kcm.sudoEnabled;
-                    checked = Qt.binding(() => kcm.sudoEnabled);
-                    kcm.setTargetEnabled("sudo", want);
+                onClicked: kcm.setTargetEnabled("sudo", !kcm.sudoEnabled)
+                trailing: QQC2.Switch {
+                    checked: kcm.sudoEnabled
+                    enabled: sudoSwitch.enabled
+                    onClicked: {
+                        checked = Qt.binding(() => kcm.sudoEnabled);
+                        kcm.setTargetEnabled("sudo", !kcm.sudoEnabled);
+                    }
                 }
             }
 
