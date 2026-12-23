@@ -556,6 +556,13 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     int face_verified = 0;
     struct ff_gesture_hold hold;
     ff_gesture_hold_reset(&hold);
+    /* Per-verify gesture timing, logged once at the end: when the face was accepted,
+     * when a raised hand was first counted, how often the hold restarted, and why
+     * frames did not count. */
+    struct {
+        double face_ok_ms, first_raised_ms, last_hold_start_ms;
+        unsigned frames, no_face, sim_low, src_rgb, src_ir, no_palm, rule_no, raised, restarts;
+    } gd = { -1.0, -1.0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
     while (!g_stop) {
         double now = ff_now_ms();
@@ -577,7 +584,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         int n_ir = ff_detect_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
                                   FF_DET_SCORE_VERIFY, ir_dets, FF_MAX_DETS);
         if (n_ir <= 0 && want_gesture) {
+            int prev = hold.frames;
             (void)ff_gesture_hold_update(&hold, now, 0);
+            gd.frames++;
+            gd.no_face++;
+            if (prev > 0 && hold.frames == 0) gd.restarts++;
         }
         if (n_ir <= 0) continue;
 
@@ -673,14 +684,18 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         if (want_gesture) {
             if (face_ok_now && !face_verified) {
                 face_verified = 1;
+                gd.face_ok_ms = now - t_start;
                 log_msg("verify user=%s face accepted", req->user);
             }
             /* Look for the hand from the first frame, in parallel with face acceptance,
              * so the two waits overlap instead of adding up. Each counted frame still needs
              * the identity to match in that frame and the palm beside that same face. */
             int raised = 0;
+            gd.frames++;
+            if (sim < thresh) gd.sim_low++;
             if (sim >= thresh) {
                 int on_rgb = (use_rgb && n_rgb > 0);
+                if (on_rgb) gd.src_rgb++; else gd.src_ir++;
                 int n_palm = on_rgb
                     ? ff_detect_palm_yuyv(d->pipe, fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
                                           FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS)
@@ -690,8 +705,18 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                 for (int k = 0; k < n_palm && !raised; k++) {
                     raised = ff_hand_raised_beside_face(ref, &palms[k]);
                 }
+                if (n_palm <= 0) gd.no_palm++;
+                else if (!raised) gd.rule_no++;
             }
+            if (raised) {
+                gd.raised++;
+                if (gd.first_raised_ms < 0) gd.first_raised_ms = now - t_start;
+            }
+            int prev_hold = hold.frames;
+            double prev_start = hold.start_ms;
             int held = ff_gesture_hold_update(&hold, now, raised);
+            if (prev_hold > 0 && (hold.frames == 0 || hold.start_ms != prev_start)) gd.restarts++;
+            if (hold.frames == 1 && raised) gd.last_hold_start_ms = now - t_start;
             if (!(face_verified && held)) continue;
             resp->status = FF_RESP_OK;
             copy_str(resp->message, sizeof(resp->message), "verified (raised hand)");
@@ -765,6 +790,13 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             req->user[0] ? req->user : "-", resp->status, resp->message,
             resp->latency_ms, resp->frames_used, resp->identity_score,
             resp->live_score, resp->blink_seen, resp->used_ir_only);
+    if (want_gesture) {
+        log_msg("verify gesture user=%s face_ok=%+.0fms first_hand=%+.0fms hold_start=%+.0fms done=%ums "
+                "restarts=%u | frames=%u raised=%u no_face=%u sim_low=%u no_palm=%u rule_no=%u src_rgb=%u src_ir=%u",
+                req->user[0] ? req->user : "-", gd.face_ok_ms, gd.first_raised_ms, gd.last_hold_start_ms,
+                resp->latency_ms, gd.restarts, gd.frames, gd.raised, gd.no_face, gd.sim_low, gd.no_palm,
+                gd.rule_no, gd.src_rgb, gd.src_ir);
+    }
     if (saw_face && (resp->status != FF_RESP_OK || resp->frames_used > 10u || resp->latency_ms > 1500u)) {
         log_msg("verify diag user=%s last_reason=%s ir_mean=%.1f ir_std=%.1f ir_lap=%.2f glare=%.2f spec=%.2f xspec=%.2f "
                 "counts[none=%u low_ctr=%u scr=%u flat=%u frz=%u xmis=%u]",
