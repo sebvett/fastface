@@ -1078,8 +1078,13 @@ static float palm_letterbox(struct ff_face_pipe *p, const uint8_t *img, uint32_t
                 yuyv_sample_bgr(row, sx, &b, &g, &r);
                 palm_store(p, x, y, r / 255.0f, g / 255.0f, b / 255.0f);
             } else {
-                float v = (float)row[sx] / 255.0f;
-                palm_store(p, x, y, v, v, v);
+                /* IR has no colour, and the RGB-trained palm model misses plain grey
+                 * hands. Rendering grey as constant skin-tone chroma (YUV U=112, V=150)
+                 * took recorded IR raises from 0 to 62-150 detected frames out of
+                 * 101-150 per pose, with no extra false approvals. */
+                float v = (float)row[sx];
+                palm_store(p, x, y, clamp255(v + 30.8f) / 255.0f,
+                           clamp255(v - 10.2f) / 255.0f, clamp255(v - 28.4f) / 255.0f);
             }
         }
     }

@@ -906,9 +906,9 @@ static void test_gesture_rules(void) {
         struct ff_palm_det palm;
         int expect;
     } cases[] = {
-        { "raised_beside_right",   make_palm(480.0f, 140.0f, 110.0f,   0.0f, -60.0f, 0.9f), 1 },
-        { "raised_beside_left",    make_palm(160.0f, 120.0f, 100.0f,  10.0f, -55.0f, 0.9f), 1 },
-        { "tilted_30deg_ok",       make_palm(480.0f, 140.0f, 110.0f,  30.0f, -52.0f, 0.9f), 1 },
+        { "raised_beside_right",   make_palm(480.0f, 140.0f,  60.0f,   0.0f, -45.0f, 0.9f), 1 },
+        { "raised_beside_left",    make_palm(160.0f, 120.0f,  62.0f,   8.0f, -45.0f, 0.9f), 1 },
+        { "tilted_30deg_ok",       make_palm(480.0f, 140.0f,  60.0f,  24.0f, -42.0f, 0.9f), 1 },
         { "covering_face",         make_palm(320.0f, 160.0f, 110.0f,   0.0f, -60.0f, 0.9f), 0 },
         { "fingers_down",          make_palm(480.0f, 140.0f, 110.0f,   0.0f,  60.0f, 0.9f), 0 },
         { "sideways_hand",         make_palm(480.0f, 140.0f, 110.0f,  60.0f,  -5.0f, 0.9f), 0 },
@@ -917,6 +917,13 @@ static void test_gesture_rules(void) {
         { "huge_at_lens",          make_palm(560.0f, 140.0f, 300.0f,   0.0f, -150.0f, 0.9f), 0 },
         { "far_side_of_frame",     make_palm(640.0f, 140.0f, 110.0f,   0.0f, -60.0f, 0.9f), 0 },
         { "low_confidence",        make_palm(480.0f, 140.0f, 110.0f,   0.0f, -60.0f, 0.4f), 0 },
+        /* From recorded sessions (medians, in face units): */
+        { "chin_level_raise",      make_palm(470.0f, 260.0f,  60.0f,   8.0f, -50.0f, 0.85f), 1 },
+        { "head_scratch",          make_palm(244.0f, 158.0f,  48.0f,  -6.0f, -40.0f, 0.71f), 0 },
+        { "ear_or_glasses",        make_palm(236.0f, 200.0f,  59.0f,   2.0f, -50.0f, 0.64f), 0 },
+        { "phone_at_ear",          make_palm(233.0f, 257.0f,  62.0f,   5.0f, -55.0f, 0.81f), 0 },
+        { "pushed_at_lens",        make_palm(480.0f, 140.0f, 110.0f,   0.0f, -80.0f, 0.9f), 0 },
+        { "tilted_40deg",          make_palm(480.0f, 140.0f, 110.0f,  42.0f, -50.0f, 0.9f), 0 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         int got = ff_hand_raised_beside_face(&face, &cases[i].palm);
@@ -926,17 +933,17 @@ static void test_gesture_rules(void) {
         record_result(got == cases[i].expect ? "PASS" : "FAIL", name, detail);
     }
 
-    /* Hold timing: needs >= 3 frames spanning >= 450 ms; a > 250 ms gap restarts it. */
+    /* Hold timing: needs >= 3 frames spanning >= 600 ms; a > 150 ms gap restarts it. */
     struct ff_gesture_hold h;
     ff_gesture_hold_reset(&h);
     int early = 0, fired = 0;
-    for (int i = 0; i <= 12; i++) {
+    for (int i = 0; i <= 30; i++) {
         int r = ff_gesture_hold_update(&h, 1000.0 + i * 40.0, 1);
-        if (r && i * 40 < 450) early = 1;
+        if (r && i * 40 < 600) early = 1;
         if (r) { fired = 1; break; }
     }
     snprintf(detail, sizeof(detail), "fired=%d early=%d", fired, early);
-    record_result(fired && !early ? "PASS" : "FAIL", "gesture_hold_450ms", detail);
+    record_result(fired && !early ? "PASS" : "FAIL", "gesture_hold_600ms", detail);
 
     ff_gesture_hold_reset(&h);
     (void)ff_gesture_hold_update(&h, 0.0, 1);

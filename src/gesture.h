@@ -9,12 +9,17 @@
  */
 
 #define FF_GESTURE_PALM_SCORE  0.60f
-#define FF_GESTURE_HOLD_MS     450.0
+#define FF_GESTURE_HOLD_MS     600.0
 #define FF_GESTURE_MIN_FRAMES  3
-#define FF_GESTURE_GAP_MS      250.0
+#define FF_GESTURE_GAP_MS      150.0
 
 /* 1 if `palm` is an upright open hand raised beside (not over) `face`, at a similar
- * distance from the camera. Both must be in the same image's pixel coordinates. */
+ * distance from the camera. Both must be in the same image's pixel coordinates.
+ *
+ * Thresholds come from recorded sessions (tools/gesture_record): natural raises put the
+ * palm 1.3-1.7 face widths out and level with the chin/shoulder; near-misses (head
+ * scratch, ear/glasses, phone, drink, pointing, chin/thinking) stay within ~0.9 face
+ * widths of the face, and none held a raise-like pose for more than 480 ms. */
 int ff_hand_raised_beside_face(const struct ff_face_det *face, const struct ff_palm_det *palm);
 
 struct ff_gesture_hold {

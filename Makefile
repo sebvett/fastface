@@ -56,3 +56,9 @@ clean:
 
 $(BUILD)/gesture_probe: tools/gesture_probe.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/gesture_probe.c $(CORE_SRC) $(ORT_LD)
+
+$(BUILD)/gesture_record: tools/gesture_record.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/gesture_record.c $(CORE_SRC) $(ORT_LD)
+
+$(BUILD)/gesture_replay: tools/gesture_replay.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/gesture_replay.c $(CORE_SRC) $(ORT_LD)
