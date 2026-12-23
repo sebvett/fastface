@@ -181,6 +181,8 @@ void FastfaceKcm::readPamState()
             m_factors = m.captured(1);
         } else if (line.contains(QStringLiteral("gesture_confirm"))) {
             m_factors = QStringLiteral("face,hand");
+        } else if (!line.contains(QStringLiteral(" confirm"))) {
+            m_factors = QStringLiteral("face");
         }
         break;
     }
@@ -193,15 +195,14 @@ QString FastfaceKcm::factors() const
 
 void FastfaceKcm::setFactors(const QString &factors)
 {
-    static const QStringList allowed = {
-        QStringLiteral("face,enter"), QStringLiteral("face,hand"),
-        QStringLiteral("face,finger"), QStringLiteral("face,finger,enter"),
-    };
-    if (!allowed.contains(factors)) {
+    /* Any of face, finger, hand, enter; fastface-pam-ctl normalises and validates
+     * (hand implies face, face or finger required) and is the authority. */
+    static const QRegularExpression ok(QStringLiteral("^(face|finger|hand|enter)(,(face|finger|hand|enter))*$"));
+    if (!ok.match(factors).hasMatch()) {
         return;
     }
     runPamCtl({ QStringLiteral("factors"), factors },
-              i18n("sudo and admin prompts now use: %1.", factors));
+              i18n("sudo and admin prompts now require: %1.", factors));
 }
 
 /* PAM changes are root-only and go through pkexec + polkit (auth_admin). Afterwards

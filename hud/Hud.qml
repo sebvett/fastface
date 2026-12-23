@@ -131,68 +131,98 @@ Window {
                 Layout.fillWidth: true
                 spacing: 8
 
-                Repeater {
-                    model: hud.rowItems
-                    delegate: RowLayout {
-                        id: item
-                        required property string modelData
-                        required property int index
-                        readonly property bool isActive: modelData === "@active"
-                        readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
-                        spacing: 6
+                /* One persistent icon per step, positioned by its place in the queue, so a
+                 * step finishing out of turn slides to the end of the ticked row and the next
+                 * step grows; nothing is rebuilt, so every change animates. */
+                Item {
+                    id: strip
+                    readonly property var order: hud.steps            // display order
+                    readonly property string next: root.active ? hud.nextStep : ""
+                    readonly property int gap: 6
+                    readonly property int sepW: 8
+                    readonly property int small: 18
+                    readonly property int big: 30
 
-                        Text {
-                            visible: item.index > 0
+                    TextMetrics { id: handTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: root.stepLabel("hand") }
+                    TextMetrics { id: enterTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: root.stepLabel("enter") }
+
+                    function sizeOf(n) { return n === next ? big : small }
+                    function labelW(n) {
+                        if (n !== next) return 0
+                        if (n === "hand") return gap + 2 + handTm.advanceWidth
+                        if (n === "enter") return gap + 2 + enterTm.advanceWidth
+                        return 0
+                    }
+                    function xOf(n) {
+                        let x = 0
+                        for (let i = 0; i < order.length; i++) {
+                            if (order[i] === n) return x
+                            x += sizeOf(order[i]) + labelW(order[i]) + gap + sepW + gap
+                        }
+                        return x
+                    }
+                    readonly property real totalW: {
+                        if (order.length === 0) return 0
+                        const last = order[order.length - 1]
+                        return xOf(last) + sizeOf(last) + labelW(last)
+                    }
+
+                    Layout.preferredWidth: totalW
+                    Layout.preferredHeight: 32
+                    Behavior on Layout.preferredWidth { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+                    Repeater {
+                        model: hud.configSteps
+                        delegate: StepIcon {
+                            id: stepIcon
+                            required property string modelData
+                            readonly property bool isNext: modelData === strip.next
+                            readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
+                            kind: modelData
+                            width: strip.sizeOf(modelData)
+                            height: width
+                            x: strip.xOf(modelData)
+                            y: (strip.height - height) / 2
+                            color: done ? root.cOk : (isNext ? root.cAccent : root.cMuted)
+                            Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                            Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                            Behavior on color { ColorAnimation { duration: 220 } }
+                            SequentialAnimation on opacity {
+                                running: stepIcon.isNext && root.active
+                                loops: Animation.Infinite
+                                alwaysRunToEnd: true
+                                NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
+                                NumberAnimation { from: 0.55; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
+                            }
+                        }
+                    }
+
+                    Repeater {
+                        model: Math.max(0, strip.order.length - 1)
+                        delegate: Text {
+                            required property int index
                             text: "›"
                             color: root.cMuted
                             font.pixelSize: 16
+                            x: strip.xOf(strip.order[index + 1]) - strip.gap - strip.sepW
+                            y: (strip.height - height) / 2
+                            Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
                         }
+                    }
 
-                        /* Finished or upcoming step: small icon. */
-                        StepIcon {
-                            visible: !item.isActive
-                            kind: item.isActive ? "face" : item.modelData
-                            width: 18
-                            height: 18
-                            color: item.done ? root.cOk : root.cMuted
-                        }
-
-                        /* What we are waiting for now: one or more icons, stacked. */
-                        ColumnLayout {
-                            visible: item.isActive
-                            spacing: 2
-                            Repeater {
-                                model: item.isActive ? hud.activeSteps : []
-                                delegate: RowLayout {
-                                    id: act
-                                    required property string modelData
-                                    spacing: 8
-                                    StepIcon {
-                                        kind: act.modelData
-                                        width: 30
-                                        height: 30
-                                        color: root.cAccent
-                                        SequentialAnimation on opacity {
-                                            running: root.active
-                                            loops: Animation.Infinite
-                                            alwaysRunToEnd: true
-                                            NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
-                                            NumberAnimation { from: 0.55; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
-                                        }
-                                    }
-                                    /* Face and fingerprint icons speak for themselves; only the
-                                     * hand (where to put it) and Enter keep a label. */
-                                    Text {
-                                        visible: text.length > 0
-                                        text: (act.modelData === "hand" || act.modelData === "enter")
-                                              ? root.stepLabel(act.modelData) : ""
-                                        color: root.cText
-                                        font.pixelSize: 15
-                                        font.weight: Font.DemiBold
-                                    }
-                                }
-                            }
-                        }
+                    /* Hand and Enter keep a label; face and fingerprint icons speak for themselves. */
+                    Text {
+                        id: nextLabel
+                        text: (strip.next === "hand" || strip.next === "enter") ? root.stepLabel(strip.next) : ""
+                        visible: text.length > 0
+                        x: strip.xOf(strip.next) + strip.big + strip.gap + 2
+                        y: (strip.height - height) / 2
+                        color: root.cText
+                        font.pixelSize: 15
+                        font.weight: Font.DemiBold
+                        Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                        onTextChanged: if (text.length > 0) fadeIn.restart()
+                        NumberAnimation { id: fadeIn; target: nextLabel; property: "opacity"; from: 0; to: 1; duration: 220 }
                     }
                 }
 
@@ -205,6 +235,8 @@ Window {
                         kind: root.ok ? "check" : (root.cancelled ? "cross" : "key")
                         width: 30
                         height: 30
+                        Layout.preferredWidth: 30
+                        Layout.preferredHeight: 30
                         color: root.stateColor
                     }
                     ColumnLayout {

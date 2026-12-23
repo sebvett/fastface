@@ -47,9 +47,9 @@ class HudController : public QObject
     Q_PROPERTY(QStringList steps READ steps NOTIFY changed)
     Q_PROPERTY(QStringList doneSteps READ doneSteps NOTIFY changed)
     Q_PROPERTY(QString nextStep READ nextStep NOTIFY changed)
+    Q_PROPERTY(QStringList configSteps READ configSteps NOTIFY changed)
     Q_PROPERTY(QStringList activeSteps READ activeSteps NOTIFY changed)
     Q_PROPERTY(QStringList rowItems READ rowItems NOTIFY changed)
-    Q_PROPERTY(bool fingerIsAlternative READ fingerIsAlternative NOTIFY changed)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY changed)
     Q_PROPERTY(bool fingerAvailable READ fingerAvailable NOTIFY changed)
     Q_PROPERTY(QString source READ source NOTIFY changed)
@@ -82,9 +82,6 @@ public:
      * configured order. So a fingerprint touched before the face moves to the front. */
     QStringList steps() const
     {
-        if (m_altFinger) {
-            return { QStringLiteral("finger") };
-        }
         QStringList out;
         for (const QString &s : m_done) {
             if (m_steps.contains(s) && !out.contains(s)) {
@@ -99,6 +96,8 @@ public:
         return out;
     }
     QStringList doneSteps() const { return m_done; }
+    /* Selected steps in speed order; stable identity for the notch's icons. */
+    QStringList configSteps() const { return m_steps; }
     bool raceFprintd() const { return m_race; }
     bool fingerAvailable() const { return !m_fingerLost; }
     QString source() const { return m_source; }
@@ -108,33 +107,21 @@ public:
     int timeoutMs() const { return m_timeoutMs; }
     int session() const { return m_session; }
 
-    bool fingerIsAlternative() const { return m_race && !m_steps.contains(QStringLiteral("finger")); }
 
-    /* Steps being waited on right now. The face and the fingerprint are checked in
-     * parallel (either order), so while the camera steps are pending a live fingerprint
-     * reader is listed alongside them and the notch stacks them. */
+    /* The step being waited on, shown large. Steps are listed in speed order (as sent
+     * by PAM); all of them are required and may complete in any order. */
     QStringList activeSteps() const
     {
         if (m_state != QStringLiteral("active")) {
             return {};
         }
-        QStringList a;
         const QString n = nextStep();
-        if (!n.isEmpty()) {
-            a << n;
-        }
-        const bool cameraPending = (n == QStringLiteral("face") || n == QStringLiteral("hand"));
-        const bool fingerPending = !m_fingerLost && !m_altFinger &&
-                                   !m_done.contains(QStringLiteral("finger")) &&
-                                   (m_steps.contains(QStringLiteral("finger")) || m_race);
-        if (cameraPending && fingerPending && !a.contains(QStringLiteral("finger"))) {
-            a << QStringLiteral("finger");
-        }
-        return a;
+        return n.isEmpty() ? QStringList() : QStringList{ n };
     }
 
-    /* Status row: finished steps (completion order), "@active" for the stacked group
-     * being waited on, then upcoming steps. */
+    /* Status row: finished steps in the order they completed (so a step done out of
+     * turn moves to the end of the ticked row), "@active" for the next step, then the
+     * remaining steps in speed order. */
     QStringList rowItems() const
     {
         const QStringList act = activeSteps();
@@ -485,9 +472,8 @@ private:
                         m_steps << s;
                     }
                 }
-                if (m_steps.isEmpty() || m_steps.first() != QStringLiteral("face")) {
-                    m_steps.removeAll(QStringLiteral("face"));
-                    m_steps.prepend(QStringLiteral("face"));
+                if (m_steps.isEmpty()) {
+                    m_steps << QStringLiteral("face");
                 }
             }
             m_race = (parts.value(2) == QStringLiteral("1"));
@@ -496,7 +482,6 @@ private:
             m_timeoutMs = ok ? t : 0;
             m_done.clear();
             m_fingerLost = false;
-            m_altFinger = false;
             m_source.clear();
             m_command.clear();
             m_warnings.clear();
@@ -528,13 +513,7 @@ private:
             Q_EMIT changed();
         } else if (cmd == QStringLiteral("STEP") || cmd == QStringLiteral("BIO_OK")) {
             const QString step = parts.value(0, QStringLiteral("face"));
-            if (step == QStringLiteral("finger") && !m_steps.contains(QStringLiteral("finger"))) {
-                /* Fingerprint used as the alternative to the camera steps: it replaces them. */
-                m_altFinger = true;
-                markDone(QStringLiteral("finger"));
-            } else {
-                markDone(step);
-            }
+            markDone(step);
         } else if (cmd == QStringLiteral("LOST")) {
             /* The fingerprint reader stopped listening (no match / could not claim it). */
             if (parts.value(0) == QStringLiteral("finger")) {
@@ -579,7 +558,6 @@ private:
     QStringList m_steps;
     QStringList m_done;
     bool m_race = false;
-    bool m_altFinger = false;
     bool m_fingerLost = false;
     QString m_source;
     QString m_command;

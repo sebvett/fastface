@@ -51,17 +51,19 @@ static char *const ff_child_envp[] = {
 struct ff_pam_opts {
     const char *socket_path;
     int         timeout_ms;
-    int         race_fprintd;
     int         no_ssh_bypass;
     int         debug;
     int         kwallet_hook;
     int         no_hud;
-    /* Steps required after the face match (the face is always step one).
-     * hand and finger are checked by root from hardware; enter comes from the
-     * HUD, which runs as the user, so it only ever proves presence. */
-    int         need_enter;
-    int         need_hand;
+    /* Required steps: every selected one must pass, in any order. face, finger and
+     * hand are checked by root from hardware; enter comes from the HUD, which runs as
+     * the user, so it only ever proves presence. hand implies face (the daemon checks
+     * the hand beside the matched face). At least one of face / finger is required. */
+    int         need_face;
     int         need_finger;
+    int         need_hand;
+    int         need_enter;
+    int         invalid;
 };
 
 enum ff_sock_state {
@@ -88,22 +90,26 @@ static void pam_dbg(const struct ff_pam_opts *opts, const char *fmt, ...) {
 }
 
 static void parse_factors(const char *list, struct ff_pam_opts *opts) {
-    opts->need_enter = opts->need_hand = opts->need_finger = 0;
+    opts->need_face = opts->need_enter = opts->need_hand = opts->need_finger = 0;
     char buf[64];
     snprintf(buf, sizeof(buf), "%s", list);
     char *save = NULL;
     for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-        if (strcmp(tok, "enter") == 0) opts->need_enter = 1;
+        if (strcmp(tok, "face") == 0) opts->need_face = 1;
+        else if (strcmp(tok, "enter") == 0) opts->need_enter = 1;
         else if (strcmp(tok, "hand") == 0) opts->need_hand = 1;
         else if (strcmp(tok, "finger") == 0) opts->need_finger = 1;
-        /* "face" is implicit; unknown tokens are ignored. */
+        /* unknown tokens are ignored */
     }
+    if (opts->need_hand) opts->need_face = 1;
 }
 
 static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
     memset(opts, 0, sizeof(*opts));
     opts->socket_path = FF_DEFAULT_SOCKET;
     opts->timeout_ms = FF_PAM_DEFAULT_TIMEOUT_MS;
+    opts->need_face = 1; /* default: face only */
+    const char *factors = NULL;
 
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -116,7 +122,8 @@ static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
             if (val > FF_PAM_MAX_TIMEOUT_MS) val = FF_PAM_MAX_TIMEOUT_MS;
             opts->timeout_ms = val;
         } else if (strcmp(a, "race_fprintd") == 0) {
-            opts->race_fprintd = 1;
+            /* Deprecated: a fingerprint is no longer an alternative to the face.
+             * List "finger" in factors= to require it. Ignored. */
         } else if (strcmp(a, "no_ssh_bypass") == 0) {
             opts->no_ssh_bypass = 1;
         } else if (strcmp(a, "debug") == 0) {
@@ -129,23 +136,29 @@ static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
             opts->need_hand = 1;
             opts->need_enter = 0;
         } else if (strncmp(a, "factors=", 8) == 0) {
-            parse_factors(a + 8, opts);
+            factors = a + 8;
         } else if (strcmp(a, "no_hud") == 0) {
             opts->no_hud = 1;
         }
     }
-    /* Once a hardware step is configured, a fingerprint can no longer stand in for
-     * the whole face path on its own: with need_finger it is a required step instead. */
-    if (opts->need_finger) {
-        opts->race_fprintd = 0;
+    if (factors) {
+        parse_factors(factors, opts); /* overrides legacy confirm / gesture_confirm */
+    }
+    /* Enter alone proves nothing (any program running as the user can send it). */
+    if (!opts->need_face && !opts->need_finger) {
+        opts->invalid = 1;
     }
 }
 
+/* Selected steps in speed order (quickest to resolve first): face, finger, hand, enter. */
 static void factors_str(const struct ff_pam_opts *opts, char *out, size_t sz) {
-    snprintf(out, sz, "face%s%s%s",
-             opts->need_finger ? ",finger" : "",
-             opts->need_hand ? ",hand" : "",
-             opts->need_enter ? ",enter" : "");
+    snprintf(out, sz, "%s%s%s%s",
+             opts->need_face ? "face," : "",
+             opts->need_finger ? "finger," : "",
+             opts->need_hand ? "hand," : "",
+             opts->need_enter ? "enter," : "");
+    size_t n = strlen(out);
+    if (n > 0 && out[n - 1] == ',') out[n - 1] = '\0';
 }
 
 static int env_nonempty(const char *name) {
@@ -596,6 +609,11 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         return PAM_IGNORE;
     }
 
+    if (opts.invalid) {
+        pam_dbg(&opts, "factors= must include face or finger; falling back to password");
+        return PAM_IGNORE;
+    }
+
     const char *service = get_pam_service(pamh);
     char factors[48];
     factors_str(&opts, factors, sizeof(factors));
@@ -605,12 +623,12 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         hud_fd = open_hud_sock(user);
     }
     if (hud_fd >= 0) {
-        /* START <service> <factors> <race_fprintd> <timeout_ms>, then FROM / CMD lines. */
+        /* START <service> <factors> 0 <timeout_ms>, then FROM / CMD lines.
+         * (The third field was race_fprintd; always 0 now.) */
         char svc[40];
         sanitize_text(svc, sizeof(svc), service);
         for (char *c = svc; *c; c++) if (*c == ' ') *c = '_';
-        hud_printf(hud_fd, "START %s %s %d %d", svc, factors, opts.race_fprintd ? 1 : 0,
-                   opts.timeout_ms);
+        hud_printf(hud_fd, "START %s %s 0 %d", svc, factors, opts.timeout_ms);
         char parent[64];
         read_parent_comm(parent, sizeof(parent));
         if (parent[0]) hud_printf(hud_fd, "FROM %s", parent);
@@ -627,16 +645,18 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     req.magic = FF_PROTO_MAGIC;
     req.version = FF_PROTO_VERSION;
     req.type = FF_REQ_VERIFY;
-    req.flags = (opts.race_fprintd ? FF_FLAG_RACE_FPRINTD : 0u) |
-                (opts.no_ssh_bypass ? 0u : FF_FLAG_SSH_BYPASS) |
+    req.flags = (opts.no_ssh_bypass ? 0u : FF_FLAG_SSH_BYPASS) |
                 (opts.kwallet_hook ? FF_FLAG_REQUEST_TOKEN : 0u) |
                 (opts.need_hand ? FF_FLAG_GESTURE_CONFIRM : 0u);
     req.timeout_ms = (uint32_t)opts.timeout_ms;
     memcpy(req.user, user, strlen(user) + 1);
 
     enum ff_sock_state sock_state = FF_SOCK_DONE;
-    int sock_fd = open_daemon_sock_nb(opts.socket_path, &sock_state);
-    if (sock_fd < 0) {
+    int sock_fd = -1;
+    if (opts.need_face) {
+        sock_fd = open_daemon_sock_nb(opts.socket_path, &sock_state);
+    }
+    if (opts.need_face && sock_fd < 0) {
         pam_dbg(&opts, "cannot connect to %s: %s", opts.socket_path, strerror(errno));
     }
 
@@ -647,13 +667,12 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     double fprint_started_ms = 0.0;
     double fprint_retry_at = 0.0;
     int fprint_retries = 0;
-    if (opts.race_fprintd || opts.need_finger) {
+    if (opts.need_finger) {
         fprint_started_ms = pam_now_ms();
         fprint_pid = spawn_fprintd(user);
         if (fprint_pid > 0) {
             fprint_pidfd = open_pidfd(fprint_pid);
-            pam_dbg(&opts, "fprintd-verify pid=%ld pidfd=%d (%s)", (long)fprint_pid, fprint_pidfd,
-                    opts.need_finger ? "required step" : "alternative");
+            pam_dbg(&opts, "fprintd-verify pid=%ld pidfd=%d", (long)fprint_pid, fprint_pidfd);
         } else {
             pam_dbg(&opts, "failed to fork fprintd-verify: %s", strerror(errno));
         }
@@ -676,9 +695,9 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     double deadline = pam_now_ms() + (double)opts.timeout_ms + 500.0;
 
     for (;;) {
-        int alt_finger = opts.race_fprintd && !opts.need_finger;
-        int primary_done = face_ok && (!opts.need_hand || hand_ok) && (!opts.need_finger || finger_ok);
-        int bio_done = primary_done || (alt_finger && finger_ok);
+        /* Every selected step is required; they may complete in any order. */
+        int bio_done = (!opts.need_face || face_ok) && (!opts.need_hand || hand_ok) &&
+                       (!opts.need_finger || finger_ok);
 
         if (bio_done && (!opts.need_enter || enter_ok)) {
             if (sock_fd >= 0) close(sock_fd);
@@ -709,13 +728,11 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         }
 
         /* Can we still succeed? */
-        int face_possible = face_ok || sock_fd >= 0;
+        int face_possible = !opts.need_face || face_ok || sock_fd >= 0;
         int hand_possible = !opts.need_hand || hand_ok || sock_fd >= 0;
         int fprint_pending = fprint_pid > 0 || fprint_retry_at > 0.0;
         int finger_possible = !opts.need_finger || finger_ok || fprint_pending;
-        int alt_possible = alt_finger && (finger_ok || fprint_pending);
-        int bio_possible = bio_done ||
-                           (face_possible && hand_possible && finger_possible) || alt_possible;
+        int bio_possible = bio_done || (face_possible && hand_possible && finger_possible);
         int enter_possible = !opts.need_enter || enter_ok || hud_fd >= 0;
         if (cancelled || !bio_possible || !enter_possible) {
             if (!reason) {
@@ -908,8 +925,6 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         hand_ok = 1;
                         hud_printf(hud_fd, "STEP hand");
                     }
-                    /* As the alternative path, a pending fingerprint is no longer needed. */
-                    if (!opts.need_finger) kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
                 } else {
                     if (!valid) resp.status = FF_RESP_ERROR;
                     pam_dbg(&opts, "face verification failed status=%u msg=%s",

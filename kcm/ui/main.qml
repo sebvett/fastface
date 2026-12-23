@@ -382,29 +382,75 @@ Kirigami.ScrollablePage {
                 }
             }
 
-            FormCard.FormDelegateSeparator { above: pamSwitch; below: factorsCombo }
+            FormCard.FormDelegateSeparator { above: pamSwitch; below: factorsHeader }
 
-            FormCard.FormComboBoxDelegate {
-                id: factorsCombo
-                text: i18n("After your face, sudo and admin prompts need")
-                description: i18n("A raised hand or a fingerprint is checked by the system from hardware. Pressing Enter only shows you're there: other software running as you could fake it.")
-                enabled: kcm.pamEnabled && !kcm.calibrating
-                textRole: "label"
-                valueRole: "value"
-                model: [
-                    { label: i18n("Enter key (default)"), value: "face,enter" },
-                    { label: i18n("Raised hand (hardware-checked)"), value: "face,hand" },
-                    { label: i18n("Fingerprint (hardware-checked)"), value: "face,finger" },
-                    { label: i18n("Fingerprint, then Enter (hardware-checked)"), value: "face,finger,enter" }
-                ]
-                currentIndex: Math.max(0, indexOfValue(kcm.factors))
-                onActivated: {
-                    if (currentValue !== kcm.factors) {
-                        kcm.setFactors(currentValue);
-                    }
-                    currentIndex = Qt.binding(() => Math.max(0, indexOfValue(kcm.factors)));
-                }
+            /* Steps sudo and admin prompts require. Every ticked step is required, in any
+             * order. Edited locally, applied with one polkit prompt. */
+            FormCard.FormTextDelegate {
+                id: factorsHeader
+                text: i18n("sudo and admin prompts require")
+                description: i18n("All ticked steps are needed, in any order. Face, fingerprint and raised hand are checked by the system from hardware. Enter only shows you're there: other software running as you could fake it.")
             }
+
+            QtObject {
+                id: factorsDraft
+                property bool face: true
+                property bool finger: false
+                property bool hand: false
+                property bool enter: true
+                function load() {
+                    const f = (kcm.factors || "face,enter").split(",");
+                    face = f.indexOf("face") >= 0;
+                    finger = f.indexOf("finger") >= 0;
+                    hand = f.indexOf("hand") >= 0;
+                    enter = f.indexOf("enter") >= 0;
+                }
+                readonly property string value: {
+                    const out = [];
+                    if (face || hand) out.push("face");
+                    if (finger) out.push("finger");
+                    if (hand) out.push("hand");
+                    if (enter) out.push("enter");
+                    return out.join(",");
+                }
+                readonly property bool valid: face || finger || hand
+                Component.onCompleted: load()
+            }
+            Connections {
+                target: kcm
+                function onPamChanged() { factorsDraft.load() }
+            }
+
+            FormCard.FormCheckDelegate {
+                text: i18n("Face")
+                checked: factorsDraft.face || factorsDraft.hand
+                enabled: kcm.pamEnabled && !kcm.calibrating && !factorsDraft.hand
+                onToggled: factorsDraft.face = checked
+            }
+            FormCard.FormCheckDelegate {
+                text: i18n("Fingerprint")
+                checked: factorsDraft.finger
+                enabled: kcm.pamEnabled && !kcm.calibrating
+                onToggled: factorsDraft.finger = checked
+            }
+            FormCard.FormCheckDelegate {
+                text: i18n("Raised hand")
+                description: i18n("Beside your face; needs Face")
+                checked: factorsDraft.hand
+                enabled: kcm.pamEnabled && !kcm.calibrating
+                onToggled: factorsDraft.hand = checked
+            }
+            FormCard.FormCheckDelegate {
+                text: i18n("Enter key")
+                checked: factorsDraft.enter
+                enabled: kcm.pamEnabled && !kcm.calibrating
+                onToggled: factorsDraft.enter = checked
+            }
+            FormCard.FormButtonDelegate {
+                text: factorsDraft.valid ? i18n("Apply") : i18n("Tick Face or Fingerprint")
+                enabled: kcm.pamEnabled && !kcm.calibrating && factorsDraft.valid &&
+                         factorsDraft.value !== kcm.factors
+                onClicked: kcm.setFactors(factorsDraft.value)
             }
         }
 
@@ -426,21 +472,7 @@ Kirigami.ScrollablePage {
                 }
             }
 
-            FormCard.FormDelegateSeparator { above: darkIrSwitch; below: raceFprintdSwitch }
-
-            FormCard.FormSwitchDelegate {
-                id: raceFprintdSwitch
-                text: i18n("Parallel Fingerprint Racing (fprintd)")
-                description: i18n("Allow fingerprint authentication to race concurrently with face recognition so whichever succeeds first unlocks.")
-                checked: kcm.raceFprintd
-                enabled: kcm.connected && !kcm.busy
-                onToggled: {
-                    kcm.setOption(kcm.flagRaceFprintd, checked);
-                    checked = Qt.binding(() => kcm.raceFprintd);
-                }
-            }
-
-            FormCard.FormDelegateSeparator { above: raceFprintdSwitch; below: sshBypassSwitch }
+            FormCard.FormDelegateSeparator { above: darkIrSwitch; below: sshBypassSwitch }
 
             FormCard.FormSwitchDelegate {
                 id: sshBypassSwitch

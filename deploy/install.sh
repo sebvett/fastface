@@ -128,14 +128,14 @@ echo "[6/7] Installing fastface PAM configs..."
 # Keep the chosen steps (fastface-pam-ctl factors ...) across reinstalls.
 FACTORS="face,enter"
 if [[ -f /var/lib/fastface/factors ]]; then
-    case "$(tr -d '[:space:]' < /var/lib/fastface/factors)" in
-        face,enter|face,hand|face,finger|face,finger,enter) FACTORS="$(tr -d '[:space:]' < /var/lib/fastface/factors)" ;;
-    esac
+    if NORM="$(bash "$REPO_DIR/deploy/fastface-pam-ctl" normalize "$(tr -d '[:space:]' < /var/lib/fastface/factors)" 2>/dev/null)"; then
+        FACTORS="$NORM"
+    fi
 elif [[ -f /var/lib/fastface/gesture-confirm ]]; then
     FACTORS="face,hand"
 fi
-PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd factors=$FACTORS timeout=30000"
-PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd factors=$FACTORS timeout=30000"
+PAM_SUDO="/usr/local/lib64/security/pam_fastface.so factors=$FACTORS timeout=30000"
+PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so factors=$FACTORS timeout=30000"
 PAM_KDE_FACE="/usr/local/lib64/security/pam_fastface.so no_hud timeout=4000"
 PAM_LOGIN="/usr/local/lib64/security/pam_fastface.so timeout=4000"
 
