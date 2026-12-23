@@ -102,6 +102,7 @@ int main(int argc, char **argv) {
             int ok = 0;
             for (int i = 0; i < np && nf > 0; i++) ok |= ff_hand_raised_beside_face(&fd[0], &pd[i]);
             nr += ok;
+            if (getenv("REPLAY_DUMP")) printf("FRAME %s %d %.1f %d\n", poses[k], n - 1, t, ok);
             for (int h = 0; h < 3; h++) {
                 /* Mirror gesture.c timing with a per-run hold length. */
                 struct ff_gesture_hold *g = &hs[h];

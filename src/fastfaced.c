@@ -562,7 +562,8 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     struct {
         double face_ok_ms, first_raised_ms, last_hold_start_ms;
         unsigned frames, no_face, sim_low, src_rgb, src_ir, no_palm, rule_no, raised, restarts;
-    } gd = { -1.0, -1.0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        unsigned ir_fallback, ir_fallback_hit;
+    } gd = { -1.0, -1.0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
     while (!g_stop) {
         double now = ff_now_ms();
@@ -712,6 +713,20 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                 for (int k = 0; k < n_palm && !raised; k++) {
                     raised = ff_hand_raised_beside_face(ref, &palms[k]);
                 }
+                /* The RGB palm detector misses a raised hand in some frames (live: 25 of 45,
+                 * mostly right after the cameras start), restarting the hold. When RGB found
+                 * no palm at all, check the same frame on IR. A palm RGB saw and the rule
+                 * rejected is never overridden. On recorded sessions this keeps 6/6 raises
+                 * and 0/10 near-misses; no near-miss streak got longer (max 239 ms). */
+                if (on_rgb && n_palm <= 0) {
+                    gd.ir_fallback++;
+                    n_palm = ff_detect_palm_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
+                                                 FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS);
+                    for (int k = 0; k < n_palm && !raised; k++) {
+                        raised = ff_hand_raised_beside_face(&ir_dets[0], &palms[k]);
+                    }
+                    if (raised) gd.ir_fallback_hit++;
+                }
                 if (n_palm <= 0) gd.no_palm++;
                 else if (!raised) gd.rule_no++;
             }
@@ -799,10 +814,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             resp->live_score, resp->blink_seen, resp->used_ir_only);
     if (want_gesture) {
         log_msg("verify gesture user=%s face_ok=%+.0fms first_hand=%+.0fms hold_start=%+.0fms done=%ums "
-                "restarts=%u | frames=%u raised=%u no_face=%u sim_low=%u no_palm=%u rule_no=%u src_rgb=%u src_ir=%u",
+                "restarts=%u | frames=%u raised=%u no_face=%u sim_low=%u no_palm=%u rule_no=%u src_rgb=%u src_ir=%u "
+                "ir_fallback=%u/%u",
                 req->user[0] ? req->user : "-", gd.face_ok_ms, gd.first_raised_ms, gd.last_hold_start_ms,
                 resp->latency_ms, gd.restarts, gd.frames, gd.raised, gd.no_face, gd.sim_low, gd.no_palm,
-                gd.rule_no, gd.src_rgb, gd.src_ir);
+                gd.rule_no, gd.src_rgb, gd.src_ir, gd.ir_fallback_hit, gd.ir_fallback);
     }
     if (saw_face && (resp->status != FF_RESP_OK || resp->frames_used > 10u || resp->latency_ms > 1500u)) {
         log_msg("verify diag user=%s last_reason=%s ir_mean=%.1f ir_std=%.1f ir_lap=%.2f glare=%.2f spec=%.2f xspec=%.2f "
