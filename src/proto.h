@@ -36,6 +36,7 @@ enum ff_resp_status {
     FF_RESP_ERROR        = 8,
     FF_RESP_CANCELLED    = 9,
     FF_RESP_LOCKED_OUT   = 10, /* too many failed matches; password required to re-enable */
+    FF_RESP_PROGRESS     = 11, /* interim, not final: the face matched, a further step is pending */
 };
 
 /* Request / config flags */

@@ -54,9 +54,13 @@ struct ff_pam_opts {
     int         no_ssh_bypass;
     int         debug;
     int         kwallet_hook;
-    int         confirm;
-    int         gesture_confirm;
     int         no_hud;
+    /* Steps required after the face match (the face is always step one).
+     * hand and finger are checked by root from hardware; enter comes from the
+     * HUD, which runs as the user, so it only ever proves presence. */
+    int         need_enter;
+    int         need_hand;
+    int         need_finger;
 };
 
 enum ff_sock_state {
@@ -82,6 +86,19 @@ static void pam_dbg(const struct ff_pam_opts *opts, const char *fmt, ...) {
     syslog(LOG_AUTHPRIV | LOG_DEBUG, "pam_fastface: %s", buf);
 }
 
+static void parse_factors(const char *list, struct ff_pam_opts *opts) {
+    opts->need_enter = opts->need_hand = opts->need_finger = 0;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", list);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (strcmp(tok, "enter") == 0) opts->need_enter = 1;
+        else if (strcmp(tok, "hand") == 0) opts->need_hand = 1;
+        else if (strcmp(tok, "finger") == 0) opts->need_finger = 1;
+        /* "face" is implicit; unknown tokens are ignored. */
+    }
+}
+
 static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
     memset(opts, 0, sizeof(*opts));
     opts->socket_path = FF_DEFAULT_SOCKET;
@@ -105,23 +122,29 @@ static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
             opts->debug = 1;
         } else if (strcmp(a, "kwallet_hook") == 0) {
             opts->kwallet_hook = 1;
-        } else if (strcmp(a, "confirm") == 0) {
-            opts->confirm = 1;
-        } else if (strcmp(a, "gesture_confirm") == 0) {
-            opts->gesture_confirm = 1;
+        } else if (strcmp(a, "confirm") == 0) {          /* legacy: factors=face,enter */
+            opts->need_enter = 1;
+        } else if (strcmp(a, "gesture_confirm") == 0) {  /* legacy: factors=face,hand */
+            opts->need_hand = 1;
+            opts->need_enter = 0;
+        } else if (strncmp(a, "factors=", 8) == 0) {
+            parse_factors(a + 8, opts);
         } else if (strcmp(a, "no_hud") == 0) {
             opts->no_hud = 1;
         }
     }
-    /*
-     * gesture_confirm replaces the HUD Enter press. The HUD runs as the user and can be
-     * impersonated by any of the user's processes, so in this mode nothing it sends can
-     * lead to success: the daemon only answers "verified" after seeing the matched user
-     * raise a hand beside their face. The HUD becomes display-only (Esc still cancels).
-     */
-    if (opts->gesture_confirm) {
-        opts->confirm = 0;
+    /* Once a hardware step is configured, a fingerprint can no longer stand in for
+     * the whole face path on its own: with need_finger it is a required step instead. */
+    if (opts->need_finger) {
+        opts->race_fprintd = 0;
     }
+}
+
+static void factors_str(const struct ff_pam_opts *opts, char *out, size_t sz) {
+    snprintf(out, sz, "face%s%s%s",
+             opts->need_finger ? ",finger" : "",
+             opts->need_hand ? ",hand" : "",
+             opts->need_enter ? ",enter" : "");
 }
 
 static int env_nonempty(const char *name) {
@@ -306,45 +329,119 @@ static void sanitize_text(char *dst, size_t dst_sz, const char *src) {
     dst[j] = '\0';
 }
 
-static void read_caller_detail(const char *service, char *out, size_t out_sz) {
-    char parent[64] = {0};
+/* Name of the process that invoked us. Display hint only: any process can rename
+ * itself, so the HUD must never present this as verified. */
+static void read_parent_comm(char *out, size_t out_sz) {
+    out[0] = '\0';
     char ppath[64];
     snprintf(ppath, sizeof(ppath), "/proc/%ld/comm", (long)getppid());
     int pfd = open(ppath, O_RDONLY | O_CLOEXEC);
-    if (pfd >= 0) {
-        ssize_t n = read(pfd, parent, sizeof(parent) - 1);
-        close(pfd);
-        if (n > 0) {
-            parent[n] = '\0';
-            sanitize_text(parent, sizeof(parent), parent);
-        }
+    if (pfd < 0) return;
+    char raw[64] = {0};
+    ssize_t n = read(pfd, raw, sizeof(raw) - 1);
+    close(pfd);
+    if (n > 0) {
+        raw[n] = '\0';
+        sanitize_text(out, out_sz, raw);
     }
+}
 
-    char cmd_raw[256] = {0};
-    char cmd[128] = {0};
-    int cfd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
-    if (cfd >= 0) {
-        ssize_t n = read(cfd, cmd_raw, sizeof(cmd_raw) - 1);
-        close(cfd);
-        if (n > 0) {
-            for (ssize_t i = 0; i < n; i++) {
-                if (cmd_raw[i] == '\0') cmd_raw[i] = ' ';
+static int needs_quotes(const char *a, size_t n) {
+    if (n == 0) return 1;
+    for (size_t i = 0; i < n; i++) {
+        if (strchr(" \t'\"$`;|&<>()*?[]#~!{}\\", a[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static size_t put_esc(char *out, size_t pos, size_t cap, unsigned char c) {
+    char tmp[8];
+    int n;
+    if (c < 0x20 || c == 0x7f) n = snprintf(tmp, sizeof(tmp), "\\x%02x", c);
+    else if (c == '\\') n = snprintf(tmp, sizeof(tmp), "\\\\");
+    else { tmp[0] = (char)c; n = 1; }
+    if (pos + (size_t)n >= cap) return cap;
+    memcpy(out + pos, tmp, (size_t)n);
+    return pos + (size_t)n;
+}
+
+/*
+ * The full command line of the process authenticating (e.g. sudo's own argv), shell-
+ * quoted so argument boundaries are visible, with control bytes escaped so it fits one
+ * protocol line and cannot fake HUD layout. Nothing is cut silently: if it does not fit,
+ * a marker says how much is missing. Non-ASCII is passed through; the HUD makes
+ * invisible and direction-changing characters visible.
+ */
+static void build_command_line(char *out, size_t cap) {
+    out[0] = '\0';
+    static char raw[16384];
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t len = 0;
+    for (;;) {
+        ssize_t r = read(fd, raw + len, sizeof(raw) - len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        len += (size_t)r;
+        if (len == sizeof(raw)) break;
+    }
+    close(fd);
+    size_t pos = 0, i = 0;
+    size_t budget = cap - 48; /* room for a truncation marker */
+    while (i < len && pos < budget) {
+        const char *a = raw + i;
+        size_t alen = strnlen(a, len - i);
+        if (pos > 0 && pos + 1 < budget) out[pos++] = ' ';
+        if (needs_quotes(a, alen)) {
+            if (pos + 1 < budget) out[pos++] = '\'';
+            for (size_t k = 0; k < alen && pos < budget; k++) {
+                if (a[k] == '\'') {
+                    for (const char *q = "'\\''"; *q && pos < budget; q++) out[pos++] = *q;
+                } else {
+                    pos = put_esc(out, pos, budget, (unsigned char)a[k]);
+                }
             }
-            cmd_raw[n] = '\0';
-            sanitize_text(cmd, sizeof(cmd), cmd_raw);
+            if (pos + 1 < budget) out[pos++] = '\'';
+        } else {
+            for (size_t k = 0; k < alen && pos < budget; k++) {
+                pos = put_esc(out, pos, budget, (unsigned char)a[k]);
+            }
         }
+        i += alen + 1;
     }
+    if (pos > budget) pos = budget;
+    out[pos] = '\0';
+    if (i < len || len == sizeof(raw)) {
+        size_t missing = (len > i) ? len - i : 0;
+        snprintf(out + pos, cap - pos, " [+%zu bytes not shown]", missing);
+    }
+}
 
-    if (parent[0] && cmd[0]) {
-        snprintf(out, out_sz, "%s -> %s", parent, cmd);
-    } else if (cmd[0]) {
-        snprintf(out, out_sz, "%s", cmd);
-    } else if (parent[0]) {
-        snprintf(out, out_sz, "%s -> %s", parent, service);
-    } else {
-        out[0] = '\0';
+static void hud_printf(int hud_fd, const char *fmt, ...) {
+    if (hud_fd < 0) return;
+    char line[4200];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(line) - 1) n = (int)sizeof(line) - 2;
+    line[n] = '\n';
+    line[n + 1] = '\0';
+    hud_send_line(hud_fd, line);
+}
+
+static const char *fail_reason(const struct ff_pam_opts *opts, const struct ff_response *r,
+                               int face_ok) {
+    switch (r->status) {
+    case FF_RESP_NO_MATCH:     return "nomatch";
+    case FF_RESP_SPOOF:        return "spoof";
+    case FF_RESP_NO_FACE:      return "noface";
+    case FF_RESP_LOCKED_OUT:   return "locked";
+    case FF_RESP_NOT_ENROLLED: return "notenrolled";
+    case FF_RESP_TIMEOUT:      return (opts->need_hand && face_ok) ? "nohand" : "timeout";
+    default:                   return "error";
     }
-    sanitize_text(out, out_sz, out);
 }
 
 static const char *get_pam_service(pam_handle_t *pamh) {
@@ -493,29 +590,28 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     }
 
     const char *service = get_pam_service(pamh);
-    /* HUD mode: 0 = no confirmation, 1 = press Enter, 2 = raise a hand. */
-    int hud_mode = opts.gesture_confirm ? 2 : (opts.confirm ? 1 : 0);
+    char factors[48];
+    factors_str(&opts, factors, sizeof(factors));
+
     int hud_fd = -1;
     if (!opts.no_hud) {
         hud_fd = open_hud_sock(user);
-        if (hud_fd >= 0) {
-            char detail[112];
-            read_caller_detail(service, detail, sizeof(detail));
-            char start_msg[256];
-            if (detail[0]) {
-                snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d %.110s\n",
-                         service, hud_mode, opts.race_fprintd ? 1 : 0, detail);
-            } else {
-                snprintf(start_msg, sizeof(start_msg), "START %.32s %d %d\n",
-                         service, hud_mode, opts.race_fprintd ? 1 : 0);
-            }
-            hud_send_line(hud_fd, start_msg);
-        } else if (opts.confirm) {
-            pam_dbg(&opts, "confirm required but fastface-hud unavailable; falling back to password");
-            return PAM_IGNORE;
-        }
-    } else if (opts.confirm) {
-        pam_dbg(&opts, "confirm and no_hud both set; falling back to password");
+    }
+    if (hud_fd >= 0) {
+        /* START <service> <factors> <race_fprintd> <timeout_ms>, then FROM / CMD lines. */
+        char svc[40];
+        sanitize_text(svc, sizeof(svc), service);
+        for (char *c = svc; *c; c++) if (*c == ' ') *c = '_';
+        hud_printf(hud_fd, "START %s %s %d %d", svc, factors, opts.race_fprintd ? 1 : 0,
+                   opts.timeout_ms);
+        char parent[64];
+        read_parent_comm(parent, sizeof(parent));
+        if (parent[0]) hud_printf(hud_fd, "FROM %s", parent);
+        static char cmd[4096];
+        build_command_line(cmd, sizeof(cmd));
+        if (cmd[0]) hud_printf(hud_fd, "CMD %s", cmd);
+    } else if (opts.need_enter) {
+        pam_dbg(&opts, "Enter step required but fastface-hud unavailable; falling back to password");
         return PAM_IGNORE;
     }
 
@@ -527,7 +623,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     req.flags = (opts.race_fprintd ? FF_FLAG_RACE_FPRINTD : 0u) |
                 (opts.no_ssh_bypass ? 0u : FF_FLAG_SSH_BYPASS) |
                 (opts.kwallet_hook ? FF_FLAG_REQUEST_TOKEN : 0u) |
-                (opts.gesture_confirm ? FF_FLAG_GESTURE_CONFIRM : 0u);
+                (opts.need_hand ? FF_FLAG_GESTURE_CONFIRM : 0u);
     req.timeout_ms = (uint32_t)opts.timeout_ms;
     memcpy(req.user, user, strlen(user) + 1);
 
@@ -539,23 +635,15 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
 
     pid_t fprint_pid = -1;
     int fprint_pidfd = -1;
-    if (opts.race_fprintd) {
+    if (opts.race_fprintd || opts.need_finger) {
         fprint_pid = spawn_fprintd(user);
         if (fprint_pid > 0) {
             fprint_pidfd = open_pidfd(fprint_pid);
-            pam_dbg(&opts, "racing fprintd-verify pid=%ld pidfd=%d",
-                    (long)fprint_pid, fprint_pidfd);
+            pam_dbg(&opts, "fprintd-verify pid=%ld pidfd=%d (%s)", (long)fprint_pid, fprint_pidfd,
+                    opts.need_finger ? "required step" : "alternative");
         } else {
             pam_dbg(&opts, "failed to fork fprintd-verify: %s", strerror(errno));
         }
-    }
-
-    if (sock_fd < 0 && fprint_pid <= 0) {
-        if (hud_fd >= 0) {
-            hud_send_line(hud_fd, "DONE fail\n");
-            close(hud_fd);
-        }
-        return PAM_IGNORE;
     }
 
     struct ff_response resp;
@@ -565,22 +653,57 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     char hud_buf[256];
     size_t hud_off = 0;
 
-    int bio_ok = 0;
-    int user_confirmed = opts.confirm ? 0 : 1;
+    /* Step state. Only face/hand (daemon) and finger (fprintd) are hardware-backed;
+     * enter_ok comes from the HUD and is consulted only when an Enter step is configured. */
+    int face_ok = 0, hand_ok = 0, finger_ok = 0, enter_ok = 0;
+    int face_sent = 0;
     int cancelled = 0;
+    const char *reason = NULL;
 
-    /* Allow slight grace period over daemon deadline for clean response delivery. */
     double deadline = pam_now_ms() + (double)opts.timeout_ms + 500.0;
-    int pam_rc = PAM_IGNORE;
 
-    while ((sock_fd >= 0 || fprint_pid > 0 || (bio_ok && opts.confirm && !user_confirmed && hud_fd >= 0)) &&
-           !cancelled) {
-        int waiting_confirm_only = (bio_ok && opts.confirm && !user_confirmed && sock_fd < 0 && fprint_pid <= 0);
+    for (;;) {
+        int alt_finger = opts.race_fprintd && !opts.need_finger;
+        int primary_done = face_ok && (!opts.need_hand || hand_ok) && (!opts.need_finger || finger_ok);
+        int bio_done = primary_done || (alt_finger && finger_ok);
+
+        if (bio_done && (!opts.need_enter || enter_ok)) {
+            if (sock_fd >= 0) close(sock_fd);
+            kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
+            hud_printf(hud_fd, "DONE ok");
+            if (hud_fd >= 0) close(hud_fd);
+            return finish_success(pamh, &opts, &resp);
+        }
+        if (bio_done) {
+            /* Hardware steps are complete; stop the camera / sensor early. */
+            if (sock_fd >= 0) { close(sock_fd); sock_fd = -1; }
+            kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
+        }
+
+        /* Can we still succeed? */
+        int face_possible = face_ok || sock_fd >= 0;
+        int hand_possible = !opts.need_hand || hand_ok || sock_fd >= 0;
+        int finger_possible = !opts.need_finger || finger_ok || fprint_pid > 0;
+        int alt_possible = alt_finger && (finger_ok || fprint_pid > 0);
+        int bio_possible = bio_done ||
+                           (face_possible && hand_possible && finger_possible) || alt_possible;
+        int enter_possible = !opts.need_enter || enter_ok || hud_fd >= 0;
+        if (cancelled || !bio_possible || !enter_possible) {
+            if (!reason) {
+                reason = cancelled ? NULL
+                       : (!enter_possible ? "nohud"
+                       : (opts.need_finger && !finger_possible ? "nofinger" : "error"));
+            }
+            break;
+        }
+
+        /* Waiting only for Enter after all hardware steps passed: no deadline. */
         int wait_ms = -1;
-        if (!waiting_confirm_only) {
+        if (!bio_done) {
             double now = pam_now_ms();
             if (now >= deadline) {
                 pam_dbg(&opts, "authentication deadline reached");
+                if (!reason) reason = "timeout";
                 break;
             }
             wait_ms = (int)(deadline - now);
@@ -590,11 +713,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         }
 
         struct pollfd fds[3];
-        int nfds = 0;
-        int sock_idx = -1;
-        int pid_idx = -1;
-        int hud_idx = -1;
-
+        int nfds = 0, sock_idx = -1, pid_idx = -1, hud_idx = -1;
         if (sock_fd >= 0) {
             sock_idx = nfds;
             fds[nfds].fd = sock_fd;
@@ -624,56 +743,46 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
             break;
         }
 
-        /* Handle HUD responses (order-independent Enter confirmation / Esc cancel). */
+        /* HUD: Esc cancels; Enter only counts when an Enter step is configured. */
         if (hud_idx >= 0 && fds[hud_idx].revents != 0) {
             short hre = fds[hud_idx].revents;
+            int hud_gone = 0;
             if (hre & POLLIN) {
-                while (hud_off < sizeof(hud_buf) - 1) {
+                for (;;) {
+                    if (hud_off >= sizeof(hud_buf) - 1) hud_off = 0;
                     ssize_t r = read(hud_fd, hud_buf + hud_off, sizeof(hud_buf) - 1 - hud_off);
                     if (r > 0) {
                         hud_off += (size_t)r;
                         hud_buf[hud_off] = '\0';
                         if (strstr(hud_buf, "CANCELLED") != NULL) {
                             cancelled = 1;
-                            break;
                         }
-                        if (strstr(hud_buf, "CONFIRMED") != NULL) {
-                            user_confirmed = 1;
-                            pam_dbg(&opts, "user confirmed via HUD");
-                            if (bio_ok) {
-                                hud_send_line(hud_fd, "DONE ok\n");
-                                close(hud_fd);
-                                hud_fd = -1;
-                                return finish_success(pamh, &opts, &resp);
-                            }
-                            /* Clear consumed buffer to avoid re-matching */
-                            hud_off = 0;
-                            hud_buf[0] = '\0';
+                        if (strstr(hud_buf, "CONFIRMED") != NULL && opts.need_enter && !enter_ok) {
+                            enter_ok = 1;
+                            pam_dbg(&opts, "Enter step confirmed via HUD");
                         }
+                        hud_off = 0;
                     } else if (r < 0 && errno == EINTR) {
                         continue;
                     } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                         break;
                     } else {
-                        close(hud_fd);
-                        hud_fd = -1;
-                        if (opts.confirm && !user_confirmed) {
-                            cancelled = 1;
-                        }
+                        hud_gone = 1;
                         break;
                     }
                 }
             } else if (hre & (POLLHUP | POLLERR)) {
+                hud_gone = 1;
+            }
+            if (hud_gone) {
                 close(hud_fd);
                 hud_fd = -1;
-                if (opts.confirm && !user_confirmed) {
-                    cancelled = 1;
-                }
+                if (opts.need_enter && !enter_ok) cancelled = 1;
             }
-            if (cancelled) break;
+            if (cancelled) continue;
         }
 
-        /* Handle fastfaced Unix socket progress. */
+        /* fastfaced socket. */
         if (sock_idx >= 0 && fds[sock_idx].revents != 0) {
             short re = fds[sock_idx].revents;
             if (sock_state == FF_SOCK_CONNECTING) {
@@ -714,9 +823,12 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                 }
             }
 
-            if (sock_fd >= 0 && sock_state == FF_SOCK_READING &&
-                (re & (POLLIN | POLLHUP | POLLERR))) {
+            /* The daemon may send progress messages (face recognised) before the final
+             * answer, so keep reading whole responses until a final one arrives. */
+            while (sock_fd >= 0 && sock_state == FF_SOCK_READING &&
+                   (re & (POLLIN | POLLHUP | POLLERR))) {
                 uint8_t *p = (uint8_t *)&resp;
+                int would_block = 0;
                 while (resp_off < sizeof(resp)) {
                     ssize_t r = read(sock_fd, p + resp_off, sizeof(resp) - resp_off);
                     if (r > 0) {
@@ -724,6 +836,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                     } else if (r < 0 && errno == EINTR) {
                         continue;
                     } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        would_block = 1;
                         break;
                     } else {
                         close(sock_fd);
@@ -732,64 +845,63 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         break;
                     }
                 }
-                if (sock_fd >= 0 && resp_off == sizeof(resp)) {
-                    if (!daemon_peer_trusted(sock_fd)) {
-                        pam_dbg(&opts, "ignoring response from untrusted socket peer");
-                        resp.status = FF_RESP_DENIED;
-                        resp.flags = 0;
-                    }
-                    close(sock_fd);
-                    sock_fd = -1;
-                    sock_state = FF_SOCK_DONE;
+                if (sock_fd < 0 || would_block || resp_off < sizeof(resp)) break;
+                resp_off = 0;
 
-                    if (resp.magic == FF_PROTO_MAGIC &&
-                        resp.version == FF_PROTO_VERSION &&
-                        resp.status == FF_RESP_OK) {
-                        pam_dbg(&opts, "face match won (%ums sim=%.3f live=%.3f)",
-                                resp.latency_ms, resp.identity_score, resp.live_score);
-                        kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
-                        bio_ok = 1;
-                        hud_send_line(hud_fd, "BIO_OK face\n");
-                        if (!opts.confirm || user_confirmed) {
-                            hud_send_line(hud_fd, "DONE ok\n");
-                            if (hud_fd >= 0) close(hud_fd);
-                            return finish_success(pamh, &opts, &resp);
-                        }
-                        /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
-                    } else {
-                        pam_dbg(&opts, "face verification failed status=%u msg=%s",
-                                resp.status, resp.message);
-                        if ((resp.flags & FF_RESP_FLAG_LOCK_SESSION) != 0 &&
-                            (resp.status == FF_RESP_SPOOF || resp.status == FF_RESP_NO_MATCH) &&
-                            !cancelled) {
-                            pam_dbg(&opts, "daemon requested session lock (status=%u)", resp.status);
-                            lock_current_session(&opts);
-                        }
+                int trusted = daemon_peer_trusted(sock_fd);
+                int valid = trusted && resp.magic == FF_PROTO_MAGIC && resp.version == FF_PROTO_VERSION;
+                if (!trusted) pam_dbg(&opts, "ignoring response from untrusted socket peer");
+
+                if (valid && resp.status == FF_RESP_PROGRESS) {
+                    if (!face_ok) {
+                        face_ok = 1;
+                        if (!face_sent) { hud_printf(hud_fd, "STEP face"); face_sent = 1; }
+                        pam_dbg(&opts, "face recognised; waiting for next step");
+                    }
+                    continue;
+                }
+
+                close(sock_fd);
+                sock_fd = -1;
+                sock_state = FF_SOCK_DONE;
+
+                if (valid && resp.status == FF_RESP_OK) {
+                    pam_dbg(&opts, "face verified (%ums sim=%.3f live=%.3f)",
+                            resp.latency_ms, resp.identity_score, resp.live_score);
+                    face_ok = 1;
+                    if (!face_sent) { hud_printf(hud_fd, "STEP face"); face_sent = 1; }
+                    if (opts.need_hand) {
+                        hand_ok = 1;
+                        hud_printf(hud_fd, "STEP hand");
+                    }
+                    /* As the alternative path, a pending fingerprint is no longer needed. */
+                    if (!opts.need_finger) kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
+                } else {
+                    if (!valid) resp.status = FF_RESP_ERROR;
+                    pam_dbg(&opts, "face verification failed status=%u msg=%s",
+                            resp.status, resp.message);
+                    if (!reason) reason = fail_reason(&opts, &resp, face_ok);
+                    if (valid && (resp.flags & FF_RESP_FLAG_LOCK_SESSION) != 0 &&
+                        (resp.status == FF_RESP_SPOOF || resp.status == FF_RESP_NO_MATCH) &&
+                        !cancelled) {
+                        pam_dbg(&opts, "daemon requested session lock (status=%u)", resp.status);
+                        lock_current_session(&opts);
                     }
                 }
             }
         }
 
-        /* Handle fprintd-verify completion (via pidfd or fallback poll). */
+        /* fprintd-verify completion (via pidfd or fallback poll). */
         if (fprint_pid > 0 && (pid_idx < 0 || (fds[pid_idx].revents & (POLLIN | POLLHUP | POLLERR)))) {
             int fprint_ok = 0;
             if (reap_fprintd_nonblock(&fprint_pid, &fprint_pidfd, &fprint_ok)) {
                 if (fprint_ok) {
-                    pam_dbg(&opts, "fprintd-verify won race");
-                    if (sock_fd >= 0) {
-                        close(sock_fd);
-                        sock_fd = -1;
-                    }
-                    bio_ok = 1;
-                    hud_send_line(hud_fd, "BIO_OK finger\n");
-                    if (!opts.confirm || user_confirmed) {
-                        hud_send_line(hud_fd, "DONE ok\n");
-                        if (hud_fd >= 0) close(hud_fd);
-                        return finish_success(pamh, &opts, &resp);
-                    }
-                    /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
+                    pam_dbg(&opts, "fingerprint matched");
+                    finger_ok = 1;
+                    hud_printf(hud_fd, "STEP finger");
                 } else {
                     pam_dbg(&opts, "fprintd-verify exited without match");
+                    if (opts.need_finger && !reason) reason = "nofinger";
                 }
             }
         }
@@ -798,11 +910,12 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     if (sock_fd >= 0) close(sock_fd);
     kill_and_reap_fprintd(&fprint_pid, &fprint_pidfd);
     if (hud_fd >= 0) {
-        hud_send_line(hud_fd, cancelled ? "DONE cancel\n" : "DONE fail\n");
+        if (cancelled) hud_printf(hud_fd, "DONE cancel");
+        else hud_printf(hud_fd, "DONE fail %s", reason ? reason : "error");
         close(hud_fd);
     }
     explicit_bzero(resp.auth_token, sizeof(resp.auth_token));
-    return pam_rc;
+    return PAM_IGNORE;
 }
 
 int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv) {

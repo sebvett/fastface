@@ -45,7 +45,7 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(QString calibrationHint READ calibrationHint NOTIFY calibrationChanged)
     Q_PROPERTY(bool saveDevVideo READ saveDevVideo WRITE setSaveDevVideo NOTIFY calibrationChanged)
     Q_PROPERTY(bool pamEnabled READ pamEnabled NOTIFY pamChanged)
-    Q_PROPERTY(bool gestureConfirm READ gestureConfirm NOTIFY pamChanged)
+    Q_PROPERTY(QString factors READ factors NOTIFY pamChanged)
 
     Q_PROPERTY(quint32 flagAllowDarkIr READ flagAllowDarkIr CONSTANT)
     Q_PROPERTY(quint32 flagRaceFprintd READ flagRaceFprintd CONSTANT)
@@ -113,9 +113,9 @@ public:
     Q_INVOKABLE void startCalibration();
     Q_INVOKABLE void stopCalibration();
     Q_INVOKABLE void setPamEnabled(bool enabled);
-    Q_INVOKABLE void setGestureConfirm(bool enabled);
+    Q_INVOKABLE void setFactors(const QString &factors);
     bool pamEnabled() const;
-    bool gestureConfirm() const;
+    QString factors() const;
 
 Q_SIGNALS:
     void socketPathChanged();
@@ -180,8 +180,9 @@ private:
     QString m_calHint;
     bool m_saveDevVideo = false;
     bool m_pamEnabled = false;
-    bool m_gestureConfirm = false;
-    void runPamCtl(const QString &action, const QString &okMessage);
+    QString m_factors = QStringLiteral("face,enter");
+    void readPamState();
+    void runPamCtl(const QStringList &args, const QString &okMessage);
     QProcess *m_calProc = nullptr;
     QPointer<QProcess> m_helperProc;
     QByteArray m_calBuf;

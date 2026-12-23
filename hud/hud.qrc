@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/hud">
         <file>Hud.qml</file>
+        <file>StepIcon.qml</file>
     </qresource>
 </RCC>

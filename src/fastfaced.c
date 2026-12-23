@@ -674,6 +674,13 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             if (face_ok_now && !face_verified) {
                 face_verified = 1;
                 log_msg("verify user=%s face accepted; waiting for raised hand", req->user);
+                /* Interim message so the PAM module / HUD can show the face step as done.
+                 * Carries no token and is never treated as success. */
+                struct ff_response prog = *resp;
+                prog.status = FF_RESP_PROGRESS;
+                explicit_bzero(prog.auth_token, sizeof(prog.auth_token));
+                copy_str(prog.message, sizeof(prog.message), "face recognised");
+                (void)write_full(client_fd, &prog, sizeof(prog));
             }
             if (!face_verified) continue;
             /* The hand must belong to the matched person: identity must hold in this

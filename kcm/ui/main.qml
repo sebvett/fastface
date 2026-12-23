@@ -382,18 +382,29 @@ Kirigami.ScrollablePage {
                 }
             }
 
-            FormCard.FormDelegateSeparator { above: pamSwitch; below: gestureSwitch }
+            FormCard.FormDelegateSeparator { above: pamSwitch; below: factorsCombo }
 
-            FormCard.FormSwitchDelegate {
-                id: gestureSwitch
-                text: i18n("Raise a hand to approve sudo & admin prompts")
-                description: i18n("Replaces the Enter key with a raised open hand beside your face, checked by the camera. Software running as you can fake a key press but not a hand. A fingerprint still works on its own.")
-                checked: kcm.gestureConfirm
+            FormCard.FormComboBoxDelegate {
+                id: factorsCombo
+                text: i18n("After your face, sudo and admin prompts need")
+                description: i18n("A raised hand or a fingerprint is checked by the system from hardware. Pressing Enter only shows you're there: other software running as you could fake it.")
                 enabled: kcm.pamEnabled && !kcm.calibrating
-                onToggled: {
-                    kcm.setGestureConfirm(checked);
-                    checked = Qt.binding(() => kcm.gestureConfirm);
+                textRole: "label"
+                valueRole: "value"
+                model: [
+                    { label: i18n("Enter key (default)"), value: "face,enter" },
+                    { label: i18n("Raised hand (hardware-checked)"), value: "face,hand" },
+                    { label: i18n("Fingerprint (hardware-checked)"), value: "face,finger" },
+                    { label: i18n("Fingerprint, then Enter (hardware-checked)"), value: "face,finger,enter" }
+                ]
+                currentIndex: Math.max(0, indexOfValue(kcm.factors))
+                onActivated: {
+                    if (currentValue !== kcm.factors) {
+                        kcm.setFactors(currentValue);
+                    }
+                    currentIndex = Qt.binding(() => Math.max(0, indexOfValue(kcm.factors)));
                 }
+            }
             }
         }
 

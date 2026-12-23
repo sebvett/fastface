@@ -10,7 +10,9 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
+#include <QRegularExpression>
 #include <QScreen>
+#include <QStringList>
 #include <QTimer>
 #include <QUrl>
 
@@ -18,16 +20,39 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/*
+ * fastface-hud: a notch under the laptop camera that shows the steps of a fastface
+ * authentication (face, then optional finger / hand / Enter).
+ *
+ * Protocol from pam_fastface (one line each):
+ *   START <service> <factors> <race_fprintd> <timeout_ms>   factors e.g. face,hand
+ *   FROM <process name>        display hint only (forgeable)
+ *   CMD <command line>         shell-quoted, control bytes escaped as \xNN
+ *   STEP face|finger|hand|enter
+ *   DONE ok | DONE fail <reason> | DONE cancel
+ * Legacy: START <service> 0|1|2 <race> [detail], BIO_OK <method>.
+ *
+ * Replies: CONFIRMED (Enter pressed), CANCELLED (Esc).
+ *
+ * This process runs as the user, so anything it shows or sends can be forged by other
+ * software running as the user. PAM only trusts CONFIRMED for a configured Enter step,
+ * and the command shown here is informational.
+ */
 class HudController : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(QString state READ state NOTIFY changed)
     Q_PROPERTY(QString service READ service NOTIFY changed)
-    Q_PROPERTY(bool confirmRequired READ confirmRequired NOTIFY changed)
-    Q_PROPERTY(bool gestureRequired READ gestureRequired NOTIFY changed)
+    Q_PROPERTY(QStringList steps READ steps NOTIFY changed)
+    Q_PROPERTY(QStringList doneSteps READ doneSteps NOTIFY changed)
+    Q_PROPERTY(QString nextStep READ nextStep NOTIFY changed)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY changed)
-    Q_PROPERTY(QString bioMethod READ bioMethod NOTIFY changed)
-    Q_PROPERTY(QString detail READ detail NOTIFY changed)
+    Q_PROPERTY(QString source READ source NOTIFY changed)
+    Q_PROPERTY(QString command READ command NOTIFY changed)
+    Q_PROPERTY(QStringList warnings READ warnings NOTIFY changed)
+    Q_PROPERTY(QString failReason READ failReason NOTIFY changed)
+    Q_PROPERTY(int timeoutMs READ timeoutMs NOTIFY changed)
+    Q_PROPERTY(int session READ session NOTIFY changed)
 
 public:
     explicit HudController(const QString &sockPath, QObject *parent = nullptr)
@@ -44,18 +69,29 @@ public:
         connect(m_server, &QLocalServer::newConnection, this, &HudController::onNewConnection);
     }
 
-    ~HudController() override
-    {
-        cleanup();
-    }
+    ~HudController() override { cleanup(); }
 
     QString state() const { return m_state; }
     QString service() const { return m_service; }
-    bool confirmRequired() const { return m_confirm; }
-    bool gestureRequired() const { return m_gesture; }
+    QStringList steps() const { return m_steps; }
+    QStringList doneSteps() const { return m_done; }
     bool raceFprintd() const { return m_race; }
-    QString bioMethod() const { return m_bioMethod; }
-    QString detail() const { return m_detail; }
+    QString source() const { return m_source; }
+    QString command() const { return m_command; }
+    QStringList warnings() const { return m_warnings; }
+    QString failReason() const { return m_failReason; }
+    int timeoutMs() const { return m_timeoutMs; }
+    int session() const { return m_session; }
+
+    QString nextStep() const
+    {
+        for (const QString &s : m_steps) {
+            if (!m_done.contains(s)) {
+                return s;
+            }
+        }
+        return QString();
+    }
 
     static QScreen *findCameraScreen()
     {
@@ -89,8 +125,9 @@ public:
                 layerWin->setScreen(camScreen);
             }
             layerWin->setLayer(LayerShellQt::Window::LayerOverlay);
+            /* Notch: flush against the top edge, directly under the camera. */
             layerWin->setAnchors(LayerShellQt::Window::AnchorTop);
-            layerWin->setMargins(QMargins(0, 10, 0, 0));
+            layerWin->setMargins(QMargins(0, 0, 0, 0));
             layerWin->setExclusiveZone(-1);
             layerWin->setScope(QStringLiteral("fastface-hud"));
             layerWin->setKeyboardInteractivity(
@@ -123,7 +160,8 @@ public:
 
     void cleanup()
     {
-        if (m_server->isListening()) {
+        closeClient();
+        if (m_server && m_server->isListening()) {
             m_server->close();
         }
         QLocalServer::removeServer(m_sockPath);
@@ -131,35 +169,24 @@ public:
 
     Q_INVOKABLE void confirm()
     {
-        if (m_userConfirmed) {
+        if (m_state != QStringLiteral("active") || !m_steps.contains(QStringLiteral("enter")) ||
+            m_done.contains(QStringLiteral("enter"))) {
             return;
         }
-        if (m_state != QStringLiteral("scanning") && m_state != QStringLiteral("wait_enter")) {
-            return;
-        }
-        m_userConfirmed = true;
         sendLine(QStringLiteral("CONFIRMED"));
-        if (m_state == QStringLiteral("scanning")) {
-            m_state = QStringLiteral("confirmed_early");
-            Q_EMIT changed();
-        } else if (m_state == QStringLiteral("wait_enter")) {
-            m_state = QStringLiteral("ok");
-            Q_EMIT changed();
-            m_hideTimer->start(280);
-        }
+        markDone(QStringLiteral("enter"));
     }
 
     Q_INVOKABLE void cancel()
     {
-        if (m_state != QStringLiteral("scanning") &&
-            m_state != QStringLiteral("confirmed_early") &&
-            m_state != QStringLiteral("wait_enter")) {
+        if (m_state != QStringLiteral("active")) {
             return;
         }
         sendLine(QStringLiteral("CANCELLED"));
+        m_failReason = QStringLiteral("cancel");
         m_state = QStringLiteral("fail");
         Q_EMIT changed();
-        m_hideTimer->start(250);
+        m_hideTimer->start(350);
     }
 
 Q_SIGNALS:
@@ -183,45 +210,40 @@ private Q_SLOTS:
             return;
         }
         m_readBuf.append(m_client->readAll());
+        if (m_readBuf.size() > 65536) {
+            m_readBuf.clear();
+            return;
+        }
         int nl = -1;
         while ((nl = m_readBuf.indexOf('\n')) >= 0) {
-            const QString line = QString::fromUtf8(m_readBuf.left(nl)).trimmed();
+            const QByteArray raw = m_readBuf.left(nl);
             m_readBuf.remove(0, nl + 1);
-            handleCommand(line);
+            handleCommand(raw);
         }
     }
 
     void onClientDisconnected()
     {
-        if (m_state == QStringLiteral("scanning") ||
-            m_state == QStringLiteral("confirmed_early") ||
-            m_state == QStringLiteral("wait_enter")) {
-            m_hideTimer->start(120);
+        if (m_state == QStringLiteral("active")) {
+            m_hideTimer->start(150);
         } else {
             closeClient();
         }
     }
 
-    bool isWaitingConfirm() const
-    {
-        return m_window && m_window->isVisible() && m_confirm &&
-               (m_state == QStringLiteral("scanning") || m_state == QStringLiteral("wait_enter"));
-    }
-
     void reclaimFocus()
     {
-        if (!isWaitingConfirm() || m_window->isActive()) {
+        if (!wantsKeys() || !m_window || !m_window->isVisible() || m_window->isActive()) {
             return;
         }
-        /* Real async Wayland commit: drop interactivity, wait 40ms, re-request Exclusive. */
+        /* Async Wayland commit: drop interactivity, wait 40ms, re-request Exclusive. */
         if (auto *layerWin = LayerShellQt::Window::get(m_window)) {
             layerWin->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
         }
         m_window->requestUpdate();
-
         QPointer<HudController> self(this);
         QTimer::singleShot(40, this, [self]() {
-            if (!self || !self->isWaitingConfirm()) {
+            if (!self || !self->wantsKeys() || !self->m_window) {
                 return;
             }
             if (auto *layerWin = LayerShellQt::Window::get(self->m_window)) {
@@ -229,24 +251,6 @@ private Q_SLOTS:
             }
             self->m_window->requestActivate();
             self->m_window->requestUpdate();
-
-            /* Fallback if compositor still withheld focus (e.g. polkit dialog mapped late). */
-            QTimer::singleShot(80, self, [self]() {
-                if (!self || !self->isWaitingConfirm() || self->m_window->isActive()) {
-                    return;
-                }
-                self->m_window->hide();
-                QTimer::singleShot(15, self, [self]() {
-                    if (!self || !self->m_confirm ||
-                        (self->m_state != QStringLiteral("scanning") &&
-                         self->m_state != QStringLiteral("wait_enter"))) {
-                        return;
-                    }
-                    self->applyLayerScreen(true);
-                    self->m_window->show();
-                    self->m_window->requestActivate();
-                });
-            });
         });
     }
 
@@ -265,86 +269,212 @@ private Q_SLOTS:
     }
 
 private:
-    void closeClient()
+    /* Keyboard is only grabbed while Enter is the step being waited on, so typing in
+     * the terminal (or Ctrl+C) keeps working during face / finger / hand steps. */
+    bool wantsKeys() const
     {
-        if (m_client) {
-            m_client->disconnect(this);
-            m_client->deleteLater();
-            m_client = nullptr;
-        }
-        m_readBuf.clear();
+        return m_state == QStringLiteral("active") && nextStep() == QStringLiteral("enter");
     }
 
-    void sendLine(const QString &line)
+    void updateKeyboard()
     {
-        if (!m_client || m_client->state() != QLocalSocket::ConnectedState) {
+        if (!m_window || !m_window->isVisible()) {
             return;
         }
-        QByteArray data = line.toUtf8();
-        data.append('\n');
-        m_client->write(data);
-        m_client->flush();
+        const bool grab = wantsKeys();
+        if (auto *layerWin = LayerShellQt::Window::get(m_window)) {
+            layerWin->setKeyboardInteractivity(grab ? LayerShellQt::Window::KeyboardInteractivityExclusive
+                                                    : LayerShellQt::Window::KeyboardInteractivityNone);
+        }
+        if (grab) {
+            m_window->requestActivate();
+            m_focusTimer->start(250);
+        }
     }
 
-    void showWindow(bool grabKeys)
+    void showWindow()
     {
         if (!m_window) {
             return;
         }
-        applyLayerScreen(grabKeys);
+        applyLayerScreen(wantsKeys());
         m_window->show();
-        if (grabKeys) {
-            m_window->requestActivate();
+        updateKeyboard();
+    }
+
+    void markDone(const QString &step)
+    {
+        if (!m_done.contains(step)) {
+            m_done.append(step);
+        }
+        Q_EMIT changed();
+        updateKeyboard();
+    }
+
+    void closeClient()
+    {
+        if (m_client) {
+            m_client->disconnect(this);
+            m_client->abort();
+            m_client->deleteLater();
+            m_client = nullptr;
         }
     }
 
-    void handleCommand(const QString &line)
+    void sendLine(const QString &line)
     {
+        if (m_client && m_client->state() == QLocalSocket::ConnectedState) {
+            m_client->write((line + QLatin1Char('\n')).toUtf8());
+            m_client->flush();
+        }
+    }
+
+    /* Make the command honest to read: show invisible / direction-changing characters as
+     * code points, never cut it silently, and flag patterns worth a second look. */
+    void setCommand(const QString &in)
+    {
+        m_warnings.clear();
+        QString out;
+        bool hidden = false, nonAscii = false;
+        for (const QChar ch : in) {
+            const auto cat = ch.category();
+            const ushort u = ch.unicode();
+            if (cat == QChar::Other_Format || cat == QChar::Other_Control ||
+                cat == QChar::Other_NotAssigned || cat == QChar::Other_PrivateUse ||
+                u == 0xFFFD || ch.isSurrogate() || (ch.isSpace() && u != ' ')) {
+                out += QStringLiteral("⟨U+%1⟩").arg(QString::number(u, 16).toUpper().rightJustified(4, QLatin1Char('0')));
+                hidden = true;
+            } else {
+                if (u > 0x7e) {
+                    nonAscii = true;
+                }
+                out += ch;
+            }
+        }
+        if (hidden) {
+            m_warnings << QStringLiteral("Contains hidden or direction-changing characters");
+        }
+        if (nonAscii) {
+            m_warnings << QStringLiteral("Contains non-ASCII characters; check for look-alikes");
+        }
+        if (in.contains(QStringLiteral("\\x"))) {
+            m_warnings << QStringLiteral("Contains control characters");
+        }
+        static const QRegularExpression relPath(QStringLiteral("(^|\\s)'?\\.\\.?/"));
+        if (relPath.match(in).hasMatch()) {
+            m_warnings << QStringLiteral("Runs a program from a relative path");
+        }
+        static const QRegularExpression shellC(QStringLiteral("(^|[\\s/])(sh|bash|zsh|dash|fish|ksh)\\s+-c\\b"));
+        if (shellC.match(in).hasMatch()) {
+            m_warnings << QStringLiteral("Runs a shell command; read all of it");
+        }
+        static const QRegularExpression notShown(QStringLiteral("\\[\\+\\d+ bytes not shown\\]$"));
+        if (notShown.match(in).hasMatch()) {
+            m_warnings << QStringLiteral("Too long to show in full");
+        }
+        if (out.size() > 900) {
+            out = out.left(520) + QStringLiteral(" … ⟨%1 characters hidden⟩ … ").arg(out.size() - 820) +
+                  out.right(300);
+            if (!m_warnings.contains(QStringLiteral("Too long to show in full"))) {
+                m_warnings << QStringLiteral("Too long to show in full");
+            }
+        }
+        m_command = out;
+    }
+
+    void handleCommand(const QByteArray &raw)
+    {
+        const QString line = QString::fromUtf8(raw).trimmed();
         if (line.isEmpty()) {
             return;
         }
-        const QStringList parts = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-        const QString cmd = parts.value(0);
+        const int sp = line.indexOf(QLatin1Char(' '));
+        const QString cmd = sp < 0 ? line : line.left(sp);
+        const QString rest = sp < 0 ? QString() : line.mid(sp + 1);
+        const QStringList parts = rest.split(QLatin1Char(' '), Qt::SkipEmptyParts);
 
         if (cmd == QStringLiteral("START")) {
             m_hideTimer->stop();
-            m_service = parts.value(1, QStringLiteral("auth"));
-            /* Mode 1: press Enter. Mode 2: raise a hand; approval is decided by fastfaced
-             * from the camera, so this HUD only displays it (Esc can still cancel). */
-            m_confirm = (parts.value(2) == QStringLiteral("1"));
-            m_gesture = (parts.value(2) == QStringLiteral("2"));
-            m_race = (parts.value(3) == QStringLiteral("1"));
-            m_detail = parts.size() > 4 ? parts.mid(4).join(QLatin1Char(' ')) : QString();
-            m_userConfirmed = false;
-            m_bioMethod.clear();
-            m_state = QStringLiteral("scanning");
-            Q_EMIT changed();
-            showWindow(m_confirm || m_gesture);
-            if (m_confirm) {
-                m_focusTimer->start(350);
-            }
-        } else if (cmd == QStringLiteral("BIO_OK")) {
-            m_bioMethod = parts.value(1, QStringLiteral("face"));
-            if (m_confirm && !m_userConfirmed) {
-                m_state = QStringLiteral("wait_enter");
-                Q_EMIT changed();
-                showWindow(true);
-                reclaimFocus();
+            m_session++;
+            m_service = parts.value(0, QStringLiteral("auth"));
+            const QString f = parts.value(1, QStringLiteral("face"));
+            if (f == QStringLiteral("1")) {
+                m_steps = { QStringLiteral("face"), QStringLiteral("enter") };
+            } else if (f == QStringLiteral("2")) {
+                m_steps = { QStringLiteral("face"), QStringLiteral("hand") };
+            } else if (f == QStringLiteral("0")) {
+                m_steps = { QStringLiteral("face") };
             } else {
-                m_state = QStringLiteral("ok");
-                Q_EMIT changed();
-                m_hideTimer->start(300);
+                m_steps.clear();
+                const QStringList known = { QStringLiteral("face"), QStringLiteral("finger"),
+                                            QStringLiteral("hand"), QStringLiteral("enter") };
+                for (const QString &s : f.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                    if (known.contains(s) && !m_steps.contains(s)) {
+                        m_steps << s;
+                    }
+                }
+                if (m_steps.isEmpty() || m_steps.first() != QStringLiteral("face")) {
+                    m_steps.removeAll(QStringLiteral("face"));
+                    m_steps.prepend(QStringLiteral("face"));
+                }
+            }
+            m_race = (parts.value(2) == QStringLiteral("1"));
+            bool ok = false;
+            const int t = parts.value(3).toInt(&ok);
+            m_timeoutMs = ok ? t : 0;
+            m_done.clear();
+            m_source.clear();
+            m_command.clear();
+            m_warnings.clear();
+            m_failReason.clear();
+            /* Legacy START carried "parent -> command" as trailing text. */
+            if (parts.size() > 4 && !ok) {
+                setCommand(parts.mid(3).join(QLatin1Char(' ')));
+            }
+            m_state = QStringLiteral("active");
+            Q_EMIT changed();
+            showWindow();
+        } else if (cmd == QStringLiteral("FROM")) {
+            m_source = rest.left(64);
+            Q_EMIT changed();
+        } else if (cmd == QStringLiteral("CMD")) {
+            if (m_service.startsWith(QStringLiteral("polkit"))) {
+                m_command.clear(); /* the agent helper's argv says nothing about the action */
+            } else {
+                setCommand(rest);
+            }
+            Q_EMIT changed();
+        } else if (cmd == QStringLiteral("STEP") || cmd == QStringLiteral("BIO_OK")) {
+            const QString step = parts.value(0, QStringLiteral("face"));
+            if (step == QStringLiteral("finger") && !m_steps.contains(QStringLiteral("finger"))) {
+                /* Fingerprint used as the alternative to the camera steps. */
+                markDone(QStringLiteral("face"));
+                markDone(QStringLiteral("hand"));
+                if (!m_steps.contains(QStringLiteral("finger"))) {
+                    m_altFinger = true;
+                }
+            } else {
+                markDone(step);
             }
         } else if (cmd == QStringLiteral("DONE")) {
-            const QString outcome = parts.value(1, QStringLiteral("cancel"));
+            const QString outcome = parts.value(0, QStringLiteral("cancel"));
+            m_focusTimer->stop();
             if (outcome == QStringLiteral("ok")) {
+                for (const QString &s : m_steps) {
+                    if (!m_done.contains(s)) {
+                        m_done << s;
+                    }
+                }
                 m_state = QStringLiteral("ok");
                 Q_EMIT changed();
-                m_hideTimer->start(280);
+                updateKeyboard();
+                m_hideTimer->start(900);
             } else if (outcome == QStringLiteral("fail")) {
+                m_failReason = parts.value(1, QStringLiteral("error"));
                 m_state = QStringLiteral("fail");
                 Q_EMIT changed();
-                m_hideTimer->start(320);
+                updateKeyboard();
+                m_hideTimer->start(1800);
             } else {
                 doHide();
             }
@@ -361,12 +491,16 @@ private:
 
     QString m_state = QStringLiteral("idle");
     QString m_service = QStringLiteral("auth");
-    bool m_confirm = false;
-    bool m_gesture = false;
+    QStringList m_steps;
+    QStringList m_done;
     bool m_race = false;
-    bool m_userConfirmed = false;
-    QString m_bioMethod;
-    QString m_detail;
+    bool m_altFinger = false;
+    QString m_source;
+    QString m_command;
+    QStringList m_warnings;
+    QString m_failReason;
+    int m_timeoutMs = 0;
+    int m_session = 0;
 };
 
 static QCoreApplication *g_app = nullptr;

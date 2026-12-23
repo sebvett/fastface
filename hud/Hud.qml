@@ -1,49 +1,64 @@
 import QtQuick
 import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
 
+/*
+ * Notch under the laptop camera. The status row stays pinned to the top edge; the
+ * command and any warnings grow the notch downward. Colours come from the Plasma
+ * "Complementary" colour set (the one Plasma uses for its own OSDs), so the HUD follows
+ * the user's theme instead of hardcoded greys.
+ */
 Window {
     id: root
-    width: 420
-    height: 70
+    width: 560
+    height: Math.ceil(body.implicitHeight + root.padTop + root.padBottom)
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
     visible: false
     title: "fastface-hud"
 
-    property real phase: 0.0
+    readonly property int padTop: 10
+    readonly property int padBottom: 14
+    readonly property int padSide: 18
+    readonly property int radius: 18
 
-    NumberAnimation on phase {
-        from: 0.0
-        to: Math.PI * 2.0
-        duration: 1500
-        loops: Animation.Infinite
-        running: root.visible && hud.state !== "idle" && hud.state !== "fail"
+    Kirigami.Theme.colorSet: Kirigami.Theme.Complementary
+    Kirigami.Theme.inherit: false
+
+    readonly property color cBg: Kirigami.Theme.backgroundColor
+    readonly property color cText: Kirigami.Theme.textColor
+    readonly property color cMuted: Kirigami.Theme.disabledTextColor
+    readonly property color cAccent: Kirigami.Theme.highlightColor
+    readonly property color cOk: Kirigami.Theme.positiveTextColor
+    readonly property color cBad: Kirigami.Theme.negativeTextColor
+    readonly property color cWarn: Kirigami.Theme.neutralTextColor
+
+    readonly property bool active: hud.state === "active"
+    readonly property bool ok: hud.state === "ok"
+    readonly property bool failed: hud.state === "fail"
+    readonly property bool cancelled: failed && hud.failReason === "cancel"
+    readonly property color stateColor: ok ? cOk : (cancelled ? cMuted : (failed ? cBad : cAccent))
+
+    function stepLabel(s) {
+        if (s === "face") return qsTr("Look at the camera")
+        if (s === "finger") return qsTr("Touch the fingerprint sensor")
+        if (s === "hand") return qsTr("Raise a hand beside your face")
+        if (s === "enter") return qsTr("Press Enter to allow")
+        return ""
     }
 
-    onPhaseChanged: {
-        topBarCanvas.requestPaint()
-        faceCanvas.requestPaint()
-        fingerCanvas.requestPaint()
-    }
-
-    Connections {
-        target: hud
-        function onChanged() {
-            topBarCanvas.requestPaint()
-            faceCanvas.requestPaint()
-            fingerCanvas.requestPaint()
-            if (root.visible) {
-                keyCatcher.forceActiveFocus()
-            }
-        }
-    }
-
-    onVisibleChanged: {
-        if (visible) {
-            keyCatcher.forceActiveFocus()
-            topBarCanvas.requestPaint()
-            faceCanvas.requestPaint()
-            fingerCanvas.requestPaint()
+    function failTitle(r) {
+        switch (r) {
+        case "cancel": return qsTr("Cancelled")
+        case "nomatch": return qsTr("Face not recognised")
+        case "spoof": return qsTr("Liveness check failed")
+        case "noface": return qsTr("No face seen")
+        case "nohand": return qsTr("No hand seen")
+        case "nofinger": return qsTr("Fingerprint not recognised")
+        case "locked": return qsTr("Face sign-in locked")
+        case "notenrolled": return qsTr("No face enrolled")
+        case "timeout": return qsTr("Timed out")
+        default: return qsTr("Couldn't verify")
         }
     }
 
@@ -51,306 +66,219 @@ Window {
         id: keyCatcher
         anchors.fill: parent
         focus: true
-
-        Keys.onReturnPressed: if (hud.confirmRequired) hud.confirm()
-        Keys.onEnterPressed: if (hud.confirmRequired) hud.confirm()
+        Keys.onReturnPressed: hud.confirm()
+        Keys.onEnterPressed: hud.confirm()
         Keys.onEscapePressed: hud.cancel()
 
+        /* Extends above the window by `radius`, so only the bottom corners are rounded
+         * and the notch reads as attached to the screen edge. */
         Rectangle {
-            id: pill
-            anchors.fill: parent
-            anchors.margins: 2
-            radius: 18
+            id: notch
+            x: 0
+            y: -root.radius
+            width: parent.width
+            height: parent.height + root.radius
+            radius: root.radius
+            color: Qt.rgba(root.cBg.r, root.cBg.g, root.cBg.b, 1.0)
+            border.width: 3
+            border.color: root.stateColor
             clip: true
-            color: "#ec181c22"
-            border.width: 1.5
-            border.color: {
-                if (hud.state === "ok" || hud.state === "wait_enter") return "#cc34d399"
-                if (hud.state === "fail") return "#ccf87171"
-                if (hud.state === "confirmed_early") return "#9934d399"
-                return "#663daee9"
-            }
 
-            /* Top-edge camera-side light bar */
-            Canvas {
-                id: topBarCanvas
-                anchors.top: parent.top
+            Behavior on border.color { ColorAnimation { duration: 180 } }
+
+            /* Time left. Hidden while only the Enter step remains (PAM waits for it). */
+            Rectangle {
+                id: timeBar
+                anchors.bottom: parent.bottom
                 anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.leftMargin: 16
-                anchors.rightMargin: 16
-                height: 5
+                anchors.bottomMargin: 3
+                anchors.leftMargin: root.radius - 2
+                height: 3
+                radius: 1.5
+                color: root.cAccent
+                opacity: 0.9
+                property real fullWidth: notch.width - 2 * (root.radius - 2)
+                width: fullWidth
+                visible: root.active && hud.timeoutMs > 0 && hud.nextStep !== "enter"
 
-                onPaint: {
-                    const ctx = getContext("2d")
-                    ctx.clearRect(0, 0, width, height)
-
-                    if (hud.state === "fail") {
-                        ctx.fillStyle = "#f87171"
-                        ctx.fillRect(0, 0, width, 3)
-                        return
-                    }
-
-                    if (hud.state === "wait_enter" || hud.state === "ok") {
-                        const breathe = hud.state === "ok"
-                            ? 1.0
-                            : (0.65 + 0.35 * (0.5 + 0.5 * Math.sin(root.phase * 1.5)))
-                        ctx.fillStyle = `rgba(52, 211, 153, ${breathe})`
-                        ctx.fillRect(0, 0, width, 3)
-                        const glow = ctx.createLinearGradient(0, 0, 0, height)
-                        glow.addColorStop(0.0, `rgba(52, 211, 153, ${0.45 * breathe})`)
-                        glow.addColorStop(1.0, "rgba(52, 211, 153, 0.0)")
-                        ctx.fillStyle = glow
-                        ctx.fillRect(0, 0, width, height)
-                        return
-                    }
-
-                    /* Scanning / confirmed_early: sweeping glowing light beam under the camera */
-                    const isGreen = (hud.state === "confirmed_early")
-                    const rgb = isGreen ? "52, 211, 153" : "61, 174, 233"
-                    ctx.fillStyle = `rgba(${rgb}, 0.16)`
-                    ctx.fillRect(0, 0, width, 3)
-
-                    const sweep = 0.5 + 0.5 * Math.sin(root.phase)
-                    const beamW = Math.max(96, width * 0.32)
-                    const bx = (width - beamW) * sweep
-                    const grad = ctx.createLinearGradient(bx, 0, bx + beamW, 0)
-                    grad.addColorStop(0.0, `rgba(${rgb}, 0.0)`)
-                    grad.addColorStop(0.5, `rgba(${rgb}, 0.98)`)
-                    grad.addColorStop(1.0, `rgba(${rgb}, 0.0)`)
-                    ctx.fillStyle = grad
-                    ctx.fillRect(bx, 0, beamW, 3.5)
+                NumberAnimation on width {
+                    id: drain
+                    from: timeBar.fullWidth
+                    to: 0
+                    duration: Math.max(1, hud.timeoutMs)
+                    running: false
                 }
-            }
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 16
-                anchors.rightMargin: 16
-                anchors.topMargin: 3
-                spacing: 12
-
-                /* Biometric indicator icons (face + optional fingerprint) */
-                Row {
-                    Layout.alignment: Qt.AlignVCenter
-                    spacing: 6
-
-                    Canvas {
-                        id: faceCanvas
-                        width: 26
-                        height: 26
-
-                        onPaint: {
-                            const ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-
-                            const authed = (hud.state === "wait_enter" || hud.state === "ok")
-                            const isFaceWin = authed && (hud.bioMethod === "face" || hud.bioMethod === "")
-                            const isOtherWin = authed && hud.bioMethod === "finger"
-                            const isFail = (hud.state === "fail")
-
-                            let col = "rgba(226, 238, 248, 0.92)"
-                            if (isFaceWin) col = "#34d399"
-                            else if (isOtherWin) col = "rgba(160, 176, 192, 0.28)"
-                            else if (isFail) col = "#f87171"
-                            else if (hud.state === "confirmed_early") col = "#7ee6bc"
-
-                            ctx.strokeStyle = col
-                            ctx.fillStyle = col
-                            ctx.lineWidth = 1.9
-                            ctx.lineCap = "round"
-                            ctx.lineJoin = "round"
-
-                            const m = 3, l = 5.5, w = width, h = height
-                            /* Corner brackets */
-                            ctx.beginPath()
-                            ctx.moveTo(m, m + l); ctx.lineTo(m, m); ctx.lineTo(m + l, m)
-                            ctx.moveTo(w - m - l, m); ctx.lineTo(w - m, m); ctx.lineTo(w - m, m + l)
-                            ctx.moveTo(m, h - m - l); ctx.lineTo(m, h - m); ctx.lineTo(m + l, h - m)
-                            ctx.moveTo(w - m - l, h - m); ctx.lineTo(w - m, h - m); ctx.lineTo(w - m, h - m - l)
-                            ctx.stroke()
-
-                            /* Eyes */
-                            ctx.beginPath()
-                            ctx.arc(w * 0.36, h * 0.42, 1.35, 0, Math.PI * 2)
-                            ctx.fill()
-                            ctx.beginPath()
-                            ctx.arc(w * 0.64, h * 0.42, 1.35, 0, Math.PI * 2)
-                            ctx.fill()
-
-                            /* Nose bridge + subtle smile */
-                            ctx.lineWidth = 1.5
-                            ctx.beginPath()
-                            ctx.moveTo(w * 0.50, h * 0.40)
-                            ctx.lineTo(w * 0.50, h * 0.56)
-                            ctx.stroke()
-
-                            ctx.beginPath()
-                            ctx.arc(w * 0.50, h * 0.53, 4.4, Math.PI * 0.22, Math.PI * 0.78)
-                            ctx.stroke()
-                        }
-                    }
-
-                    Canvas {
-                        id: fingerCanvas
-                        width: 26
-                        height: 26
-                        visible: hud.raceFprintd
-
-                        onPaint: {
-                            const ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-
-                            const authed = (hud.state === "wait_enter" || hud.state === "ok")
-                            const isFingerWin = authed && hud.bioMethod === "finger"
-                            const isOtherWin = authed && (hud.bioMethod === "face" || hud.bioMethod === "")
-                            const isFail = (hud.state === "fail")
-
-                            let col = "rgba(226, 238, 248, 0.92)"
-                            if (isFingerWin) col = "#34d399"
-                            else if (isOtherWin) col = "rgba(160, 176, 192, 0.28)"
-                            else if (isFail) col = "#f87171"
-                            else if (hud.state === "confirmed_early") col = "#7ee6bc"
-
-                            ctx.strokeStyle = col
-                            ctx.lineWidth = 1.7
-                            ctx.lineCap = "round"
-
-                            const cx = width / 2
-                            const cy = height / 2 + 1.5
-
-                            /* Concentric fingerprint ridge arcs */
-                            const radii = [3.2, 6.2, 9.2]
-                            const spans = [
-                                [Math.PI * 1.15, Math.PI * 1.95],
-                                [Math.PI * 0.98, Math.PI * 2.12],
-                                [Math.PI * 1.05, Math.PI * 1.95]
-                            ]
-                            for (let i = 0; i < radii.length; i++) {
-                                ctx.beginPath()
-                                ctx.arc(cx, cy - 0.5, radii[i], spans[i][0], spans[i][1])
-                                ctx.stroke()
-                            }
-                            /* Lower ridge tails */
-                            ctx.beginPath()
-                            ctx.moveTo(cx - 3.0, cy + 1.2)
-                            ctx.quadraticCurveTo(cx - 2.6, cy + 6.5, cx + 0.5, cy + 8.6)
-                            ctx.moveTo(cx, cy - 0.8)
-                            ctx.quadraticCurveTo(cx + 0.4, cy + 4.8, cx + 3.4, cy + 7.2)
-                            ctx.moveTo(cx + 3.2, cy + 1.2)
-                            ctx.quadraticCurveTo(cx + 3.8, cy + 4.6, cx + 6.0, cy + 6.0)
-                            ctx.moveTo(cx - 6.0, cy + 0.6)
-                            ctx.quadraticCurveTo(cx - 6.0, cy + 5.2, cx - 3.0, cy + 8.0)
-                            ctx.stroke()
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.alignment: Qt.AlignVCenter
-                    spacing: 1
-
-                    Text {
-                        Layout.fillWidth: true
-                        color: "#f3f6fa"
-                        font.pixelSize: 13
-                        font.weight: Font.DemiBold
-                        elide: Text.ElideRight
-                        text: {
-                            if (hud.state === "scanning")
-                                return (hud.confirmRequired || hud.gestureRequired) ? `Approve ${hud.service}?` : "Authenticating…"
-                            if (hud.state === "confirmed_early")
-                                return "Approved — verifying…"
-                            if (hud.state === "wait_enter")
-                                return "Verified — press Enter"
-                            if (hud.state === "ok")
-                                return "Unlocked"
-                            if (hud.state === "fail")
-                                return "Not recognized"
-                            return ""
-                        }
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        color: "#a6b4c4"
-                        font.pixelSize: 11
-                        elide: Text.ElideRight
-                        text: {
-                            const hasDetail = hud.detail.length > 0
-                            if (hud.state === "scanning")
-                                return hud.gestureRequired
-                                    ? (hasDetail ? `Raise your hand to allow • ${hud.detail}` : "Raise your hand to allow • Esc to cancel")
-                                    : (hasDetail ? hud.detail : (hud.confirmRequired ? "Press Enter to allow" : hud.service))
-                            if (hud.state === "confirmed_early")
-                                return hasDetail ? hud.detail : hud.service
-                            if (hud.state === "wait_enter")
-                                return hasDetail ? hud.detail : `Enter to run ${hud.service} • Esc to cancel`
-                            if (hud.state === "ok")
-                                return hasDetail ? hud.detail : hud.service
-                            if (hud.state === "fail")
-                                return `Password fallback (${hud.service})`
-                            return ""
-                        }
-                    }
-                }
-
-                /* Raised-hand mode: a hand badge replaces the Enter key. It is not clickable;
-                 * only the camera can approve. */
-                Rectangle {
-                    visible: hud.gestureRequired && hud.state === "scanning"
-                    Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: 34
-                    implicitHeight: 26
-                    radius: 8
-                    color: "#333daee9"
-                    border.width: 1
-                    border.color: "#8c3daee9"
-
-                    Text {
-                        id: handGlyph
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        y: 3
-                        font.pixelSize: 15
-                        text: "\u270B"
-                        SequentialAnimation on y {
-                            running: hud.gestureRequired && hud.state === "scanning"
-                            loops: Animation.Infinite
-                            NumberAnimation { from: 5; to: 1; duration: 520; easing.type: Easing.OutQuad }
-                            NumberAnimation { from: 1; to: 5; duration: 520; easing.type: Easing.InQuad }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    visible: hud.confirmRequired && (hud.state === "scanning" || hud.state === "confirmed_early" || hud.state === "wait_enter")
-                    Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: badgeText.implicitWidth + 18
-                    implicitHeight: 26
-                    radius: 8
-                    color: (hud.state === "wait_enter" || hud.state === "confirmed_early")
-                        ? "#4510b981" : "#333daee9"
-                    border.width: 1
-                    border.color: (hud.state === "wait_enter" || hud.state === "confirmed_early")
-                        ? "#cc34d399" : "#8c3daee9"
-
-                    Text {
-                        id: badgeText
-                        anchors.centerIn: parent
-                        color: "#eef7fc"
-                        font.pixelSize: 11
-                        font.weight: Font.DemiBold
-                        text: hud.state === "confirmed_early" ? "✓" : (hud.state === "wait_enter" ? "Enter ↵" : "Enter")
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: hud.confirm()
+                Connections {
+                    target: hud
+                    function onSessionChanged() {
+                        drain.stop()
+                        timeBar.width = timeBar.fullWidth
+                        if (hud.timeoutMs > 0) drain.restart()
                     }
                 }
             }
         }
+
+        ColumnLayout {
+            id: body
+            x: root.padSide
+            y: root.padTop
+            width: parent.width - 2 * root.padSide
+            spacing: 6
+
+            /* Status row: finished steps as small ticks, the next step large and labelled. */
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Repeater {
+                    model: hud.steps
+                    delegate: RowLayout {
+                        required property string modelData
+                        required property int index
+                        readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
+                        readonly property bool isNext: root.active && hud.nextStep === modelData
+                        spacing: 6
+
+                        Text {
+                            visible: index > 0
+                            text: "›"
+                            color: root.cMuted
+                            font.pixelSize: 16
+                        }
+                        Item {
+                            implicitWidth: icon.width
+                            implicitHeight: 32
+                            StepIcon {
+                                id: icon
+                                anchors.verticalCenter: parent.verticalCenter
+                                kind: parent.parent.modelData
+                                width: parent.parent.isNext ? 30 : 18
+                                height: width
+                                color: parent.parent.done ? root.cOk
+                                     : (parent.parent.isNext ? root.cAccent : root.cMuted)
+                                Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+
+                                SequentialAnimation on opacity {
+                                    running: parent.parent.isNext
+                                    loops: Animation.Infinite
+                                    alwaysRunToEnd: true
+                                    NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
+                                    NumberAnimation { from: 0.55; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
+                                }
+                            }
+                        }
+                        Text {
+                            visible: parent.isNext
+                            text: root.stepLabel(parent.modelData)
+                            color: root.cText
+                            font.pixelSize: 15
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                }
+
+                /* Outcome, replacing the "next step" once finished. */
+                RowLayout {
+                    visible: root.ok || root.failed
+                    spacing: 6
+                    Text { text: "›"; color: root.cMuted; font.pixelSize: 16 }
+                    StepIcon {
+                        kind: root.ok ? "check" : (root.cancelled ? "cross" : "key")
+                        width: 30
+                        height: 30
+                        color: root.stateColor
+                    }
+                    ColumnLayout {
+                        spacing: 0
+                        Text {
+                            text: root.ok ? qsTr("Allowed") : root.failTitle(hud.failReason)
+                            color: root.cText
+                            font.pixelSize: 15
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            visible: root.failed && !root.cancelled
+                            text: qsTr("Use your password instead")
+                            color: root.cMuted
+                            font.pixelSize: 12
+                        }
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Text {
+                    text: hud.service
+                    color: root.cMuted
+                    font.pixelSize: 12
+                    Layout.alignment: Qt.AlignVCenter
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: root.active && hud.raceFprintd && hud.nextStep === "face"
+                text: qsTr("or touch the fingerprint sensor")
+                color: root.cMuted
+                font.pixelSize: 12
+            }
+
+            /* Who asked: a hint only, since any process can call itself anything. */
+            Text {
+                Layout.fillWidth: true
+                visible: hud.source.length > 0 && hud.command.length > 0
+                text: qsTr("from %1").arg(hud.source)
+                color: root.cMuted
+                font.pixelSize: 12
+                elide: Text.ElideRight
+            }
+
+            /* The full command, wrapped rather than cut. */
+            Text {
+                Layout.fillWidth: true
+                visible: hud.command.length > 0
+                text: hud.command
+                color: root.cText
+                font.family: Kirigami.Theme.fixedWidthFont.family
+                font.pixelSize: 13
+                wrapMode: Text.WrapAnywhere
+                textFormat: Text.PlainText
+                maximumLineCount: 12
+                elide: Text.ElideMiddle
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: hud.service.indexOf("polkit") === 0
+                text: qsTr("Administrator action: details are in the authentication dialog")
+                color: root.cMuted
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            Repeater {
+                model: hud.warnings
+                delegate: RowLayout {
+                    required property string modelData
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text { text: "⚠"; color: root.cWarn; font.pixelSize: 12 }
+                    Text {
+                        Layout.fillWidth: true
+                        text: parent.modelData
+                        color: root.cWarn
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                }
+            }
+        }
+    }
+
+    onVisibleChanged: if (visible) keyCatcher.forceActiveFocus()
+    Connections {
+        target: hud
+        function onChanged() { if (root.visible) keyCatcher.forceActiveFocus() }
     }
 }

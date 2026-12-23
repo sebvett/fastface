@@ -36,6 +36,7 @@ install -m 0755 "$REPO_DIR/build/fastfaced" /usr/local/bin/fastfaced
 install -m 0755 "$REPO_DIR/build/pam_fastface.so" /usr/local/lib64/security/pam_fastface.so
 # Enroll/delete go through this helper under pkexec (the daemon only accepts them from root).
 install -m 0755 "$REPO_DIR/build/fastface-enroll-helper" /usr/local/libexec/fastface-enroll-helper
+install -m 0755 "$REPO_DIR/deploy/fastface-pam-ctl" /usr/local/libexec/fastface-pam-ctl
 if [[ -f "$REPO_DIR/build/fastface-hud" ]]; then
     install -m 0755 "$REPO_DIR/build/fastface-hud" /usr/local/bin/fastface-hud
     install -m 0644 "$REPO_DIR/deploy/fastface-hud.service" /etc/systemd/user/fastface-hud.service
@@ -124,8 +125,17 @@ else
 fi
 
 echo "[6/7] Installing fastface PAM configs..."
-PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm timeout=30000"
-PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd confirm timeout=30000"
+# Keep the chosen steps (fastface-pam-ctl factors ...) across reinstalls.
+FACTORS="face,enter"
+if [[ -f /var/lib/fastface/factors ]]; then
+    case "$(tr -d '[:space:]' < /var/lib/fastface/factors)" in
+        face,enter|face,hand|face,finger|face,finger,enter) FACTORS="$(tr -d '[:space:]' < /var/lib/fastface/factors)" ;;
+    esac
+elif [[ -f /var/lib/fastface/gesture-confirm ]]; then
+    FACTORS="face,hand"
+fi
+PAM_SUDO="/usr/local/lib64/security/pam_fastface.so race_fprintd factors=$FACTORS timeout=30000"
+PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so race_fprintd factors=$FACTORS timeout=30000"
 PAM_KDE_FACE="/usr/local/lib64/security/pam_fastface.so no_hud timeout=4000"
 PAM_LOGIN="/usr/local/lib64/security/pam_fastface.so timeout=4000"
 

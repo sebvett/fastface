@@ -45,13 +45,7 @@ FastfaceKcm::FastfaceKcm(QObject *parent, const KPluginMetaData &metaData)
     connect(m_timeoutTimer, &QTimer::timeout,
             this, &FastfaceKcm::onRequestTimeout);
 
-    m_pamEnabled = false;
-    QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
-    if (sudoPam.open(QIODevice::ReadOnly)) {
-        const QByteArray cfg = sudoPam.readAll();
-        m_pamEnabled = cfg.contains("pam_fastface.so");
-        m_gestureConfirm = cfg.contains("gesture_confirm");
-    }
+    readPamState();
 
     QTimer::singleShot(0, this, &FastfaceKcm::refreshStatus);
 }
@@ -161,26 +155,58 @@ bool FastfaceKcm::pamEnabled() const
 
 void FastfaceKcm::setPamEnabled(bool enabled)
 {
-    runPamCtl(enabled ? QStringLiteral("enable") : QStringLiteral("disable"),
+    runPamCtl({ enabled ? QStringLiteral("enable") : QStringLiteral("disable") },
               enabled ? i18n("Enabled fastface for sudo, polkit, lock screen, and login.")
                       : i18n("Disabled fastface PAM integration (restored original PAM configs)."));
 }
 
-bool FastfaceKcm::gestureConfirm() const
+/* Read which steps sudo is configured for from the fastface line in /etc/pam.d/sudo. */
+void FastfaceKcm::readPamState()
 {
-    return m_gestureConfirm;
+    m_pamEnabled = false;
+    m_factors = QStringLiteral("face,enter");
+    QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
+    if (!sudoPam.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QStringList lines = QString::fromUtf8(sudoPam.readAll()).split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        if (!line.contains(QStringLiteral("pam_fastface.so")) || line.trimmed().startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        m_pamEnabled = true;
+        static const QRegularExpression fre(QStringLiteral("\\bfactors=([a-z,]+)"));
+        const auto m = fre.match(line);
+        if (m.hasMatch()) {
+            m_factors = m.captured(1);
+        } else if (line.contains(QStringLiteral("gesture_confirm"))) {
+            m_factors = QStringLiteral("face,hand");
+        }
+        break;
+    }
 }
 
-void FastfaceKcm::setGestureConfirm(bool enabled)
+QString FastfaceKcm::factors() const
 {
-    runPamCtl(enabled ? QStringLiteral("gesture-on") : QStringLiteral("gesture-off"),
-              enabled ? i18n("sudo and admin prompts now need a raised hand instead of Enter.")
-                      : i18n("sudo and admin prompts are back to the Enter confirmation."));
+    return m_factors;
+}
+
+void FastfaceKcm::setFactors(const QString &factors)
+{
+    static const QStringList allowed = {
+        QStringLiteral("face,enter"), QStringLiteral("face,hand"),
+        QStringLiteral("face,finger"), QStringLiteral("face,finger,enter"),
+    };
+    if (!allowed.contains(factors)) {
+        return;
+    }
+    runPamCtl({ QStringLiteral("factors"), factors },
+              i18n("sudo and admin prompts now use: %1.", factors));
 }
 
 /* PAM changes are root-only and go through pkexec + polkit (auth_admin). Afterwards
  * re-read /etc/pam.d/sudo so the switches show what is actually configured. */
-void FastfaceKcm::runPamCtl(const QString &action, const QString &okMessage)
+void FastfaceKcm::runPamCtl(const QStringList &args, const QString &okMessage)
 {
     const QString ctl = QFile::exists(QStringLiteral("/usr/libexec/fastface-pam-ctl"))
         ? QStringLiteral("/usr/libexec/fastface-pam-ctl")
@@ -190,12 +216,7 @@ void FastfaceKcm::runPamCtl(const QString &action, const QString &okMessage)
             this, [this, proc, okMessage](int exitCode, QProcess::ExitStatus st) {
         const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
         proc->deleteLater();
-        QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
-        if (sudoPam.open(QIODevice::ReadOnly)) {
-            const QByteArray cfg = sudoPam.readAll();
-            m_pamEnabled = cfg.contains("pam_fastface.so");
-            m_gestureConfirm = cfg.contains("gesture_confirm");
-        }
+        readPamState();
         if (st == QProcess::NormalExit && exitCode == 0) {
             m_lastMessage = okMessage;
             m_lastStatus = static_cast<int>(FF_RESP_OK);
@@ -206,7 +227,7 @@ void FastfaceKcm::runPamCtl(const QString &action, const QString &okMessage)
         Q_EMIT pamChanged();
         Q_EMIT resultChanged();
     });
-    proc->start(QStringLiteral("pkexec"), { ctl, action });
+    proc->start(QStringLiteral("pkexec"), QStringList{ ctl } + args);
 }
 
 QString FastfaceKcm::socketPath() const
