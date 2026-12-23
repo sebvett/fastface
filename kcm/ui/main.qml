@@ -75,21 +75,21 @@ Kirigami.ScrollablePage {
 
         function load() {
             const list = (kcm.factors || "face,enter").split(",");
-            face = list.indexOf("face") >= 0;
-            finger = list.indexOf("finger") >= 0;
             hand = list.indexOf("hand") >= 0;
+            face = list.indexOf("face") >= 0 || hand;
+            finger = list.indexOf("finger") >= 0;
             enter = list.indexOf("enter") >= 0;
         }
 
         readonly property string value: {
             const out = [];
-            if (face || hand) {
+            if (face) {
                 out.push("face");
             }
             if (finger) {
                 out.push("finger");
             }
-            if (hand) {
+            if (face && hand) {
                 out.push("hand");
             }
             if (enter) {
@@ -98,7 +98,7 @@ Kirigami.ScrollablePage {
             return out.join(",");
         }
 
-        readonly property bool valid: face || finger || hand
+        readonly property bool valid: face || finger
         readonly property bool dirty: value !== kcm.factors
 
         Component.onCompleted: load()
@@ -163,7 +163,7 @@ Kirigami.ScrollablePage {
                         return i18n("Daemon offline");
                     }
                     if (kcm.enrolledIr > 0 || kcm.enrolledRgb > 0) {
-                        return i18n("%1 IR and %2 RGB templates enrolled", kcm.enrolledIr, kcm.enrolledRgb);
+                        return i18n("Enrolled (%1 IR, %2 RGB)", kcm.enrolledIr, kcm.enrolledRgb);
                     }
                     return i18n("Not enrolled");
                 }
@@ -204,7 +204,7 @@ Kirigami.ScrollablePage {
                                 const ry = height * 0.36;
 
                                 /* Face guide oval */
-                                ctx.strokeStyle = Kirigami.ColorUtils.transparentize(Kirigami.Theme.textColor, 0.55);
+                                ctx.strokeStyle = Qt.alpha(Kirigami.Theme.textColor, 0.45);
                                 ctx.lineWidth = 2;
                                 ctx.beginPath();
                                 ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
@@ -327,14 +327,13 @@ Kirigami.ScrollablePage {
 
         /* Per-target PAM integration */
         FormCard.FormHeader {
-            title: i18n("Use Face Authentication For")
+            title: i18n("Enabled For")
         }
 
         FormCard.FormCard {
             FormCard.FormSwitchDelegate {
                 id: lockSwitch
                 text: i18n("Lock screen")
-                description: i18n("Unlock the KDE lock screen.")
                 checked: kcm.lockEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
                 onToggled: {
@@ -348,7 +347,6 @@ Kirigami.ScrollablePage {
             FormCard.FormSwitchDelegate {
                 id: loginSwitch
                 text: i18n("Login")
-                description: i18n("Sign in from Plasma Login.")
                 checked: kcm.loginEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
                 onToggled: {
@@ -362,7 +360,7 @@ Kirigami.ScrollablePage {
             FormCard.FormSwitchDelegate {
                 id: sudoSwitch
                 text: i18n("sudo and admin prompts")
-                description: i18n("Authenticate sudo and PolicyKit prompts with password fallback.")
+                description: i18n("sudo, PolicyKit")
                 checked: kcm.sudoEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
                 onToggled: {
@@ -370,87 +368,101 @@ Kirigami.ScrollablePage {
                     checked = Qt.binding(() => kcm.sudoEnabled);
                 }
             }
-        }
 
-        /* Multi-factor configuration for sudo/polkit */
-        FormCard.FormHeader {
-            title: i18n("sudo and Admin Prompt Steps")
-        }
+            /* Verification steps nested directly under sudo */
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: kcm.sudoEnabled
+                spacing: 0
 
-        FormCard.FormCard {
-            FormCard.FormTextDelegate {
-                id: factorsIntro
-                description: i18n("Every checked step is required, in any order. Include Face or Fingerprint.")
-            }
+                FormCard.FormDelegateSeparator { above: sudoSwitch; below: faceCheck }
 
-            FormCard.FormDelegateSeparator { above: factorsIntro; below: faceCheck }
-
-            FormCard.FormCheckDelegate {
-                id: faceCheck
-                text: i18n("Face")
-                checked: factorsDraft.face || factorsDraft.hand
-                enabled: kcm.sudoEnabled && !kcm.calibrating && !kcm.pamBusy && !factorsDraft.hand
-                onToggled: factorsDraft.face = checked
-            }
-
-            FormCard.FormCheckDelegate {
-                text: i18n("Fingerprint")
-                checked: factorsDraft.finger
-                enabled: kcm.sudoEnabled && !kcm.calibrating && !kcm.pamBusy
-                onToggled: factorsDraft.finger = checked
-            }
-
-            FormCard.FormCheckDelegate {
-                text: i18n("Raised hand")
-                description: i18n("Requires Face.")
-                checked: factorsDraft.hand
-                enabled: kcm.sudoEnabled && !kcm.calibrating && !kcm.pamBusy
-                onToggled: factorsDraft.hand = checked
-            }
-
-            FormCard.FormCheckDelegate {
-                id: enterCheck
-                text: i18n("Enter key")
-                description: i18n("Confirms presence; other software running as you could send it.")
-                checked: factorsDraft.enter
-                enabled: kcm.sudoEnabled && !kcm.calibrating && !kcm.pamBusy
-                onToggled: factorsDraft.enter = checked
-            }
-
-            FormCard.FormDelegateSeparator { above: enterCheck; below: factorsActionsRow }
-
-            FormCard.AbstractFormDelegate {
-                id: factorsActionsRow
-                focusPolicy: Qt.NoFocus
-                background: null
-
-                contentItem: RowLayout {
-                    spacing: Kirigami.Units.smallSpacing
-
-                    QQC2.Button {
-                        text: factorsDraft.valid ? i18n("Apply") : i18n("Select Face or Fingerprint")
-                        highlighted: factorsDraft.dirty && factorsDraft.valid
-                        enabled: kcm.sudoEnabled && !kcm.calibrating && !kcm.pamBusy &&
-                                 factorsDraft.valid && factorsDraft.dirty
-                        onClicked: kcm.setFactors(factorsDraft.value)
+                FormCard.FormCheckDelegate {
+                    id: faceCheck
+                    Layout.leftMargin: Kirigami.Units.gridUnit
+                    text: i18n("Face")
+                    checked: factorsDraft.face
+                    enabled: !kcm.calibrating && !kcm.pamBusy
+                    onToggled: {
+                        factorsDraft.face = checked;
+                        if (!checked) {
+                            factorsDraft.hand = false;
+                        }
                     }
+                }
 
-                    QQC2.Button {
-                        text: i18n("Reset")
-                        visible: factorsDraft.dirty
-                        enabled: !kcm.pamBusy
-                        onClicked: factorsDraft.load()
-                    }
+                FormCard.FormCheckDelegate {
+                    id: handCheck
+                    Layout.leftMargin: Kirigami.Units.gridUnit * 2
+                    visible: factorsDraft.face
+                    text: i18n("Raised hand")
+                    checked: factorsDraft.hand
+                    enabled: !kcm.calibrating && !kcm.pamBusy
+                    onToggled: factorsDraft.hand = checked
+                }
 
-                    Item {
-                        Layout.fillWidth: true
-                    }
+                FormCard.FormCheckDelegate {
+                    id: fingerCheck
+                    Layout.leftMargin: Kirigami.Units.gridUnit
+                    text: i18n("Fingerprint")
+                    checked: factorsDraft.finger
+                    enabled: !kcm.calibrating && !kcm.pamBusy
+                    onToggled: factorsDraft.finger = checked
+                }
 
-                    QQC2.BusyIndicator {
-                        running: kcm.pamBusy
-                        visible: kcm.pamBusy
-                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                FormCard.FormCheckDelegate {
+                    id: enterCheck
+                    Layout.leftMargin: Kirigami.Units.gridUnit
+                    text: i18n("Enter key")
+                    description: i18n("Can be sent by local apps")
+                    checked: factorsDraft.enter
+                    enabled: !kcm.calibrating && !kcm.pamBusy
+                    onToggled: factorsDraft.enter = checked
+                }
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Kirigami.Units.gridUnit + Kirigami.Units.largeSpacing
+                    Layout.rightMargin: Kirigami.Units.largeSpacing
+                    Layout.bottomMargin: Kirigami.Units.smallSpacing
+                    visible: !factorsDraft.valid
+                    type: Kirigami.MessageType.Warning
+                    text: i18n("Select Face or Fingerprint.")
+                }
+
+                FormCard.AbstractFormDelegate {
+                    id: factorsActionsRow
+                    visible: factorsDraft.dirty || kcm.pamBusy
+                    Layout.leftMargin: Kirigami.Units.gridUnit
+                    focusPolicy: Qt.NoFocus
+                    background: null
+
+                    contentItem: RowLayout {
+                        spacing: Kirigami.Units.smallSpacing
+
+                        QQC2.Button {
+                            text: i18n("Apply")
+                            highlighted: factorsDraft.valid
+                            enabled: !kcm.calibrating && !kcm.pamBusy && factorsDraft.valid
+                            onClicked: kcm.setFactors(factorsDraft.value)
+                        }
+
+                        QQC2.Button {
+                            text: i18n("Reset")
+                            enabled: !kcm.pamBusy
+                            onClicked: factorsDraft.load()
+                        }
+
+                        Item {
+                            Layout.fillWidth: true
+                        }
+
+                        QQC2.BusyIndicator {
+                            running: kcm.pamBusy
+                            visible: kcm.pamBusy
+                            implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                            implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                        }
                     }
                 }
             }
@@ -465,7 +477,7 @@ Kirigami.ScrollablePage {
             FormCard.FormSwitchDelegate {
                 id: darkIrSwitch
                 text: i18n("Dark IR fallback")
-                description: i18n("Use IR only when ambient light is too low for RGB.")
+                description: i18n("Use IR only in low light")
                 checked: kcm.allowDarkIr
                 enabled: kcm.connected && !kcm.busy
                 onToggled: {
@@ -478,8 +490,7 @@ Kirigami.ScrollablePage {
 
             FormCard.FormSwitchDelegate {
                 id: sshBypassSwitch
-                text: i18n("Skip on SSH sessions")
-                description: i18n("Bypass face authentication over remote connections.")
+                text: i18n("Skip on SSH")
                 checked: kcm.sshBypass
                 enabled: kcm.connected && !kcm.busy
                 onToggled: {
@@ -492,8 +503,8 @@ Kirigami.ScrollablePage {
 
             FormCard.FormSwitchDelegate {
                 id: lockSpoofSwitch
-                text: i18n("Lock session on spoof")
-                description: i18n("Lock to password screen after sustained spoof cues. Alpha; untested on prints or masks.")
+                text: i18n("Lock on spoof")
+                description: i18n("Alpha · untested on prints or masks")
                 checked: kcm.lockOnSpoof
                 enabled: kcm.connected && !kcm.busy
                 onToggled: {
@@ -506,8 +517,8 @@ Kirigami.ScrollablePage {
 
             FormCard.FormSwitchDelegate {
                 id: lockImpostorSwitch
-                text: i18n("Lock session on unknown face")
-                description: i18n("Lock to password screen after repeated unrecognized faces. Experimental.")
+                text: i18n("Lock on unknown face")
+                description: i18n("Experimental · locks after repeated mismatches")
                 checked: kcm.lockOnImpostor
                 enabled: kcm.connected && !kcm.busy
                 onToggled: {
@@ -526,9 +537,7 @@ Kirigami.ScrollablePage {
             FormCard.FormTextDelegate {
                 id: daemonRow
                 text: i18n("Daemon")
-                description: kcm.connected
-                    ? i18n("Connected (%1)", kcm.socketPath)
-                    : i18n("Offline (%1)", kcm.socketPath)
+                description: kcm.connected ? i18n("Connected") : i18n("Offline (%1)", kcm.socketPath)
                 icon.name: kcm.connected ? "network-connect" : "network-disconnect"
                 icon.color: kcm.connected
                     ? Kirigami.Theme.positiveTextColor
@@ -571,7 +580,7 @@ Kirigami.ScrollablePage {
     Kirigami.PromptDialog {
         id: deleteDialog
         title: i18n("Delete Face Templates?")
-        subtitle: i18n("Remove all enrolled IR and RGB face templates for %1? You will need to enroll again to use face authentication.", kcm.currentUser)
+        subtitle: i18n("Removes all enrolled templates for %1.", kcm.currentUser)
         standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
         onAccepted: kcm.deleteTemplates()
     }
