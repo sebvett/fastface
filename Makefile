@@ -62,3 +62,6 @@ $(BUILD)/gesture_record: tools/gesture_record.c $(CORE_SRC) $(CORE_HDR) | $(BUIL
 
 $(BUILD)/gesture_replay: tools/gesture_replay.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/gesture_replay.c $(CORE_SRC) $(ORT_LD)
+
+$(BUILD)/verify_profile: tools/verify_profile.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/verify_profile.c $(CORE_SRC) $(ORT_LD)
