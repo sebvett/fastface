@@ -168,13 +168,14 @@ static float landmark_eye_dist(const struct ff_face_det *det) {
     return isfinite(d) ? d : 0.0f;
 }
 
-/* Extract IR face-crop mean, std dev, 4-neighbor Laplacian energy, and glare fraction.
+/* Extract IR face-crop mean, std dev, 4-neighbor Laplacian energy, glare fraction,
+ * and localized polymer specular-peak fraction (p >= max(220, mean + 90)).
  * Subsampled by step=2 for sub-0.1 ms execution with zero heap allocation. */
 static int compute_ir_stats(const uint8_t *ir, uint32_t w, uint32_t h, uint32_t bpl,
                             int x0, int y0, int x1, int y1,
                             float *out_mean, float *out_std,
                             float *out_lap, float *out_glare,
-                            uint32_t *out_count) {
+                            float *out_spec_peak, uint32_t *out_count) {
     uint64_t sum = 0;
     uint64_t sum2 = 0;
     uint32_t n = 0;
@@ -199,6 +200,19 @@ static int compute_ir_stats(const uint8_t *ir, uint32_t w, uint32_t h, uint32_t 
     double dmean = (double)sum / (double)n;
     double dvar = (double)sum2 / (double)n - dmean * dmean;
     if (dvar < 0.0) dvar = 0.0;
+
+    /* Localized specular highlight ratio: synthetic silicone/resin masks under
+     * 850 nm IR LED show broader glossy peaks than skin subsurface scattering. */
+    double spec_thresh_d = dmean + 90.0;
+    if (spec_thresh_d < 220.0) spec_thresh_d = 220.0;
+    uint32_t spec_thresh = (spec_thresh_d > 255.0) ? 255u : (uint32_t)spec_thresh_d;
+    uint32_t spec_hits = 0;
+    for (int y = y0; y < y1; y += 2) {
+        const uint8_t *row = ir + (size_t)y * bpl;
+        for (int x = x0; x < x1; x += 2) {
+            if (row[x] >= spec_thresh) spec_hits++;
+        }
+    }
 
     /* 3x3 4-neighbor Laplacian absolute energy over interior pixels (step=2). */
     int lx0 = (x0 < 1) ? 1 : x0;
@@ -225,6 +239,7 @@ static int compute_ir_stats(const uint8_t *ir, uint32_t w, uint32_t h, uint32_t 
     *out_std = (float)sqrt(dvar);
     *out_lap = (lap_n > 0) ? (float)((double)lap_sum / (double)lap_n) : 0.0f;
     *out_glare = (float)((double)glare / (double)n);
+    *out_spec_peak = (float)((double)spec_hits / (double)n);
     *out_count = n;
     return 1;
 }
@@ -283,10 +298,10 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
         return;
     }
 
-    float ir_mean = 0.0f, ir_std = 0.0f, ir_lap = 0.0f, ir_glare = 0.0f;
+    float ir_mean = 0.0f, ir_std = 0.0f, ir_lap = 0.0f, ir_glare = 0.0f, ir_spec_peak = 0.0f;
     uint32_t ir_pix = 0;
     if (!compute_ir_stats(ir, ir_w, ir_h, ir_bpl, ix0, iy0, ix1, iy1,
-                          &ir_mean, &ir_std, &ir_lap, &ir_glare, &ir_pix)) {
+                          &ir_mean, &ir_std, &ir_lap, &ir_glare, &ir_spec_peak, &ir_pix)) {
         return;
     }
 
@@ -320,6 +335,15 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
         eye_valid = 1;
     }
 
+    /* Normalize IR contrast & Laplacian energy when bright ambient light compresses
+     * IR auto-exposure (ir_mean in 22..80), without loosening dark screen spoofs (< 22). */
+    float ir_exp_scale = 1.0f;
+    if (ir_mean >= 22.0f && ir_mean < 80.0f) {
+        ir_exp_scale = clampf(ir_mean / 80.0f, 0.40f, 1.0f);
+    }
+    float eff_ir_std = ir_std / ir_exp_scale;
+    float eff_ir_lap = ir_lap / ir_exp_scale;
+
     /* Cross-spectral RGB Y-plane stats and dual-camera geometry check. */
     int rgb_valid = 0;
     float rgb_mean = 0.0f, rgb_std = 0.0f;
@@ -349,13 +373,13 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
             rgb_valid = 1;
 
             /* Emissive LCD/OLED screen detection: bright RGB face but dark/flat 850 nm IR. */
-            if (rgb_mean > 45.0f && (ir_std < 8.0f || ir_mean < 18.0f)) {
+            if (rgb_mean > 45.0f && (ir_mean < 18.0f || eff_ir_std < 8.0f)) {
                 screen_absorb = 1;
             }
 
             /* Reflectance & contrast consistency score [0..1]. */
             float ir_presence = smooth01(ir_mean, 12.0f, 45.0f);
-            float ir_rgb_contrast = smooth01(ir_std / (rgb_std + 4.0f), 0.15f, 0.55f);
+            float ir_rgb_contrast = smooth01(eff_ir_std / (rgb_std + 4.0f), 0.15f, 0.55f);
             float rgb_health = smooth01(rgb_std, 6.0f, 24.0f);
             cross_spec = 0.45f * ir_presence + 0.35f * ir_rgb_contrast + 0.20f * rgb_health;
 
@@ -557,15 +581,28 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
         }
     }
 
-    /* IR contrast & 3D texture scores. */
-    float contrast_s = smooth01(ir_std, 6.0f, 26.0f);
-    float texture_s = smooth01(ir_lap, 2.5f, 12.0f);
-    int low_contrast = (ir_std < 9.0f);
-    int flat_texture = (ir_lap < 3.5f || ir_glare > 0.25f);
+    /* IR contrast & 3D texture scores (exposure-normalized for bright-room AE compression). */
+    float contrast_s = smooth01(eff_ir_std, 6.0f, 26.0f);
+    float texture_s = smooth01(eff_ir_lap, 2.5f, 8.5f);
+    int low_contrast = (eff_ir_std < 9.0f);
+    /* When calibrated stereo parallax confirms 3D geometry, allow moderate window/LED IR
+     * glare to be overcome by parallax + texture instead of hard-failing flat_texture. */
+    int cal_stereo_ok = (rgb_valid && rgb_det != NULL && ctx->has_cal &&
+                         !cross_mismatch && cross_spec >= 0.65f);
+    float glare_hard_thresh = cal_stereo_ok ? 0.50f : 0.25f;
+    float spec_hard_thresh  = cal_stereo_ok ? 0.45f : 0.20f;
+    int flat_texture = (eff_ir_lap < 3.5f || ir_glare > glare_hard_thresh ||
+                        ir_spec_peak > spec_hard_thresh);
 
     if (ir_glare > 0.18f) {
-        float glare_pen = 1.0f - smooth01(ir_glare, 0.18f, 0.40f) * 0.65f;
+        float glare_pen = 1.0f - smooth01(ir_glare, 0.18f, 0.45f) * (cal_stereo_ok ? 0.35f : 0.65f);
         texture_s *= glare_pen;
+    }
+    if (ir_spec_peak > 0.06f) {
+        /* Gentle progressive penalty for broad glossy IR highlights typical of
+         * silicone/resin masks without penalizing small eyeglass glints (<4%). */
+        float spec_pen = 1.0f - smooth01(ir_spec_peak, 0.06f, 0.25f) * (cal_stereo_ok ? 0.25f : 0.45f);
+        texture_s *= spec_pen;
     }
 
     /* Combine cues into [0..1] live score and smooth with EMA. */
@@ -585,7 +622,11 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
 
     if (ctx->blink_seen) raw_score += 0.08f;
     if (frozen_detected) raw_score *= 0.35f;
-    if (ir_glare > 0.25f) raw_score *= 0.55f;
+    if (ir_glare > glare_hard_thresh) {
+        raw_score *= 0.55f;
+    } else if (ir_glare > 0.25f) {
+        raw_score *= 0.85f;
+    }
     raw_score = clampf(raw_score, 0.0f, 1.0f);
 
     if (ctx->count == 1) {
@@ -639,8 +680,11 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
     }
 
     out->live_score = ctx->live_ema;
+    out->ir_mean = ir_mean;
     out->ir_contrast = ir_std;
     out->ir_texture = ir_lap;
+    out->ir_glare = ir_glare;
+    out->ir_spec_peak = ir_spec_peak;
     out->cross_spec = rgb_valid ? cross_spec : 0.0f;
     out->motion_score = motion_score;
     out->eye_delta = clampf(eye_max_dip, 0.0f, 1.0f);

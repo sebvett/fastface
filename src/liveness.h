@@ -35,8 +35,11 @@ enum ff_spoof_reason {
 
 struct ff_liveness_result {
     float    live_score;      /* rolling [0..1] */
+    float    ir_mean;         /* IR face-region mean intensity */
     float    ir_contrast;     /* IR face-region std dev */
     float    ir_texture;      /* IR Laplacian energy */
+    float    ir_glare;        /* fraction of saturated IR pixels (>=250) */
+    float    ir_spec_peak;    /* fraction of localized IR specular peaks */
     float    cross_spec;      /* RGB vs IR reflectance consistency [0..1] */
     float    motion_score;    /* temporal micro-motion / parallax [0..1] */
     float    eye_delta;       /* max eye-region intensity dip (blink cue) */

@@ -35,12 +35,17 @@ enum ff_resp_status {
     FF_RESP_CANCELLED    = 9,
 };
 
-/* Request flags */
-#define FF_FLAG_ALLOW_DARK_IR  (1u << 0)
-#define FF_FLAG_RACE_FPRINTD   (1u << 1)
-#define FF_FLAG_SSH_BYPASS     (1u << 2)
-#define FF_FLAG_DRY_RUN        (1u << 3)
-#define FF_FLAG_REQUEST_TOKEN  (1u << 4)
+/* Request / config flags */
+#define FF_FLAG_ALLOW_DARK_IR      (1u << 0)
+#define FF_FLAG_RACE_FPRINTD       (1u << 1)
+#define FF_FLAG_SSH_BYPASS         (1u << 2)
+#define FF_FLAG_DRY_RUN            (1u << 3)
+#define FF_FLAG_REQUEST_TOKEN      (1u << 4)
+#define FF_FLAG_LOCK_ON_SPOOF      (1u << 5) /* Alpha: lock session on sustained high-confidence spoof */
+#define FF_FLAG_LOCK_ON_IMPOSTOR   (1u << 6) /* Experimental: lock session on sustained unknown face (<0.25) */
+
+/* Response-only flags (returned in ff_response.flags) */
+#define FF_RESP_FLAG_LOCK_SESSION  (1u << 31)
 
 struct ff_request {
     uint32_t magic;

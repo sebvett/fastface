@@ -14,6 +14,8 @@
 | `socket=<path>` | `/run/fastface/fastfaced.sock` | Unix socket path for `fastfaced` |
 | `timeout=<ms>` | `2500` | Per-request verification deadline (`100..5000`) |
 | `race_fprintd` | off | Race `/usr/bin/fprintd-verify` in parallel with face verification |
+| `confirm` | off | Require explicit Enter confirmation via `fastface-hud` (e.g. `sudo`, `polkit-1`) |
+| `no_hud` | off | Skip connecting to `fastface-hud.sock` (used for lockscreen `kde-face`) |
 | `no_ssh_bypass` | off | Disable automatic SSH/remote session bypass (not recommended) |
 | `kwallet_hook` | off | Reserved for Phase 5 TPM-sealed keyring/KWallet `PAM_AUTHTOK` hook |
 | `debug` | off | Emit debug messages to `LOG_AUTHPRIV` syslog |
@@ -62,12 +64,39 @@ Place before `auth include system-auth` (or existing password module):
 auth    sufficient  pam_fastface.so timeout=2500 race_fprintd
 ```
 
-## `/etc/pam.d/kde` (screen unlock)
+## `/etc/pam.d/kde-face` (screen unlock)
 
-Place at the top of the `auth` stack (replace any previous `irlume` auth line):
+In KDE Plasma 6.6+, `/etc/pam.d/kde` is the interactive password authenticator (`expectingPrompt = true`). If `pam_fastface.so` succeeds there without sending a PAM prompt, `kscreenlocker_greet` shows `NoPasswordUnlock.qml` (a single **Unlock** button) instead of unlocking immediately.
+
+`kscreenlocker_greet` natively supports `/etc/pam.d/kde-face` as a non-interactive face authenticator running in parallel with `/etc/pam.d/kde` (password) and `/etc/pam.d/kde-fingerprint` (`fprintd`). Leave `/etc/pam.d/kde` and `/etc/pam.d/kde-fingerprint` completely stock and install `/etc/pam.d/kde-face`:
 
 ```pam
-auth    sufficient  pam_fastface.so timeout=2500 race_fprintd
+#%PAM-1.0
+auth       [success=done default=bad]   pam_fastface.so no_hud timeout=4000
+auth       required     pam_deny.so
+
+account    required     pam_nologin.so
+account    include      password-auth
+
+password   include      password-auth
+
+session    required     pam_selinux.so close
+session    required     pam_loginuid.so
+session    required     pam_selinux.so open
+session    optional     pam_keyinit.so force revoke
+session    required     pam_namespace.so
+session    include      password-auth
+session    include      postlogin
+```
+
+Do not pass `race_fprintd` here — `kscreenlocker_greet` already runs `/etc/pam.d/kde-fingerprint` in parallel for fingerprint unlock without `fprintd` contention. `no_hud` skips connecting to `fastface-hud.sock` because Wayland's `ext-session-lock-v1` hides regular layer-shell overlays on the lockscreen.
+
+In KDE Plasma 6.8+, enable the `Face` authenticator system-wide via `/etc/xdg/kscreenlockerrc`:
+
+```ini
+# Managed by fastface
+[Authenticators]
+Face=true
 ```
 
 ## `/etc/pam.d/plasmalogin` (graphical login)
@@ -82,10 +111,18 @@ auth    sufficient  pam_fastface.so timeout=2500 race_fprintd
 
 ---
 
+## High-Security Profiles (`glintr100.onnx` & Dark-IR Warning)
+
+- **Larger recognition backbone (opt-in):** For twin/close-relative or large multi-user deployments where identity separation matters more than latency, override `--rec-model` in `fastfaced.service` with `glintr100.onnx` (`260 MB`, ~24.2 GFLOPs, ~63 ms/frame live vs. ~5 ms for `w600k_mbf.onnx`).
+- **Dark IR-only fallback warning:** When ambient RGB luminance drops below `20.0`, `fastface` falls back to IR-only recognition + temporal PAD, disabling cross-spectral RGB/IR consistency checks. On high-security `sudo`/`polkit-1` profiles, keep `confirm` enabled (explicit `Enter` acceptance) and rely on password/fingerprint fallback in pitch-dark environments.
+
+---
+
 ## Rollback
 
 ```bash
-# Restore original PAM rules (remove fastface lines or restore from backup)
+# Restore original PAM rules (remove kde-face + kscreenlockerrc and restore from backup)
+sudo rm -f /etc/pam.d/kde-face /etc/xdg/kscreenlockerrc
 sudo cp -a /etc/pam.d.pre-fastface/{sudo,polkit-1,kde,plasmalogin} /etc/pam.d/
 sudo systemctl disable --now fastfaced.service
 # Re-enable irlume-reconcile.path only if reverting to irlume

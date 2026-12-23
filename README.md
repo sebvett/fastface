@@ -19,8 +19,9 @@ Sub-500 ms, continuous-video, dual-camera (850 nm IR + RGB) face authentication 
 ## Key Features
 - **Continuous synchronized dual-camera streaming:** Parallel `pthread` V4L2 `MMAP` open (`134 ms` combined) on auto-discovered stable `/dev/v4l/by-path/*-video-index0` IR (`GREY`) + RGB (`YUYV`) pairs (`Δt ≈ 0.5 ms` @ `30 fps`). Cameras stay **OFF at 0 W** when idle.
 - **Fast lightweight ONNX pipeline (CPU):** YuNet 5-point detector (`~5 ms`), Umeyama `112×112` alignment, and MobileFaceNet `w600k_mbf.onnx` (`~8 ms`, `13 MB`, `~0.45 GFLOPs`) — zero iGPU wake overhead.
-- **Calibrated cross-spectral + temporal liveness (`0.03 ms/frame`):** Checks 850 nm IR reflectance vs RGB Y-plane (blocks emissive screens), Laplacian texture/glare, OLS-calibrated 3D stereo parallax (`dx`, `dy` vs inverse depth `d_norm`), micro-motion/yaw parallax, and blink fast-confirm bonus (never a mandatory wait). Seamless dark IR-only fallback when RGB luminance `< 20`.
+- **Calibrated cross-spectral + temporal liveness (`0.03 ms/frame`):** Checks exposure-normalized 850 nm IR reflectance vs RGB Y-plane (blocks emissive screens), Laplacian texture and calibrated stereo-parallax glare handling (resilient to bright-room/window glare while preserving strict spoof rejection), OLS-calibrated 3D stereo parallax (`dx`, `dy` vs inverse depth `d_norm`), micro-motion/yaw parallax, and blink fast-confirm bonus (never a mandatory wait). Seamless dark IR-only fallback when RGB luminance `< 20`.
 - **Native KDE Plasma 6 integration:**
+  - **Plasma 6.8+ lockscreen (`kde-face`):** Uses `/etc/pam.d/kde-face` (`no_hud timeout=4000`, no `race_fprintd`) and `/etc/xdg/kscreenlockerrc` (`[Authenticators] Face=true`), leaving `/etc/pam.d/kde` (password) and `/etc/pam.d/kde-fingerprint` (`fprintd`) stock so face unlock goes straight to the desktop without `NoPasswordUnlock.qml` and fingerprint runs cleanly in parallel.
   - `fastface-hud`: Qt6/QML + `LayerShellQt` top-center pill pinned to the built-in laptop display (`eDP-*`) right below the camera bezel, with top-edge light-bar animation, face + fingerprint icons, caller/command display (`/proc/<ppid>/comm` + `/proc/self/cmdline`), and **order-independent Enter confirmation** on `sudo` & `pkexec` (guards against accidental/rogue background prompts).
   - `kcm_fastface`: Native Plasma 6 System Settings module (`KQuickConfigModule` + Kirigami `FormCard`) under **Security & Privacy → Face Authentication**.
 - **Linux auth & security:** `SO_PEERCRED`-authenticated Unix socket daemon (`fastfaced`), hardened systemd unit, automatic SSH/remote bypass (`PAM_IGNORE`), parallel `fprintd-verify` racing on `sudo`/`polkit-1`, TPM 2.0 sealing (`systemd-creds`) for templates and optional KWallet `PAM_AUTHTOK` unsealing.
@@ -36,7 +37,7 @@ Sub-500 ms, continuous-video, dual-camera (850 nm IR + RGB) face authentication 
 | Dark IR-only luma threshold | `20.0` | RGB Y-plane below `20` falls back to IR-only + temporal PAD |
 | Stereo sync tolerance | `5.0 ms` | Measured steady-state jitter is `0.4–0.6 ms` |
 | Scan timeout (`sudo`/`polkit-1`) | `30 s` | `Esc` cancels immediately to password; Enter wait is indefinite |
-| Scan timeout (`kde`/`plasmalogin`) | `4 s` | Hands-free; KDE's own `kde-fingerprint` runs in parallel |
+| Scan timeout (`kde-face`/`plasmalogin`) | `4 s` | Hands-free; Plasma 6.8+ `kde-face` (`no_hud`) unlocks straight to desktop while stock `kde` (password) and `kde-fingerprint` run in parallel |
 | Cooldown | `1 s` after `3` consecutive fails | Per-user rate limiting |
 | SSH / remote bypass | **ON** | Returns `PAM_IGNORE` if `PAM_RHOST`/`SSH_*` is set |
 | TPM 2.0 sealing | Optional (`--tpm-seal`) | Uses `systemd-creds` with `/dev/tpmrm0` |
@@ -83,7 +84,7 @@ cp build/hud/fastface-hud build/fastface-hud
 1. **Verify camera discovery:** `./build/fastface discover` (resolves stable `/dev/v4l/by-path/*-video-index0` IR + RGB pair).
 2. **One-shot setup (enroll + parallax calibration):** `./build/fastface setup --seconds 10` (look Center → Up → Right → Down → Left → Far → Near; captures 6 settled IR + up to 6 RGB templates and fits `calibration.bin`, both mode `0600`). *(Or run `enroll` and `calibrate` separately.)*
 3. **Verify standalone:** `./build/fastface verify` (confirm sub-500 ms match in lit and dark rooms).
-4. **Install daemon, HUD, and PAM configs:** `sudo ./deploy/install.sh` (automatically backs up `/etc/pam.d/{sudo,polkit-1,kde,plasmalogin}` once under `/var/lib/fastface/pam-backup-*` and relabels SELinux contexts), then enable the user HUD:
+4. **Install daemon, HUD, and PAM configs:** `sudo ./deploy/install.sh` (automatically backs up `/etc/pam.d/{sudo,polkit-1,kde,kde-face,plasmalogin}` and `/etc/xdg/kscreenlockerrc` once under `/var/lib/fastface/pam-backup-*`, configures `/etc/pam.d/kde-face` + `[Authenticators] Face=true` while keeping `/etc/pam.d/kde` stock, and relabels SELinux contexts), then enable the user HUD:
    ```sh
    systemctl --user daemon-reload
    systemctl --user enable --now fastface-hud.service

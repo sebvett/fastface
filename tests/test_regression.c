@@ -464,6 +464,106 @@ static void test_liveness_and_calibration(uint8_t *ir_buf, uint8_t *rgb_buf) {
                  ff_spoof_reason_str(match_res.reason), match_res.ready_early_exit);
         record_result(ok ? "PASS" : "FAIL", "parallax_cal_roundtrip_and_check", detail);
     }
+
+    /* 9. Bright-room compressed IR genuine face (AE compresses ir_mean ~40, ir_lap ~3.0) */
+    {
+        struct ff_liveness_ctx ctx;
+        struct ff_liveness_result res;
+        memset(&ctx, 0, sizeof(ctx));
+        memset(&res, 0, sizeof(res));
+        ff_liveness_reset(&ctx);
+        int ready_at = -1;
+        for (int i = 0; i < 6; i++) {
+            struct ff_face_det ir_det = make_ir_det((float)i * 2.5f, (float)i * 1.0f,
+                                                    (float)i * 1.2f, (float)i * 1.0f);
+            struct ff_face_det rgb_det = make_rgb_det_for_offset(&ir_det, 0.0f, 0.0f, 1.0f);
+            /* Synthesize bright-room AE-compressed IR face matching real telemetry
+             * (ir_mean ~42, ir_std ~9.8, ir_lap ~2.95). */
+            memset(ir_buf, 12, (size_t)IR_W * IR_H);
+            int bx0 = (int)floorf(ir_det.x), by0 = (int)floorf(ir_det.y);
+            int bx1 = (int)ceilf(ir_det.x + ir_det.w), by1 = (int)ceilf(ir_det.y + ir_det.h);
+            for (int y = by0; y < by1 && y < (int)IR_H; y++) {
+                float v = ((float)y - ir_det.y) / ir_det.h;
+                for (int x = bx0; x < bx1 && x < (int)IR_W; x++) {
+                    float u = ((float)x - ir_det.x) / ir_det.w;
+                    float r = hypotf(u - 0.5f, v - 0.48f);
+                    float val = 38.0f + 34.0f * (1.0f - 2.2f * r) + (float)i * 0.4f
+                              + 1.9f * sinf((float)x * 1.35f + (float)i * 0.4f) * cosf((float)y * 1.25f);
+                    if (val < 12.0f) val = 12.0f;
+                    if (val > 80.0f) val = 80.0f;
+                    if (x >= 0 && y >= 0) ir_buf[(size_t)y * IR_W + (size_t)x] = clamp_u8_f(val);
+                }
+            }
+            fill_realistic_yuyv(rgb_buf, &rgb_det, (float)i * 0.4f);
+            ff_liveness_update(&ctx, (double)i * 33.3, ir_buf, IR_W, IR_H, IR_W, &ir_det,
+                               1, rgb_buf, RGB_W, RGB_H, RGB_W * 2u, &rgb_det, &res);
+            if (res.ready_early_exit && ready_at < 0) {
+                ready_at = i + 1;
+            }
+        }
+        int ok = (ready_at >= 1 && ready_at <= 6 && res.reason == FF_SPOOF_NONE);
+        snprintf(detail, sizeof(detail), "ir_mean=%.1f ir_std=%.1f ir_lap=%.2f ready_frame=%d score=%.3f reason=%s",
+                 res.ir_mean, res.ir_contrast, res.ir_texture, ready_at, res.live_score,
+                 ff_spoof_reason_str(res.reason));
+        record_result(ok ? "PASS" : "FAIL", "liveness_bright_room_compressed_ir", detail);
+    }
+
+    /* 10. Window IR glare overcome by calibrated stereo parallax (vs rejected without calibration) */
+    {
+        struct ff_parallax_cal cal;
+        memset(&cal, 0, sizeof(cal));
+        cal.magic = FF_CAL_MAGIC;
+        cal.version = FF_CAL_VERSION;
+        cal.ax = 0.0f;
+        cal.bx = 0.0f;
+        cal.ay = 0.0f;
+        cal.by = 0.0f;
+        cal.scale_ratio = 1.0f;
+        cal.tol_x = 0.05f;
+        cal.tol_y = 0.05f;
+        cal.tol_scale = 0.20f;
+        cal.samples = 20u;
+
+        struct ff_liveness_ctx cal_ctx, dark_ctx;
+        struct ff_liveness_result cal_res, dark_res;
+        memset(&cal_ctx, 0, sizeof(cal_ctx));
+        memset(&dark_ctx, 0, sizeof(dark_ctx));
+        memset(&cal_res, 0, sizeof(cal_res));
+        memset(&dark_res, 0, sizeof(dark_res));
+        ff_liveness_reset(&cal_ctx);
+        ff_liveness_set_calibration(&cal_ctx, &cal);
+        ff_liveness_reset(&dark_ctx);
+
+        int cal_ready = -1;
+        for (int i = 0; i < 6; i++) {
+            struct ff_face_det ir_det = make_ir_det((float)i * 2.5f, (float)i * 1.0f,
+                                                    (float)i * 1.2f, (float)i * 1.0f);
+            struct ff_face_det rgb_det = make_rgb_det_for_offset(&ir_det, 0.0f, 0.0f, 1.0f);
+            fill_realistic_ir(ir_buf, &ir_det, (float)i * 0.8f, (float)i * 0.4f, 0);
+            /* Blow out ~32% of one cheek (window sunlight IR glare). */
+            int gx0 = (int)ir_det.x;
+            int gx1 = (int)(ir_det.x + ir_det.w * 0.34f);
+            int gy0 = (int)ir_det.y;
+            int gy1 = (int)(ir_det.y + ir_det.h);
+            for (int y = gy0; y < gy1 && y < (int)IR_H; y++) {
+                for (int x = gx0; x < gx1 && x < (int)IR_W; x++) {
+                    if (x >= 0 && y >= 0) ir_buf[(size_t)y * IR_W + (size_t)x] = 255u;
+                }
+            }
+            fill_realistic_yuyv(rgb_buf, &rgb_det, (float)i * 0.4f);
+            ff_liveness_update(&cal_ctx, (double)i * 33.3, ir_buf, IR_W, IR_H, IR_W, &ir_det,
+                               1, rgb_buf, RGB_W, RGB_H, RGB_W * 2u, &rgb_det, &cal_res);
+            if (cal_res.ready_early_exit && cal_ready < 0) cal_ready = i + 1;
+            ff_liveness_update(&dark_ctx, (double)i * 33.3, ir_buf, IR_W, IR_H, IR_W, &ir_det,
+                               0, NULL, 0, 0, 0, NULL, &dark_res);
+        }
+        int ok = (cal_ready >= 1 && cal_ready <= 6 && cal_res.reason == FF_SPOOF_NONE &&
+                  dark_res.ready_early_exit == 0 && dark_res.reason == FF_SPOOF_FLAT_TEXTURE);
+        snprintf(detail, sizeof(detail), "glare=%.2f cal_ready=%d(%.3f) dark=%s(ready=%d)",
+                 cal_res.ir_glare, cal_ready, cal_res.live_score,
+                 ff_spoof_reason_str(dark_res.reason), dark_res.ready_early_exit);
+        record_result(ok ? "PASS" : "FAIL", "liveness_window_glare_cal_vs_dark", detail);
+    }
 }
 
 static void fill_synth_emb(float out[FF_EMB_DIM], int seed) {

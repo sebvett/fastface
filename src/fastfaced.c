@@ -40,7 +40,13 @@
 #define FF_COOLDOWN_FAILS       3u
 #define FF_COOLDOWN_MS          1000.0
 #define FF_COOLDOWN_SLOTS       16
-#define FF_CONFIG_FLAGS_MASK    (FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS)
+#define FF_CONFIG_FLAGS_MASK    (FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS | \
+                                 FF_FLAG_LOCK_ON_SPOOF | FF_FLAG_LOCK_ON_IMPOSTOR)
+#define FF_IMPOSTOR_LOCK_SIM    0.25f
+#define FF_LOCK_WARMUP_MS       500.0
+#define FF_LOCK_SPOOF_FRAMES    10u
+#define FF_LOCK_IMPOSTOR_FRAMES 15u
+#define FF_LOCK_IMPOSTOR_FAILS  2u
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -297,8 +303,8 @@ static struct ff_cooldown_entry *get_cooldown_entry(struct ff_daemon *d, const c
     return &d->cooldown[oldest];
 }
 
-static void record_verify_result(struct ff_daemon *d, const char *user,
-                                 enum ff_resp_status status, double now_ms) {
+static uint32_t record_verify_result(struct ff_daemon *d, const char *user,
+                                     enum ff_resp_status status, double now_ms) {
     struct ff_cooldown_entry *e = get_cooldown_entry(d, user, now_ms);
     if (status == FF_RESP_OK) {
         e->consec_fails = 0;
@@ -310,6 +316,7 @@ static void record_verify_result(struct ff_daemon *d, const char *user,
             e->cooldown_until_ms = now_ms + FF_COOLDOWN_MS;
         }
     }
+    return e->consec_fails;
 }
 
 static void init_response(const struct ff_daemon *d, struct ff_response *resp) {
@@ -472,7 +479,12 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     float best_live = 0.0f;
     int blink_seen = 0;
     uint32_t last_used_ir_only = 0;
+    uint32_t consec_hi_spoof = 0;
+    uint32_t consec_impostor = 0;
     enum ff_spoof_reason last_reason = FF_SPOOF_INSUFFICIENT_DATA;
+    struct ff_liveness_result last_lr;
+    memset(&last_lr, 0, sizeof(last_lr));
+    uint32_t reason_counts[8] = {0};
 
     struct ff_face_det ir_dets[FF_MAX_DETS];
     struct ff_face_det rgb_dets[FF_MAX_DETS];
@@ -527,7 +539,18 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         if (lr.live_score > best_live) best_live = lr.live_score;
         if (lr.blink_seen) blink_seen = 1;
         last_reason = lr.reason;
+        last_lr = lr;
+        if ((unsigned)lr.reason < 8u) reason_counts[(unsigned)lr.reason]++;
         last_used_ir_only = use_rgb ? 0u : 1u;
+
+        /* Track sustained high-confidence spoof signals after warm-up (alpha). */
+        if ((now - t_start) >= FF_LOCK_WARMUP_MS &&
+            (lr.reason == FF_SPOOF_SCREEN_ABSORB_IR ||
+             lr.reason == FF_SPOOF_CROSS_SPEC_MISMATCH)) {
+            consec_hi_spoof++;
+        } else {
+            consec_hi_spoof = 0;
+        }
 
         if (dry_run) {
             resp->status = FF_RESP_OK;
@@ -553,6 +576,13 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
         float thresh = use_rgb ? d->cfg.sim_thresh : d->cfg.sim_thresh_ir;
         last_thresh = thresh;
+
+        /* Track sustained unknown face strictly inside dead-zone (< 0.25). */
+        if (sim >= -0.99f && sim < FF_IMPOSTOR_LOCK_SIM) {
+            consec_impostor++;
+        } else {
+            consec_impostor = 0;
+        }
 
         if (sim > top1_sim) {
             top2_sim = top1_sim;
@@ -608,13 +638,40 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         }
     }
 
+    uint32_t consec_fails = 0;
     if (!dry_run && !cancelled && !g_stop && req->user[0] != '\0') {
-        record_verify_result(d, req->user, (enum ff_resp_status)resp->status, ff_now_ms());
+        consec_fails = record_verify_result(d, req->user, (enum ff_resp_status)resp->status, ff_now_ms());
+    }
+    if (!dry_run && !cancelled && !g_stop && !matched) {
+        if ((d->config_flags & FF_FLAG_LOCK_ON_SPOOF) &&
+            resp->status == FF_RESP_SPOOF &&
+            consec_hi_spoof >= FF_LOCK_SPOOF_FRAMES) {
+            resp->flags |= FF_RESP_FLAG_LOCK_SESSION;
+            log_msg("lock_on_spoof triggered for user=%s (hi_spoof_frames=%u reason=%s)",
+                    req->user[0] ? req->user : "-", consec_hi_spoof, resp->message);
+        } else if ((d->config_flags & FF_FLAG_LOCK_ON_IMPOSTOR) &&
+                   resp->status == FF_RESP_NO_MATCH &&
+                   consec_impostor >= FF_LOCK_IMPOSTOR_FRAMES &&
+                   consec_fails >= FF_LOCK_IMPOSTOR_FAILS) {
+            resp->flags |= FF_RESP_FLAG_LOCK_SESSION;
+            log_msg("lock_on_impostor triggered for user=%s (frames=%u fails=%u sim=%.3f)",
+                    req->user[0] ? req->user : "-", consec_impostor, consec_fails, resp->identity_score);
+        }
     }
     log_msg("verify user=%s status=%u (%s) latency=%ums frames=%u sim=%.3f live=%.3f blink=%u ir_only=%u",
             req->user[0] ? req->user : "-", resp->status, resp->message,
             resp->latency_ms, resp->frames_used, resp->identity_score,
             resp->live_score, resp->blink_seen, resp->used_ir_only);
+    if (saw_face && (resp->status != FF_RESP_OK || resp->frames_used > 10u || resp->latency_ms > 1500u)) {
+        log_msg("verify diag user=%s last_reason=%s ir_mean=%.1f ir_std=%.1f ir_lap=%.2f glare=%.2f spec=%.2f xspec=%.2f "
+                "counts[none=%u low_ctr=%u scr=%u flat=%u frz=%u xmis=%u]",
+                req->user[0] ? req->user : "-", ff_spoof_reason_str(last_reason),
+                last_lr.ir_mean, last_lr.ir_contrast, last_lr.ir_texture,
+                last_lr.ir_glare, last_lr.ir_spec_peak, last_lr.cross_spec,
+                reason_counts[FF_SPOOF_NONE], reason_counts[FF_SPOOF_LOW_IR_CONTRAST],
+                reason_counts[FF_SPOOF_SCREEN_ABSORB_IR], reason_counts[FF_SPOOF_FLAT_TEXTURE],
+                reason_counts[FF_SPOOF_STATIC_FROZEN], reason_counts[FF_SPOOF_CROSS_SPEC_MISMATCH]);
+    }
 
     free(crop_bgr);
     free(fp);

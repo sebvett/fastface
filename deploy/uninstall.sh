@@ -18,8 +18,30 @@ if [[ -n "$LATEST_BACKUP" && -d "$LATEST_BACKUP" ]]; then
             echo "  -> restored /etc/pam.d/$f"
         fi
     done
+    if [[ -f "$LATEST_BACKUP/kde-face" ]]; then
+        cp -a "$LATEST_BACKUP/kde-face" /etc/pam.d/kde-face
+        echo "  -> restored /etc/pam.d/kde-face"
+    elif [[ -f /etc/pam.d/kde-face ]] && grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
+        rm -f /etc/pam.d/kde-face
+        echo "  -> removed /etc/pam.d/kde-face"
+    fi
+    if [[ -f "$LATEST_BACKUP/kscreenlockerrc" ]]; then
+        cp -a "$LATEST_BACKUP/kscreenlockerrc" /etc/xdg/kscreenlockerrc
+        echo "  -> restored /etc/xdg/kscreenlockerrc"
+    elif [[ -f /etc/xdg/kscreenlockerrc ]] && grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
+        rm -f /etc/xdg/kscreenlockerrc
+        echo "  -> removed /etc/xdg/kscreenlockerrc"
+    fi
 else
     echo "[2/3] No PAM backup found in /var/lib/fastface/pam-backup-*" >&2
+    if [[ -f /etc/pam.d/kde-face ]] && grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
+        rm -f /etc/pam.d/kde-face
+        echo "  -> removed /etc/pam.d/kde-face"
+    fi
+    if [[ -f /etc/xdg/kscreenlockerrc ]] && grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
+        rm -f /etc/xdg/kscreenlockerrc
+        echo "  -> removed /etc/xdg/kscreenlockerrc"
+    fi
 fi
 
 echo "[3/3] Re-enabling irlume units..."
@@ -29,6 +51,12 @@ done
 
 if command -v restorecon >/dev/null 2>&1; then
     restorecon -Rv /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/plasmalogin >/dev/null 2>&1 || true
+    if [[ -f /etc/pam.d/kde-face ]]; then
+        restorecon -v /etc/pam.d/kde-face >/dev/null 2>&1 || true
+    fi
+    if [[ -f /etc/xdg/kscreenlockerrc ]]; then
+        restorecon -v /etc/xdg/kscreenlockerrc >/dev/null 2>&1 || true
+    fi
 fi
 
 echo "Rollback complete."
