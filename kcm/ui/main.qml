@@ -375,10 +375,9 @@ Kirigami.ScrollablePage {
             /* Verification steps nested directly under sudo */
             ColumnLayout {
                 Layout.fillWidth: true
+                Layout.bottomMargin: Kirigami.Units.smallSpacing
                 visible: kcm.sudoEnabled
                 spacing: 0
-
-                FormCard.FormDelegateSeparator { above: sudoSwitch; below: faceCheck }
 
                 FormCard.FormCheckDelegate {
                     id: faceCheck
