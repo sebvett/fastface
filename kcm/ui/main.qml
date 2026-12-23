@@ -337,8 +337,9 @@ Kirigami.ScrollablePage {
                 checked: kcm.lockEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
                 onToggled: {
-                    kcm.setTargetEnabled("lock", checked);
+                    const want = !kcm.lockEnabled;
                     checked = Qt.binding(() => kcm.lockEnabled);
+                    kcm.setTargetEnabled("lock", want);
                 }
             }
 
@@ -350,8 +351,9 @@ Kirigami.ScrollablePage {
                 checked: kcm.loginEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
                 onToggled: {
-                    kcm.setTargetEnabled("login", checked);
+                    const want = !kcm.loginEnabled;
                     checked = Qt.binding(() => kcm.loginEnabled);
+                    kcm.setTargetEnabled("login", want);
                 }
             }
 
@@ -364,8 +366,9 @@ Kirigami.ScrollablePage {
                 checked: kcm.sudoEnabled
                 enabled: !kcm.calibrating && !kcm.pamBusy
                 onToggled: {
-                    kcm.setTargetEnabled("sudo", checked);
+                    const want = !kcm.sudoEnabled;
                     checked = Qt.binding(() => kcm.sudoEnabled);
+                    kcm.setTargetEnabled("sudo", want);
                 }
             }
 
@@ -401,6 +404,16 @@ Kirigami.ScrollablePage {
                     onToggled: factorsDraft.hand = checked
                 }
 
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Kirigami.Units.gridUnit + Kirigami.Units.largeSpacing
+                    Layout.rightMargin: Kirigami.Units.largeSpacing
+                    Layout.bottomMargin: Kirigami.Units.smallSpacing
+                    visible: factorsDraft.face && !factorsDraft.hand && !factorsDraft.finger && !factorsDraft.enter
+                    type: Kirigami.MessageType.Warning
+                    text: i18n("Face alone can approve prompts without intent.")
+                }
+
                 FormCard.FormCheckDelegate {
                     id: fingerCheck
                     Layout.leftMargin: Kirigami.Units.gridUnit
@@ -414,10 +427,19 @@ Kirigami.ScrollablePage {
                     id: enterCheck
                     Layout.leftMargin: Kirigami.Units.gridUnit
                     text: i18n("Enter key")
-                    description: i18n("Can be sent by local apps")
                     checked: factorsDraft.enter
                     enabled: !kcm.calibrating && !kcm.pamBusy
                     onToggled: factorsDraft.enter = checked
+                }
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Kirigami.Units.gridUnit + Kirigami.Units.largeSpacing
+                    Layout.rightMargin: Kirigami.Units.largeSpacing
+                    Layout.bottomMargin: Kirigami.Units.smallSpacing
+                    visible: factorsDraft.enter
+                    type: Kirigami.MessageType.Warning
+                    text: i18n("Enter key can be sent by local apps.")
                 }
 
                 Kirigami.InlineMessage {
