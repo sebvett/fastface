@@ -195,12 +195,35 @@ private:
     static bool pamFileUsesFastface(const QString &path);
     void readPamState();
     void runPamCtl(const QStringList &args, const QString &okMessage);
+    void startHudSession(const QString &factors, uint32_t timeoutMs);
+    void sendHudLine(const QString &line);
+    void closeHudSession(const QString &doneLine);
+    void startFingerVerify();
+    void stopFingerVerify();
+    void maybeFinishTest();
+    void finishTest(bool ok, const QString &hudReason = QString(),
+                    const QString &message = QString(), int statusCode = -1);
     QProcess *m_calProc = nullptr;
     QPointer<QProcess> m_helperProc;
+    QPointer<QProcess> m_fprintProc;
     QByteArray m_calBuf;
+
+    bool m_daemonPending = false;
+    bool m_testActive = false;
+    bool m_testNeedFace = false;
+    bool m_testNeedHand = false;
+    bool m_testNeedFinger = false;
+    bool m_testNeedEnter = false;
+    bool m_testFaceOk = false;
+    bool m_testHandOk = false;
+    bool m_testFingerOk = false;
+    bool m_testEnterOk = false;
+    bool m_testFaceSent = false;
 
     QLocalSocket *m_socket = nullptr;
     QPointer<QLocalSocket> m_cancelSocket;
+    QPointer<QLocalSocket> m_hudSocket;
+    QByteArray m_hudBuf;
     QTimer *m_timeoutTimer = nullptr;
     QByteArray m_readBuf;
     struct ff_request m_pendingReq{};

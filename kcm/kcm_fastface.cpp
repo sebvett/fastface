@@ -53,6 +53,10 @@ FastfaceKcm::FastfaceKcm(QObject *parent, const KPluginMetaData &metaData)
 FastfaceKcm::~FastfaceKcm()
 {
     m_timeoutTimer->stop();
+    m_daemonPending = false;
+    m_testActive = false;
+    stopFingerVerify();
+    closeHudSession(QStringLiteral("DONE fail cancel"));
     if (m_socket->state() != QLocalSocket::UnconnectedState) {
         m_socket->abort();
     }
@@ -444,9 +448,272 @@ void FastfaceKcm::enroll()
     runPrivilegedHelper(FF_REQ_ENROLL);
 }
 
+void FastfaceKcm::startHudSession(const QString &factors, uint32_t timeoutMs)
+{
+    closeHudSession(QString());
+
+    const QString sockPath = QStringLiteral("/run/user/%1/fastface-hud.sock").arg(getuid());
+    auto *sock = new QLocalSocket(this);
+    m_hudSocket = sock;
+    m_hudBuf.clear();
+
+    connect(sock, &QLocalSocket::connected, sock, [this, sock, factors, timeoutMs]() {
+        if (!m_testActive || sock != m_hudSocket) {
+            return;
+        }
+        sendHudLine(QStringLiteral("START test %1 0 %2").arg(factors).arg(timeoutMs));
+        sendHudLine(QStringLiteral("FROM systemsettings"));
+        sendHudLine(QStringLiteral("CMD Test authentication"));
+    });
+
+    connect(sock, &QLocalSocket::readyRead, sock, [this, sock]() {
+        if (!m_testActive || sock != m_hudSocket) {
+            return;
+        }
+        m_hudBuf.append(sock->readAll());
+        int nl = -1;
+        while ((nl = m_hudBuf.indexOf('\n')) >= 0) {
+            const QString line = QString::fromUtf8(m_hudBuf.left(nl)).trimmed();
+            m_hudBuf.remove(0, nl + 1);
+            if (line == QStringLiteral("CONFIRMED")) {
+                m_testEnterOk = true;
+                maybeFinishTest();
+                return;
+            } else if (line == QStringLiteral("CANCELLED")) {
+                finishTest(false, QStringLiteral("cancel"),
+                           i18n("Operation cancelled."),
+                           static_cast<int>(FF_RESP_CANCELLED));
+                return;
+            }
+        }
+    });
+
+    connect(sock, &QLocalSocket::errorOccurred, sock, [this, sock](QLocalSocket::LocalSocketError) {
+        if (m_testActive && sock == m_hudSocket && m_testNeedEnter && !m_testEnterOk) {
+            finishTest(false, QString(),
+                       i18n("fastface-hud is not running (needed for Enter step)."),
+                       static_cast<int>(FF_RESP_ERROR));
+        }
+    });
+
+    sock->connectToServer(sockPath, QIODevice::ReadWrite);
+}
+
+void FastfaceKcm::sendHudLine(const QString &line)
+{
+    if (!m_hudSocket || m_hudSocket->state() != QLocalSocket::ConnectedState) {
+        return;
+    }
+    const QByteArray payload = line.toUtf8() + '\n';
+    m_hudSocket->write(payload);
+    m_hudSocket->flush();
+}
+
+void FastfaceKcm::closeHudSession(const QString &doneLine)
+{
+    if (!m_hudSocket) {
+        return;
+    }
+    QLocalSocket *sock = m_hudSocket.data();
+    m_hudSocket = nullptr;
+    if (!doneLine.isEmpty() && sock->state() == QLocalSocket::ConnectedState) {
+        const QByteArray payload = doneLine.toUtf8() + '\n';
+        sock->write(payload);
+        sock->flush();
+        sock->disconnectFromServer();
+    } else {
+        sock->abort();
+    }
+    sock->deleteLater();
+}
+
+void FastfaceKcm::startFingerVerify()
+{
+    stopFingerVerify();
+    auto *proc = new QProcess(this);
+    m_fprintProc = proc;
+    connect(proc, &QProcess::readyReadStandardOutput, proc, [this, proc]() {
+        const QString out = QString::fromUtf8(proc->readAllStandardOutput());
+        if (m_testActive && out.contains(QStringLiteral("verify-match"))) {
+            m_testFingerOk = true;
+            sendHudLine(QStringLiteral("STEP finger"));
+            maybeFinishTest();
+        }
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc](int exitCode, QProcess::ExitStatus status) {
+        if (proc != m_fprintProc) {
+            proc->deleteLater();
+            return;
+        }
+        m_fprintProc = nullptr;
+        proc->deleteLater();
+        if (!m_testActive || m_testFingerOk) {
+            return;
+        }
+        if (status == QProcess::NormalExit && exitCode == 0) {
+            m_testFingerOk = true;
+            sendHudLine(QStringLiteral("STEP finger"));
+            maybeFinishTest();
+        } else {
+            sendHudLine(QStringLiteral("LOST finger"));
+            finishTest(false, QStringLiteral("nofinger"),
+                       i18n("Fingerprint verification failed."),
+                       static_cast<int>(FF_RESP_NO_MATCH));
+        }
+    });
+    proc->start(QStringLiteral("fprintd-verify"), { m_currentUser });
+}
+
+void FastfaceKcm::stopFingerVerify()
+{
+    if (!m_fprintProc) {
+        return;
+    }
+    QProcess *proc = m_fprintProc.data();
+    m_fprintProc = nullptr;
+    if (proc->state() != QProcess::NotRunning) {
+        proc->terminate();
+        if (!proc->waitForFinished(300)) {
+            proc->kill();
+        }
+    }
+    proc->deleteLater();
+}
+
+void FastfaceKcm::maybeFinishTest()
+{
+    if (!m_testActive) {
+        return;
+    }
+    const bool faceDone = !m_testNeedFace || m_testFaceOk;
+    const bool handDone = !m_testNeedHand || m_testHandOk;
+    const bool fingerDone = !m_testNeedFinger || m_testFingerOk;
+    const bool enterDone = !m_testNeedEnter || m_testEnterOk;
+    if (faceDone && handDone && fingerDone && enterDone) {
+        finishTest(true);
+    }
+}
+
+void FastfaceKcm::finishTest(bool ok, const QString &hudReason, const QString &message, int statusCode)
+{
+    const bool wasDaemonPending = m_daemonPending;
+    m_testActive = false;
+    m_daemonPending = false;
+    m_timeoutTimer->stop();
+    stopFingerVerify();
+
+    if (ok) {
+        closeHudSession(QStringLiteral("DONE ok"));
+    } else {
+        const QString reason = hudReason.isEmpty() ? QStringLiteral("fail") : hudReason;
+        closeHudSession(QStringLiteral("DONE fail %1").arg(reason));
+        if (wasDaemonPending && m_socket->state() == QLocalSocket::ConnectedState) {
+            auto *cancelSock = new QLocalSocket(this);
+            connect(cancelSock, &QLocalSocket::connected, cancelSock, [this, cancelSock]() {
+                struct ff_request req{};
+                req.magic = FF_PROTO_MAGIC;
+                req.version = FF_PROTO_VERSION;
+                req.type = static_cast<uint16_t>(FF_REQ_CANCEL);
+                const QByteArray userBytes = m_currentUser.toUtf8();
+                const std::size_t copyLen = static_cast<std::size_t>(
+                    std::min<qsizetype>(userBytes.size(), FF_USER_MAX - 1));
+                if (copyLen > 0) {
+                    std::memcpy(req.user, userBytes.constData(), copyLen);
+                }
+                cancelSock->write(reinterpret_cast<const char *>(&req), static_cast<qint64>(sizeof(req)));
+                cancelSock->flush();
+                cancelSock->disconnectFromServer();
+            });
+            connect(cancelSock, &QLocalSocket::disconnected, cancelSock, &QObject::deleteLater);
+            connect(cancelSock, &QLocalSocket::errorOccurred, cancelSock, [cancelSock](QLocalSocket::LocalSocketError) {
+                cancelSock->deleteLater();
+            });
+            cancelSock->connectToServer(m_socketPath, QIODevice::ReadWrite);
+        }
+    }
+
+    if (!message.isEmpty()) {
+        m_lastMessage = message;
+    }
+    if (statusCode >= 0) {
+        m_lastStatus = statusCode;
+    }
+    if (ok && m_lastMessage.isEmpty()) {
+        m_lastMessage = i18n("Authentication succeeded.");
+        m_lastStatus = static_cast<int>(FF_RESP_OK);
+    }
+
+    setBusy(false);
+    if (m_socket->state() != QLocalSocket::UnconnectedState) {
+        m_socket->abort();
+    }
+    Q_EMIT resultChanged();
+}
+
 void FastfaceKcm::testVerify()
 {
-    sendRequest(FF_REQ_VERIFY, m_activeFlags | FF_FLAG_DRY_RUN, kDefaultVerifyTimeoutMs, kVerifySocketTimeoutMs);
+    if (m_busy) {
+        return;
+    }
+
+    const QString activeFactors = m_factors.isEmpty() ? QStringLiteral("face,enter") : m_factors;
+    const QStringList list = activeFactors.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    m_testNeedFace = list.contains(QStringLiteral("face")) || list.contains(QStringLiteral("hand"));
+    m_testNeedHand = list.contains(QStringLiteral("hand"));
+    m_testNeedFinger = list.contains(QStringLiteral("finger"));
+    m_testNeedEnter = list.contains(QStringLiteral("enter"));
+    m_testFaceOk = false;
+    m_testHandOk = false;
+    m_testFingerOk = false;
+    m_testEnterOk = false;
+    m_testFaceSent = false;
+    m_testActive = true;
+
+    constexpr uint32_t kFullTestTimeoutMs = 15000;
+    constexpr int kFullTestSocketTimeoutMs = 20000;
+
+    setBusy(true);
+    startHudSession(activeFactors, kFullTestTimeoutMs);
+
+    if (m_testNeedFinger) {
+        startFingerVerify();
+    }
+
+    if (m_testNeedFace) {
+        uint32_t flags = m_activeFlags;
+        if (m_testNeedHand) {
+            flags |= FF_FLAG_GESTURE_CONFIRM;
+        } else {
+            flags &= ~FF_FLAG_GESTURE_CONFIRM;
+        }
+        std::memset(&m_pendingReq, 0, sizeof(m_pendingReq));
+        m_pendingReq.magic = FF_PROTO_MAGIC;
+        m_pendingReq.version = FF_PROTO_VERSION;
+        m_pendingReq.type = static_cast<uint16_t>(FF_REQ_VERIFY);
+        m_pendingReq.flags = flags;
+        m_pendingReq.timeout_ms = kFullTestTimeoutMs;
+
+        const QByteArray userBytes = m_currentUser.toUtf8();
+        const std::size_t copyLen = static_cast<std::size_t>(
+            std::min<qsizetype>(userBytes.size(), FF_USER_MAX - 1));
+        if (copyLen > 0) {
+            std::memcpy(m_pendingReq.user, userBytes.constData(), copyLen);
+        }
+
+        m_pendingType = FF_REQ_VERIFY;
+        m_readBuf.clear();
+        m_daemonPending = true;
+        if (m_socket->state() != QLocalSocket::UnconnectedState) {
+            m_socket->abort();
+        }
+        m_timeoutTimer->start(kFullTestSocketTimeoutMs);
+        m_socket->connectToServer(m_socketPath, QIODevice::ReadWrite);
+    } else {
+        m_hasResult = false;
+        m_lastMessage.clear();
+        m_lastStatus = -1;
+    }
 }
 
 void FastfaceKcm::deleteTemplates()
@@ -523,6 +790,12 @@ void FastfaceKcm::cancelOperation()
         m_helperProc->closeWriteChannel();
         return;
     }
+    if (m_testActive) {
+        finishTest(false, QStringLiteral("cancel"),
+                   i18n("Operation cancelled."),
+                   static_cast<int>(FF_RESP_CANCELLED));
+        return;
+    }
     if (!m_busy || m_cancelSocket) {
         return;
     }
@@ -597,6 +870,7 @@ void FastfaceKcm::sendRequest(enum ff_req_type type, uint32_t flags, uint32_t ti
 
     m_pendingType = type;
     m_readBuf.clear();
+    m_daemonPending = true;
     setBusy(true);
 
     if (m_socket->state() != QLocalSocket::UnconnectedState) {
@@ -623,21 +897,57 @@ void FastfaceKcm::onSocketConnected()
 void FastfaceKcm::onSocketReadyRead()
 {
     m_readBuf.append(m_socket->readAll());
-    if (m_readBuf.size() < static_cast<qsizetype>(sizeof(struct ff_response))) {
+    while (m_readBuf.size() >= static_cast<qsizetype>(sizeof(struct ff_response))) {
+        struct ff_response resp{};
+        std::memcpy(&resp, m_readBuf.constData(), sizeof(resp));
+        m_readBuf.remove(0, static_cast<qsizetype>(sizeof(resp)));
+
+        if (m_testActive && resp.status == FF_RESP_PROGRESS) {
+            m_testFaceOk = true;
+            if (!m_testFaceSent) {
+                sendHudLine(QStringLiteral("STEP face"));
+                m_testFaceSent = true;
+            }
+            continue;
+        }
+
+        handleResponse(resp);
+
+        if (m_testActive) {
+            m_daemonPending = false;
+            m_timeoutTimer->stop();
+            if (m_socket->state() != QLocalSocket::UnconnectedState) {
+                m_socket->abort();
+            }
+            if (resp.status == FF_RESP_OK) {
+                m_testFaceOk = true;
+                if (!m_testFaceSent) {
+                    sendHudLine(QStringLiteral("STEP face"));
+                    m_testFaceSent = true;
+                }
+                if (m_testNeedHand) {
+                    m_testHandOk = true;
+                    sendHudLine(QStringLiteral("STEP hand"));
+                }
+                maybeFinishTest();
+            } else {
+                const QString reason = (resp.status == FF_RESP_SPOOF) ? QStringLiteral("spoof")
+                    : (resp.status == FF_RESP_TIMEOUT) ? QStringLiteral("timeout")
+                    : (resp.status == FF_RESP_CANCELLED) ? QStringLiteral("cancel")
+                    : QStringLiteral("fail");
+                finishTest(false, reason);
+            }
+            return;
+        }
+
+        finishRequest();
         return;
     }
-
-    struct ff_response resp{};
-    std::memcpy(&resp, m_readBuf.constData(), sizeof(resp));
-    m_readBuf.remove(0, static_cast<qsizetype>(sizeof(resp)));
-
-    handleResponse(resp);
-    finishRequest();
 }
 
 void FastfaceKcm::onSocketDisconnected()
 {
-    if (!m_busy) {
+    if (!m_daemonPending) {
         return;
     }
 
@@ -650,12 +960,16 @@ void FastfaceKcm::onSocketDisconnected()
         setConnected(false);
         setErrorMessage(i18n("Connection to fastfaced closed before a response was received."));
     }
-    finishRequest();
+    if (m_testActive) {
+        finishTest(false, QStringLiteral("fail"));
+    } else {
+        finishRequest();
+    }
 }
 
 void FastfaceKcm::onSocketError(QLocalSocket::LocalSocketError socketError)
 {
-    if (!m_busy) {
+    if (!m_daemonPending) {
         return;
     }
 
@@ -677,7 +991,11 @@ void FastfaceKcm::onSocketError(QLocalSocket::LocalSocketError socketError)
             std::memcpy(&resp, m_readBuf.constData(), sizeof(resp));
             m_readBuf.clear();
             handleResponse(resp);
-            finishRequest();
+            if (m_testActive) {
+                finishTest(resp.status == FF_RESP_OK, resp.status == FF_RESP_OK ? QString() : QStringLiteral("fail"));
+            } else {
+                finishRequest();
+            }
             return;
         }
         setErrorMessage(i18n("fastfaced closed the connection unexpectedly."));
@@ -686,17 +1004,25 @@ void FastfaceKcm::onSocketError(QLocalSocket::LocalSocketError socketError)
         setErrorMessage(i18n("Socket error communicating with fastfaced: %1", m_socket->errorString()));
         break;
     }
-    finishRequest();
+    if (m_testActive) {
+        finishTest(false, QStringLiteral("fail"));
+    } else {
+        finishRequest();
+    }
 }
 
 void FastfaceKcm::onRequestTimeout()
 {
-    if (!m_busy) {
+    if (!m_daemonPending) {
         return;
     }
     setErrorMessage(i18n("Timed out waiting for a response from fastfaced."),
                     static_cast<int>(FF_RESP_TIMEOUT));
-    finishRequest();
+    if (m_testActive) {
+        finishTest(false, QStringLiteral("timeout"));
+    } else {
+        finishRequest();
+    }
 }
 
 void FastfaceKcm::handleResponse(const struct ff_response &resp)
@@ -802,6 +1128,7 @@ void FastfaceKcm::handleResponse(const struct ff_response &resp)
 void FastfaceKcm::finishRequest()
 {
     m_timeoutTimer->stop();
+    m_daemonPending = false;
     /* Clear busy before abort() so re-entrant disconnected/errorOccurred
      * callbacks do not overwrite the already-recorded result or error. */
     setBusy(false);
