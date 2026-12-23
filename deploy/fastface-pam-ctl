@@ -7,6 +7,8 @@ BACKUP_ROOT="/var/lib/fastface"
 GESTURE_FLAG="/var/lib/fastface/gesture-confirm"   # legacy marker (= face,hand)
 # Root-owned choice of steps after the face for sudo/polkit (see `factors`).
 FACTORS_FILE="/var/lib/fastface/factors"
+# Root-owned: "enhanced" also requires a head turn. Read by fastfaced and pam_fastface.
+FACE_CHECK_FILE="/var/lib/fastface/face-check"
 PALM_MODEL="/var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx"
 
 if [[ -f /usr/lib64/security/pam_fastface.so ]]; then
@@ -45,9 +47,10 @@ ensure_backup() {
         BACKUP_DIR="$BACKUP_ROOT/pam-backup-$(date +%Y%m%d-%H%M%S)"
         install -d -m 0700 "$BACKUP_DIR"
         for f in sudo polkit-1 kde kde-face plasmalogin; do
-            [[ -f "/etc/pam.d/$f" ]] && cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"
+            if [[ -f "/etc/pam.d/$f" ]]; then cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"; fi
         done
-        [[ -f /etc/xdg/kscreenlockerrc ]] && cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"
+        # Not `[[ ]] && cp`: as the last command, a missing file would end the script (set -e).
+        if [[ -f /etc/xdg/kscreenlockerrc ]]; then cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"; fi
     else
         BACKUP_DIR="$existing"
         if [[ ! -f "$BACKUP_DIR/kde-face" && -f /etc/pam.d/kde-face ]] && ! grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
@@ -90,13 +93,28 @@ EOF
     fi
 }
 
-enable_lock() {
-    local pam_kde_face="$PAM_SO no_hud timeout=4000"
+# Greeters before kscreenlocker 6.8.4 segfault in a loop ("the screen locker is broken")
+# when the last-used method saved in a user's state is Face but Face is no longer
+# enabled. Forget it, acting as each user so root never writes through their paths.
+forget_face_unlock() {
+    local name uid gid home f
+    while IFS=: read -r name _ uid gid _ home _; do
+        [[ "$uid" =~ ^[0-9]+$ ]] && (( uid >= 1000 && uid < 65534 )) || continue
+        f="$home/.local/state/kscreenlockerrc"
+        setpriv --reuid "$uid" --regid "$gid" --init-groups \
+            grep -qs '^Authenticator=Face[[:space:]]*$' "$f" </dev/null || continue
+        setpriv --reuid "$uid" --regid "$gid" --init-groups \
+            sed -i --follow-symlinks '/^Authenticator=Face[[:space:]]*$/d' "$f" </dev/null \
+            || echo "WARNING: could not reset saved Face unlock method for $name ($f)" >&2
+    done < <({ getent passwd; getent passwd "${PKEXEC_UID:-${SUDO_UID:-0}}"; } | sort -u)
+}
 
+ensure_stock_kde() {
+    local backup_dir="$1"
     # Keep /etc/pam.d/kde as stock password auth (migrate off older fastface/irlume installs if needed).
     if grep -qE "pam_(fastface|irlume)\.so" /etc/pam.d/kde 2>/dev/null; then
-        if [[ -f "$BACKUP_DIR/kde" ]] && ! grep -qE "pam_(fastface|irlume)\.so" "$BACKUP_DIR/kde" 2>/dev/null; then
-            cp -a "$BACKUP_DIR/kde" /etc/pam.d/kde
+        if [[ -f "$backup_dir/kde" ]] && ! grep -qE "pam_(fastface|irlume)\.so" "$backup_dir/kde" 2>/dev/null; then
+            cp -a "$backup_dir/kde" /etc/pam.d/kde
         else
             cat > /etc/pam.d/kde <<EOF
 #%PAM-1.0
@@ -118,6 +136,12 @@ session    include      postlogin
 EOF
         fi
     fi
+}
+
+enable_lock() {
+    local pam_kde_face="$PAM_SO no_hud timeout=4000"
+
+    ensure_stock_kde "$BACKUP_DIR"
 
     cat > /etc/pam.d/kde-face <<EOF
 #%PAM-1.0
@@ -196,11 +220,24 @@ EOF
     fi
 }
 
+# Put a PAM file back as it was, or let the distribution's own in /usr/lib/pam.d apply again.
+# Whatever remains must not mention fastface: drop just that line, so password login stays.
+restore_pam() {
+    local backup_dir="$1" f="$2"
+    if [[ -f "$backup_dir/$f" ]]; then
+        cp -a "$backup_dir/$f" "/etc/pam.d/$f"
+    elif [[ -f "/usr/lib/pam.d/$f" ]] && grep -qs "pam_fastface\.so" "/etc/pam.d/$f"; then
+        rm -f "/etc/pam.d/$f"
+    fi
+    if grep -qs "pam_fastface\.so" "/etc/pam.d/$f"; then
+        sed -i '/pam_fastface\.so/d' "/etc/pam.d/$f"
+    fi
+}
+
 disable_sudo() {
     local backup_dir="$1"
-    for f in sudo polkit-1; do
-        [[ -f "$backup_dir/$f" ]] && cp -a "$backup_dir/$f" "/etc/pam.d/$f"
-    done
+    restore_pam "$backup_dir" sudo
+    restore_pam "$backup_dir" polkit-1
     if command -v restorecon >/dev/null 2>&1; then
         restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 2>/dev/null || true
     fi
@@ -208,7 +245,10 @@ disable_sudo() {
 
 disable_lock() {
     local backup_dir="$1"
-    [[ -f "$backup_dir/kde" ]] && cp -a "$backup_dir/kde" /etc/pam.d/kde
+    # Not a plain restore: the backup may predate fastface with irlume still wired in.
+    ensure_stock_kde "$backup_dir"
+    # Before Face is switched off, so a lock in between cannot hit the greeter crash.
+    forget_face_unlock
     if [[ -f "$backup_dir/kde-face" ]]; then
         cp -a "$backup_dir/kde-face" /etc/pam.d/kde-face
     elif [[ -f /etc/pam.d/kde-face ]] && grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
@@ -228,7 +268,7 @@ disable_lock() {
 
 disable_login() {
     local backup_dir="$1"
-    [[ -f "$backup_dir/plasmalogin" ]] && cp -a "$backup_dir/plasmalogin" /etc/pam.d/plasmalogin
+    restore_pam "$backup_dir" plasmalogin
     if command -v restorecon >/dev/null 2>&1; then
         restorecon /etc/pam.d/plasmalogin 2>/dev/null || true
     fi
@@ -353,6 +393,13 @@ disable)
         exit 1
     fi
     ;;
+forget-face)      # used by uninstall.sh
+    if [[ $EUID -ne 0 ]]; then
+        echo "Run as root: pkexec $0 forget-face" >&2
+        exit 1
+    fi
+    forget_face_unlock
+    ;;
 factors-status)
     current_factors
     ;;
@@ -381,6 +428,20 @@ factors)
     is_sudo_enabled && set_factors_opt "$F"
     echo "$F"
     ;;
+face-check)
+    if [[ $EUID -ne 0 ]]; then
+        echo "Run as root: pkexec $0 face-check <normal|enhanced>" >&2
+        exit 1
+    fi
+    case "${2:-}" in
+        normal|enhanced) ;;
+        *) echo "Usage: $0 face-check <normal|enhanced>" >&2; exit 2 ;;
+    esac
+    printf '%s\n' "$2" > "$FACE_CHECK_FILE.tmp"
+    chmod 0644 "$FACE_CHECK_FILE.tmp"
+    mv "$FACE_CHECK_FILE.tmp" "$FACE_CHECK_FILE"
+    echo "$2"
+    ;;
 gesture-status)   # legacy
     if [[ "$(current_factors)" == "face,hand" ]]; then echo "gesture"; else echo "enter"; fi
     ;;
@@ -391,7 +452,7 @@ gesture-off)      # legacy alias
     exec "$0" factors face,enter
     ;;
 *)
-    echo "Usage: $0 <status [lock|login|sudo]|enable [lock|login|sudo]|disable [lock|login|sudo]|factors-status|factors <list>>" >&2
+    echo "Usage: $0 <status [lock|login|sudo]|enable [lock|login|sudo]|disable [lock|login|sudo]|forget-face|factors-status|factors <list>|face-check <normal|enhanced>>" >&2
     exit 2
     ;;
 esac

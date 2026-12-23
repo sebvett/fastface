@@ -40,7 +40,7 @@ jobs:
           cp -a . "/tmp/fastface-${VERSION}/"
           rm -rf "/tmp/fastface-${VERSION}/.git" "/tmp/fastface-${VERSION}/public"
           tar -C /tmp -czf "$HOME/rpmbuild/SOURCES/fastface-${VERSION}.tar.gz" "fastface-${VERSION}"
-          rpmbuild -ba packaging/fastface.spec
+          rpmbuild -ba --define "build_number ${GITHUB_RUN_NUMBER}" packaging/fastface.spec
           mkdir -p public/rpm
           cp -v ~/rpmbuild/RPMS/x86_64/*.rpm public/rpm/
           createrepo_c public/rpm/
@@ -71,6 +71,8 @@ jobs:
           files: public/rpm/*.rpm
 
   deploy-pages:
+    # Tags may not deploy to the github-pages environment; the push to main already did.
+    if: github.ref == 'refs/heads/main'
     needs: build-rpm
     runs-on: ubuntu-latest
     environment:

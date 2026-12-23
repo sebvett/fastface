@@ -9,6 +9,10 @@ fi
 echo "[1/3] Stopping & disabling fastfaced.service..."
 systemctl disable --now fastfaced.service 2>/dev/null || true
 
+# Must precede removing the Face config: older KDE greeters crash on a stale saved method.
+"$(dirname "$0")/fastface-pam-ctl" forget-face \
+    || echo "WARNING: could not reset saved Face unlock method" >&2
+
 LATEST_BACKUP="$(ls -1dt /var/lib/fastface/pam-backup-* 2>/dev/null | head -n 1 || true)"
 if [[ -n "$LATEST_BACKUP" && -d "$LATEST_BACKUP" ]]; then
     echo "[2/3] Restoring PAM configs from $LATEST_BACKUP..."
@@ -16,6 +20,14 @@ if [[ -n "$LATEST_BACKUP" && -d "$LATEST_BACKUP" ]]; then
         if [[ -f "$LATEST_BACKUP/$f" ]]; then
             cp -a "$LATEST_BACKUP/$f" "/etc/pam.d/$f"
             echo "  -> restored /etc/pam.d/$f"
+        elif [[ -f "/usr/lib/pam.d/$f" ]] && grep -qs "pam_fastface\.so" "/etc/pam.d/$f"; then
+            rm -f "/etc/pam.d/$f"
+            echo "  -> removed /etc/pam.d/$f"
+        fi
+        # Never leave fastface behind, nor take password login away.
+        if grep -qs "pam_fastface\.so" "/etc/pam.d/$f"; then
+            sed -i '/pam_fastface\.so/d' "/etc/pam.d/$f"
+            echo "  -> removed fastface from /etc/pam.d/$f"
         fi
     done
     if [[ -f "$LATEST_BACKUP/kde-face" ]]; then

@@ -1,6 +1,7 @@
 Name:           fastface
-Version:        0.1.0
-Release:        1%{?dist}
+Version:        0.2.0
+# CI passes its run number, so every push to main is an update dnf will offer.
+Release:        1%{?build_number:.%{build_number}}%{?dist}
 Summary:        Sub-500 ms dual-camera (850 nm IR + RGB) face authentication for Linux
 License:        MIT
 URL:            https://github.com/sebvett/fastface
@@ -74,8 +75,6 @@ install -D -m 0755 build/fastface %{buildroot}%{_bindir}/fastface
 install -D -m 0755 build/fastfaced %{buildroot}%{_bindir}/fastfaced
 install -D -m 0755 deploy/fastface-fetch-models %{buildroot}%{_bindir}/fastface-fetch-models
 install -D -m 0755 deploy/fastface-pam-ctl %{buildroot}%{_libexecdir}/fastface-pam-ctl
-%{_libexecdir}/fastface-enroll-helper
-%{_sysusersdir}/fastface.conf
 install -D -m 0755 build/fastface-enroll-helper %{buildroot}%{_libexecdir}/fastface-enroll-helper
 install -D -m 0644 deploy/fastface.sysusers %{buildroot}%{_sysusersdir}/fastface.conf
 install -D -m 0755 build/pam_fastface.so %{buildroot}%{_libdir}/security/pam_fastface.so
@@ -84,8 +83,8 @@ install -D -m 0644 deploy/uk.sebvett.fastface.policy %{buildroot}%{_datadir}/pol
 # Runtime / state directories
 install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface
 install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface/models
-install -d -m 0700 %{buildroot}%{_sharedstatedir}/fastface/templates
-install -d -m 0700 %{buildroot}%{_sharedstatedir}/fastface/secrets
+install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface/devices
+# templates/ and secrets/ are created by systemd for the daemon's user (StateDirectory=).
 
 # Systemd system unit (rewrite /usr/local/bin -> /usr/bin)
 install -d -m 0755 %{buildroot}%{_unitdir}
@@ -102,6 +101,9 @@ chmod 0644 %{buildroot}%{_userunitdir}/fastface-hud.service
 
 # KDE Plasma 6 KCM
 DESTDIR=%{buildroot} cmake --install build/kcm
+
+%check
+make test
 
 %post
 %systemd_post fastfaced.service
@@ -125,13 +127,14 @@ DESTDIR=%{buildroot} cmake --install build/kcm
 %{_bindir}/fastfaced
 %{_bindir}/fastface-fetch-models
 %{_libexecdir}/fastface-pam-ctl
+%{_libexecdir}/fastface-enroll-helper
+%{_sysusersdir}/fastface.conf
 %{_libdir}/security/pam_fastface.so
 %{_unitdir}/fastfaced.service
 %{_datadir}/polkit-1/actions/uk.sebvett.fastface.policy
 %dir %{_sharedstatedir}/fastface
 %dir %{_sharedstatedir}/fastface/models
-%dir %attr(0700,fastface,fastface) %{_sharedstatedir}/fastface/templates
-%dir %attr(0700,fastface,fastface) %{_sharedstatedir}/fastface/secrets
+%dir %{_sharedstatedir}/fastface/devices
 
 %files hud
 %{_bindir}/fastface-hud
@@ -142,5 +145,12 @@ DESTDIR=%{buildroot} cmake --install build/kcm
 %{_datadir}/applications/kcm_fastface.desktop
 
 %changelog
+* Wed Dec 23 2026 Sebastian Vetterlein <dev@sebvett.uk> - 0.2.0-1
+- Security: changing the enrolled face now needs authentication; the daemon no longer runs as root
+- Security: every accepted frame must match the owner, look live and be seen by both cameras
+- Security: face unlock uses only the cameras it was set up with; lockout after 5 failed matches
+- New: raised hand and fingerprint steps for sudo and admin prompts, optional head turn
+- New: guided face setup with live preview
+
 * Mon Dec 21 2026 Sebastian Vetterlein <dev@sebvett.uk> - 0.1.0-1
 - Initial release: dual-camera IR+RGB auth, parallax calibration, Qt6 LayerShellQt HUD, Plasma 6 KCM, TPM 2.0 sealing
