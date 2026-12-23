@@ -210,6 +210,18 @@ static int inspect_tensor(const OrtApi *ort, OrtSession *session, OrtAllocator *
     return 0;
 }
 
+/*
+ * ONNX Runtime worker threads busy-wait after each run by default. With three sessions
+ * (detector, recognizer, palm) run back to back plus two camera capture threads, those
+ * spinning pools starve each other: measured live, verify ran at 9-13 fps with spinning
+ * and 17 fps without (recognize 28-35 ms -> 14 ms, palm 20-33 ms -> 12 ms).
+ * FF_ORT_SPIN=1 restores spinning for benchmarking.
+ */
+static int ff_ort_allow_spinning(void) {
+    const char *e = getenv("FF_ORT_SPIN");
+    return (e && e[0] == '1') ? 1 : 0;
+}
+
 static int sess_open(struct ff_face_pipe *p, struct ort_sess *s,
                      const char *path, int intra_threads) {
     memset(s, 0, sizeof(*s));
@@ -224,7 +236,10 @@ static int sess_open(struct ff_face_pipe *p, struct ort_sess *s,
         ort_check(ort, ort->SetInterOpNumThreads(opts, 1),
                   "SetInterOpNumThreads") != 0 ||
         ort_check(ort, ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL),
-                  "SetSessionGraphOptimizationLevel") != 0) {
+                  "SetSessionGraphOptimizationLevel") != 0 ||
+        ort_check(ort, ort->AddSessionConfigEntry(opts, "session.intra_op.allow_spinning",
+                                                  ff_ort_allow_spinning() ? "1" : "0"),
+                  "AddSessionConfigEntry(allow_spinning)") != 0) {
         ort->ReleaseSessionOptions(opts);
         return -1;
     }
