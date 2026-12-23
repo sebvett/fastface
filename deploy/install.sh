@@ -67,18 +67,24 @@ if [[ -f "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" ]]; then
     fi
 fi
 
-echo "[2/7] Migrating enrolled template & calibration for user '$TARGET_USER'..."
-if [[ -f "$TARGET_HOME/.local/share/fastface/user.fftpl" ]]; then
-    install -m 0600 "$TARGET_HOME/.local/share/fastface/user.fftpl" "/var/lib/fastface/templates/${TARGET_USER}.fftpl"
-    echo "  -> /var/lib/fastface/templates/${TARGET_USER}.fftpl"
-elif [[ -f "/var/lib/fastface/templates/${TARGET_USER}.fftpl" ]]; then
-    echo "  -> keeping existing /var/lib/fastface/templates/${TARGET_USER}.fftpl"
+echo "[2/7] Checking enrolled face data for user '$TARGET_USER'..."
+# Only adopt templates from the user's home on a FIRST install. Afterwards the system
+# store is changed only through "Set Up Face" / fastface-enroll-helper (password
+# required); copying ~/.local/share on every install would let anyone with brief access
+# to the unlocked session plant their own face for the next reinstall.
+SYS_TPL="/var/lib/fastface/templates/${TARGET_USER}.fftpl"
+if [[ -f "$SYS_TPL" || -f "$SYS_TPL.cred" ]]; then
+    echo "  -> keeping existing enrolled templates (use Set Up Face to change them)"
+elif [[ -f "$TARGET_HOME/.local/share/fastface/user.fftpl" && ! -L "$TARGET_HOME/.local/share/fastface/user.fftpl" ]]; then
+    install -m 0600 "$TARGET_HOME/.local/share/fastface/user.fftpl" "$SYS_TPL"
+    echo "  -> first install: adopted $TARGET_HOME/.local/share/fastface/user.fftpl"
 else
-    echo "  (warning: no user.fftpl found at $TARGET_HOME/.local/share/fastface/user.fftpl)"
+    echo "  (not enrolled yet: open System Settings > Face Authentication > Set Up Face)"
 fi
-if [[ -f "$TARGET_HOME/.local/share/fastface/calibration.bin" ]]; then
+if [[ ! -f /var/lib/fastface/calibration.bin && -f "$TARGET_HOME/.local/share/fastface/calibration.bin" &&
+      ! -L "$TARGET_HOME/.local/share/fastface/calibration.bin" ]]; then
     install -m 0644 "$TARGET_HOME/.local/share/fastface/calibration.bin" /var/lib/fastface/calibration.bin
-    echo "  -> /var/lib/fastface/calibration.bin"
+    echo "  -> first install: adopted calibration"
 fi
 # The daemon no longer runs as root: it owns its template/secret stores and only reads
 # calibration and models (root-owned, world-readable, not secret).

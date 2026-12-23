@@ -978,6 +978,67 @@ static void handle_enroll(struct ff_daemon *d, int client_fd,
     free(tpl);
 }
 
+/*
+ * Install a template set captured by `fastface setup` (run unprivileged, with live
+ * preview). Only root may send this, i.e. fastface-enroll-helper after polkit has
+ * re-authenticated the user, so it is equivalent to FF_REQ_ENROLL. Also reloads the
+ * calibration file the helper has just written, and clears any lockout.
+ */
+static void handle_install(struct ff_daemon *d, int client_fd, const struct ff_request *req,
+                           struct ff_response *resp) {
+    struct ff_template_store *st = calloc(1, sizeof(*st));
+    if (!st) {
+        copy_str(resp->message, sizeof(resp->message), "out of memory");
+        return;
+    }
+    char tpl_path[FF_PATH_MAX];
+    int bad = build_tpl_path(d, req->user, tpl_path, sizeof(tpl_path)) != 0 ||
+              read_full(client_fd, st, sizeof(*st)) != 0;
+    if (!bad) {
+        bad = st->magic != 0x4654504Cu || st->version != 1u ||
+              st->emb_dim != (uint32_t)ff_face_pipe_emb_dim(d->pipe) ||
+              st->n_ir < 2 || st->n_ir > FF_MAX_TEMPLATES || st->n_rgb > FF_MAX_TEMPLATES;
+        for (uint32_t i = 0; !bad && i < st->n_ir; i++)
+            for (uint32_t k = 0; !bad && k < st->emb_dim; k++) bad = !isfinite(st->ir[i][k]);
+        for (uint32_t i = 0; !bad && i < st->n_rgb; i++)
+            for (uint32_t k = 0; !bad && k < st->emb_dim; k++) bad = !isfinite(st->rgb[i][k]);
+    }
+    if (bad) {
+        resp->status = FF_RESP_DENIED;
+        copy_str(resp->message, sizeof(resp->message), "invalid template data");
+        explicit_bzero(st, sizeof(*st));
+        free(st);
+        return;
+    }
+
+    /* Keep TPM sealing if the user's templates were already sealed. */
+    char cred_path[FF_PATH_MAX];
+    int cn = snprintf(cred_path, sizeof(cred_path), "%s.cred", tpl_path);
+    struct stat sb;
+    int had_cred = (cn > 0 && (size_t)cn < sizeof(cred_path) && lstat(cred_path, &sb) == 0);
+    int use_tpm = d->cfg.tpm_seal || had_cred;
+    if (mkdir_p(d->cfg.store_dir, 0700) != 0 ||
+        ff_templates_save_sealed(d->cfg.store_dir, req->user, st, use_tpm) != 0) {
+        resp->status = FF_RESP_ERROR;
+        copy_str(resp->message, sizeof(resp->message), "failed to save templates");
+    } else {
+        int sealed = use_tpm && ff_tpm_available();
+        if (!sealed && had_cred) (void)unlink(cred_path); /* never leave stale sealed templates winning */
+        resp->status = FF_RESP_OK;
+        resp->enrolled_ir = st->n_ir;
+        resp->enrolled_rgb = st->n_rgb;
+        clear_lockout(d, req->user);
+        if (d->cfg.cal_path && ff_parallax_load(d->cfg.cal_path, &d->cal) == 0) {
+            d->has_cal = 1;
+        }
+        copy_str(resp->message, sizeof(resp->message), sealed ? "face set up (tpm2)" : "face set up");
+    }
+    log_msg("install user=%s status=%u ir=%u rgb=%u calibration=%s", req->user, resp->status,
+            st->n_ir, st->n_rgb, d->has_cal ? "loaded" : "none");
+    explicit_bzero(st, sizeof(*st));
+    free(st);
+}
+
 static void handle_client(struct ff_daemon *d, int client_fd) {
     struct timeval tv;
     tv.tv_sec = 0;
@@ -1034,6 +1095,7 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
     case FF_REQ_ENROLL:
     case FF_REQ_DELETE:
     case FF_REQ_RESET:
+    case FF_REQ_INSTALL:
         /*
          * Changing who can log in as a user, or clearing a lockout, must be backed by a
          * fresh authentication. Only root may ask; unprivileged clients go through
@@ -1098,6 +1160,9 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
         resp.status = FF_RESP_OK;
         copy_str(resp.message, sizeof(resp.message), "lockout cleared");
         log_msg("lockout cleared for user=%s", req.user);
+        break;
+    case FF_REQ_INSTALL:
+        handle_install(d, client_fd, &req, &resp);
         break;
     case FF_REQ_CANCEL:
         resp.status = FF_RESP_CANCELLED;

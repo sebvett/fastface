@@ -8,7 +8,13 @@
  * from PKEXEC_UID, never from the command line, so the caller can only act on itself.
  *
  * Usage: pkexec fastface-enroll-helper enroll|delete
+ *        pkexec fastface-enroll-helper install-setup DIR
  *        fastface-enroll-helper enroll|delete --user NAME   (only when invoked by real root)
+ *
+ * install-setup takes the result of an unprivileged `fastface setup --out-dir DIR`
+ * (user.fftpl and optionally calibration.bin). Each file must be a regular file owned by
+ * the calling user with exactly the expected size, so this can never be used to read
+ * someone else's or root's files.
  *
  * Writing "cancel" or closing stdin aborts an in-progress enrollment.
  * Prints one line: "status=<n> ir=<n> rgb=<n> message=<text>" and exits 0 on success.
@@ -16,8 +22,13 @@
 #define _GNU_SOURCE
 
 #include "proto.h"
+#include "face_pipe.h"
+#include "liveness.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <pwd.h>
 #include <stdint.h>
@@ -30,6 +41,8 @@
 
 #define HELPER_ENROLL_TIMEOUT_MS 5000u
 #define HELPER_IO_DEADLINE_MS    20000
+
+static uid_t g_target_uid = (uid_t)-1;
 
 static int resolve_target_user(int argc, char **argv, char *out, size_t out_sz) {
     const char *pk = getenv("PKEXEC_UID");
@@ -56,13 +69,62 @@ static int resolve_target_user(int argc, char **argv, char *out, size_t out_sz) 
     }
     size_t n = strlen(res->pw_name);
     if (n == 0 || n >= out_sz || n >= FF_USER_MAX) return -1;
+    g_target_uid = res->pw_uid;
     memcpy(out, res->pw_name, n + 1);
     return 0;
 }
 
+/* Read exactly `len` bytes from dir/name, which must be a regular file owned by `owner`. */
+static int read_user_file(const char *dir, const char *name, uid_t owner, void *out, size_t len) {
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_uid != owner || sb.st_size != (off_t)len) {
+        close(fd);
+        return -1;
+    }
+    uint8_t *p = out;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t r = read(fd, p + off, len - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { close(fd); return -1; }
+        off += (size_t)r;
+    }
+    close(fd);
+    return 0;
+}
+
+/* Atomically replace the system calibration (root-owned, world-readable, not secret). */
+static int write_calibration(const struct ff_parallax_cal *cal) {
+    char tmp[sizeof(FF_DEFAULT_CAL_PATH) + 16];
+    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", FF_DEFAULT_CAL_PATH);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    const uint8_t *p = (const uint8_t *)cal;
+    size_t off = 0;
+    int ok = fchmod(fd, 0644) == 0;
+    while (ok && off < sizeof(*cal)) {
+        ssize_t w = write(fd, p + off, sizeof(*cal) - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) ok = 0; else off += (size_t)w;
+    }
+    ok = ok && fsync(fd) == 0;
+    close(fd);
+    if (!ok || rename(tmp, FF_DEFAULT_CAL_PATH) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2 || (strcmp(argv[1], "enroll") != 0 && strcmp(argv[1], "delete") != 0)) {
-        fprintf(stderr, "usage: pkexec %s enroll|delete\n", argv[0]);
+    int is_install = argc >= 3 && strcmp(argv[1], "install-setup") == 0;
+    if (argc < 2 || (!is_install && strcmp(argv[1], "enroll") != 0 && strcmp(argv[1], "delete") != 0)) {
+        fprintf(stderr, "usage: pkexec %s enroll|delete|install-setup DIR\n", argv[0]);
         return 2;
     }
     if (geteuid() != 0) {
@@ -87,11 +149,30 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    struct ff_template_store *tpl = NULL;
+    if (is_install) {
+        tpl = calloc(1, sizeof(*tpl));
+        if (!tpl || read_user_file(argv[2], "user.fftpl", g_target_uid, tpl, sizeof(*tpl)) != 0 ||
+            tpl->magic != 0x4654504Cu || tpl->n_ir < 2) {
+            printf("status=%u ir=0 rgb=0 message=no valid setup result to install\n", (unsigned)FF_RESP_DENIED);
+            return 1;
+        }
+        struct ff_parallax_cal cal;
+        if (read_user_file(argv[2], "calibration.bin", g_target_uid, &cal, sizeof(cal)) == 0 &&
+            cal.magic == FF_CAL_MAGIC && cal.version == FF_CAL_VERSION && cal.samples > 0 &&
+            isfinite(cal.ax) && isfinite(cal.bx) && isfinite(cal.ay) && isfinite(cal.by) &&
+            isfinite(cal.scale_ratio) && isfinite(cal.tol_x) && isfinite(cal.tol_y) && isfinite(cal.tol_scale)) {
+            if (write_calibration(&cal) != 0) {
+                fprintf(stderr, "warning: could not write %s\n", FF_DEFAULT_CAL_PATH);
+            }
+        }
+    }
+
     struct ff_request req;
     memset(&req, 0, sizeof(req));
     req.magic = FF_PROTO_MAGIC;
     req.version = FF_PROTO_VERSION;
-    req.type = is_enroll ? FF_REQ_ENROLL : FF_REQ_DELETE;
+    req.type = is_install ? FF_REQ_INSTALL : (is_enroll ? FF_REQ_ENROLL : FF_REQ_DELETE);
     req.timeout_ms = is_enroll ? HELPER_ENROLL_TIMEOUT_MS : 0;
     memcpy(req.user, user, strlen(user) + 1);
 
@@ -105,6 +186,22 @@ int main(int argc, char **argv) {
             return 1;
         }
         off += (size_t)w;
+    }
+    if (tpl) {
+        const uint8_t *tp = (const uint8_t *)tpl;
+        off = 0;
+        while (off < sizeof(*tpl)) {
+            ssize_t w = send(fd, tp + off, sizeof(*tpl) - off, MSG_NOSIGNAL);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                printf("status=%u ir=0 rgb=0 message=write failed\n", (unsigned)FF_RESP_ERROR);
+                return 1;
+            }
+            off += (size_t)w;
+        }
+        explicit_bzero(tpl, sizeof(*tpl));
+        free(tpl);
+        tpl = NULL;
     }
 
     struct ff_response resp;

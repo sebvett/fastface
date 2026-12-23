@@ -22,6 +22,8 @@ enum ff_req_type {
     FF_REQ_DELETE = 5,
     FF_REQ_CONFIG = 6,
     FF_REQ_RESET  = 7, /* root only: clear biometric lockout after a non-biometric login */
+    FF_REQ_INSTALL = 8, /* root only: request is followed by a struct ff_template_store to install
+                         * (from fastface setup via fastface-enroll-helper); also reloads calibration */
 };
 
 enum ff_resp_status {

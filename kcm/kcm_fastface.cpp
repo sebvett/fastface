@@ -5,6 +5,8 @@
 
 #include <QFile>
 #include <QRegularExpression>
+#include <QStandardPaths>
+#include <QUrl>
 #include <QTimer>
 
 #include <algorithm>
@@ -74,44 +76,102 @@ int FastfaceKcm::calibrationPhase() const { return m_calPhase; }
 double FastfaceKcm::calibrationProgress() const { return m_calProgress; }
 QString FastfaceKcm::calibrationHint() const { return m_calHint; }
 
+/*
+ * "Set Up Face": the guided capture runs unprivileged (so it can stream a live preview
+ * to this page) into a private temp dir under $XDG_RUNTIME_DIR. The result only reaches
+ * the system store through pkexec fastface-enroll-helper install-setup, i.e. after the
+ * user re-authenticates, exactly like enrollment.
+ */
 void FastfaceKcm::startCalibration()
 {
-    if (m_calibrating) {
+    if (m_calibrating || m_busy) {
         return;
     }
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    m_setupDir = std::make_unique<QTemporaryDir>(runtime + QStringLiteral("/fastface-setup-XXXXXX"));
+    if (!m_setupDir->isValid()) {
+        m_setupDir.reset();
+        m_lastMessage = i18n("Could not create a temporary folder for setup.");
+        m_lastStatus = static_cast<int>(FF_RESP_ERROR);
+        Q_EMIT resultChanged();
+        return;
+    }
+    const QString dir = m_setupDir->path();
+
     if (!m_calProc) {
         m_calProc = new QProcess(this);
         connect(m_calProc, &QProcess::readyReadStandardOutput, this, [this]() {
             m_calBuf.append(m_calProc->readAllStandardOutput());
+            static const QRegularExpression phaseRe(QStringLiteral(R"(^PHASE\s+(\d+)\s+\S+\s+(\d+)%(?:\s+—\s+(.*))?$)"));
+            static const QRegularExpression targetRe(QStringLiteral(R"(^TARGET\s+(-?[\d.]+)\s+(-?[\d.]+)$)"));
+            static const QRegularExpression depthRe(QStringLiteral(R"(^DEPTH\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)$)"));
+            static const QRegularExpression previewRe(QStringLiteral(R"(^PREVIEW\s+(\d+)$)"));
+            bool changed = false;
             int nl;
-            static const QRegularExpression re(QStringLiteral(R"(^PHASE\s+(\d+)\s+\S+\s+(\d+)%(?:\s+—\s+(.*))?$)"));
             while ((nl = m_calBuf.indexOf('\n')) >= 0) {
                 const QString line = QString::fromUtf8(m_calBuf.left(nl)).trimmed();
                 m_calBuf.remove(0, nl + 1);
-                const auto m = re.match(line);
-                if (m.hasMatch()) {
+                QRegularExpressionMatch m;
+                if ((m = phaseRe.match(line)).hasMatch()) {
                     m_calPhase = m.captured(1).toInt();
                     m_calProgress = m.captured(2).toDouble() / 100.0;
-                    m_calHint = m.captured(3).trimmed();
-                    Q_EMIT calibrationChanged();
+                    switch (m_calPhase) {
+                    case 0: m_calHint = i18n("Look at the dot"); break;
+                    case 1: m_calHint = i18n("Follow the dot with your head"); break;
+                    case 2: m_calHint = i18n("Lean back slowly"); break;
+                    default: m_calHint = i18n("Lean in slowly"); break;
+                    }
+                    changed = true;
+                } else if ((m = targetRe.match(line)).hasMatch()) {
+                    m_targetX = m.captured(1).toDouble();
+                    m_targetY = m.captured(2).toDouble();
+                    changed = true;
+                } else if ((m = depthRe.match(line)).hasMatch()) {
+                    m_depthRatio = m.captured(1).toDouble();
+                    m_depthTarget = m.captured(2).toDouble();
+                    m_depthProgress = m.captured(3).toDouble();
+                    changed = true;
+                } else if ((m = previewRe.match(line)).hasMatch() && m_setupDir) {
+                    /* A changing query string makes QML reload the (atomically replaced) file. */
+                    m_previewUrl = QUrl::fromLocalFile(m_setupDir->path() + QStringLiteral("/preview.ppm")).toString()
+                        + QStringLiteral("?") + QString::number(++m_previewSerial);
+                    Q_EMIT previewChanged();
                 }
+            }
+            if (changed) {
+                Q_EMIT calibrationChanged();
             }
         });
         connect(m_calProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
                 this, [this](int exitCode, QProcess::ExitStatus status) {
             m_calibrating = false;
-            if (status == QProcess::NormalExit && exitCode == 0) {
+            m_previewUrl.clear();
+            Q_EMIT previewChanged();
+            /* The guide hides once capture ends, so results go to the page's message banner. */
+            if (status == QProcess::NormalExit && exitCode == 0 && m_setupDir) {
                 m_calProgress = 1.0;
-                m_calPhase = 6;
-                m_calHint = i18n("Calibration saved.");
-                m_lastMessage = i18n("Stereo parallax calibration updated.");
+                m_lastMessage = i18n("Confirm it's you to save");
                 m_lastStatus = static_cast<int>(FF_RESP_OK);
-            } else {
-                const QString err = QString::fromUtf8(m_calProc->readAllStandardError()).trimmed();
-                m_calHint = err.isEmpty() ? i18n("Calibration failed.") : err;
-                m_lastMessage = m_calHint;
-                m_lastStatus = static_cast<int>(FF_RESP_ERROR);
+                Q_EMIT calibrationChanged();
+                Q_EMIT resultChanged();
+                runPrivilegedHelper(FF_REQ_INSTALL, m_setupDir->path());
+                return;
             }
+            /* Map the CLI's (untranslated) errors to our own strings. */
+            const QString err = QString::fromUtf8(m_calProc->readAllStandardError());
+            if (status != QProcess::NormalExit) {
+                m_lastMessage = i18n("Setup stopped.");
+            } else if (err.contains(QLatin1String("no face found"))) {
+                m_lastMessage = i18n("No face found. Look at the camera and try again.");
+            } else if (err.contains(QLatin1String("IR templates captured"))) {
+                m_lastMessage = i18n("Not enough clear views of your face. Try again facing the camera.");
+            } else if (err.contains(QLatin1String("No IR camera"))) {
+                m_lastMessage = i18n("No infrared camera found.");
+            } else {
+                m_lastMessage = i18n("Setup didn't finish. Try again.");
+            }
+            m_lastStatus = static_cast<int>(status == QProcess::NormalExit ? FF_RESP_ERROR : FF_RESP_CANCELLED);
+            m_setupDir.reset();
             Q_EMIT calibrationChanged();
             Q_EMIT resultChanged();
         });
@@ -121,11 +181,17 @@ void FastfaceKcm::startCalibration()
     m_calibrating = true;
     m_calPhase = 0;
     m_calProgress = 0.0;
-    m_calHint = i18n("Look straight at the camera");
+    m_targetX = m_targetY = 0.0;
+    m_depthRatio = m_depthTarget = m_depthProgress = 0.0;
+    m_calHint = i18n("Look at the dot");
     Q_EMIT calibrationChanged();
 
-    QStringList args;
-    args << QStringLiteral("setup") << QStringLiteral("--seconds") << QStringLiteral("10");
+    const QStringList args = {
+        QStringLiteral("setup"), QStringLiteral("--seconds"), QStringLiteral("8"),
+        QStringLiteral("--store"), dir + QStringLiteral("/user.fftpl"),
+        QStringLiteral("--cal-file"), dir + QStringLiteral("/calibration.bin"),
+        QStringLiteral("--preview"), dir + QStringLiteral("/preview.ppm"),
+    };
     const QString bin = QFile::exists(QStringLiteral("/usr/bin/fastface"))
         ? QStringLiteral("/usr/bin/fastface")
         : QStringLiteral("/usr/local/bin/fastface");
@@ -725,7 +791,7 @@ void FastfaceKcm::deleteTemplates()
  * fastfaced only accepts enroll/delete from root. Go through pkexec so polkit makes the
  * user re-authenticate (auth_self) before the set of faces that unlock the account changes.
  */
-void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type)
+void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type, const QString &arg)
 {
     if (m_busy) {
         return;
@@ -774,12 +840,23 @@ void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type)
             m_hasResult = false;
             m_lastMessage = i18n("Failed to run fastface-enroll-helper.");
         }
+        if (type == FF_REQ_INSTALL) {
+            m_setupDir.reset(); /* removes the captured templates and preview */
+            if (m_lastStatus == FF_RESP_OK) {
+                m_lastMessage = i18n("Face set up and ready to use.");
+            }
+        }
         Q_EMIT resultChanged();
         setBusy(false);
         refreshStatus();
     });
-    proc->start(QStringLiteral("pkexec"),
-                { helper, type == FF_REQ_ENROLL ? QStringLiteral("enroll") : QStringLiteral("delete") });
+    QStringList args = { helper };
+    if (type == FF_REQ_INSTALL) {
+        args << QStringLiteral("install-setup") << arg;
+    } else {
+        args << (type == FF_REQ_ENROLL ? QStringLiteral("enroll") : QStringLiteral("delete"));
+    }
+    proc->start(QStringLiteral("pkexec"), args);
 }
 
 void FastfaceKcm::cancelOperation()

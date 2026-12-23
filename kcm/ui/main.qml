@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Effects
 import QtQuick.Layouts
 
 import org.kde.kirigami as Kirigami
@@ -163,13 +164,11 @@ Kirigami.ScrollablePage {
                         return i18n("Daemon offline");
                     }
                     if (kcm.enrolledIr > 0 || kcm.enrolledRgb > 0) {
-                        return i18n("Enrolled (%1 IR, %2 RGB)", kcm.enrolledIr, kcm.enrolledRgb);
+                        return i18n("Set up (%1 IR, %2 RGB)", kcm.enrolledIr, kcm.enrolledRgb);
                     }
-                    return i18n("Not enrolled");
+                    return i18n("Not set up");
                 }
-                icon.name: (kcm.enrolledIr > 0 || kcm.enrolledRgb > 0)
-                    ? "user-identity"
-                    : "dialog-warning"
+                icon.name: kcm.connected ? "user-identity" : "dialog-warning"
             }
 
             FormCard.FormDelegateSeparator { above: templateRow; below: calGuideDelegate; visible: kcm.calibrating }
@@ -183,89 +182,154 @@ Kirigami.ScrollablePage {
                 contentItem: ColumnLayout {
                     spacing: Kirigami.Units.smallSpacing
 
-                    Rectangle {
+                    /* Live preview inside the face oval, a dot that circles it for the
+                     * head sweep, and target rings for the lean back / lean in step. */
+                    Item {
+                        id: guide
                         Layout.alignment: Qt.AlignHCenter
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 14
-                        Layout.preferredHeight: Kirigami.Units.gridUnit * 10.5
-                        radius: Kirigami.Units.cornerRadius
-                        color: Kirigami.Theme.alternateBackgroundColor
-                        border.color: Kirigami.Theme.highlightColor
-                        border.width: 1
+                        Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                        Layout.preferredHeight: Kirigami.Units.gridUnit * 15
+
+                        readonly property real ovalH: height * 0.70
+                        readonly property real ovalW: ovalH * 200 / 240
+                        readonly property real orbitX: ovalW / 2 + Kirigami.Units.gridUnit * 1.4
+                        readonly property real orbitY: ovalH / 2 + Kirigami.Units.gridUnit * 1.4
+                        readonly property bool depthStep: kcm.calibrationPhase >= 2
 
                         Canvas {
-                            id: hudCanvas
+                            id: ovalBack
+                            anchors.centerIn: parent
+                            width: guide.ovalW
+                            height: guide.ovalH
+                            visible: preview.status !== Image.Ready
+                            onPaint: {
+                                const ctx = getContext("2d");
+                                ctx.clearRect(0, 0, width, height);
+                                ctx.fillStyle = Kirigami.Theme.alternateBackgroundColor;
+                                ctx.beginPath();
+                                ctx.ellipse(0, 0, width, height);
+                                ctx.fill();
+                            }
+                        }
+
+                        Image {
+                            id: preview
+                            anchors.centerIn: parent
+                            width: guide.ovalW
+                            height: guide.ovalH
+                            source: kcm.previewUrl
+                            cache: false
+                            asynchronous: false
+                            smooth: true
+                            fillMode: Image.PreserveAspectCrop
+                            visible: false
+                        }
+
+                        Item {
+                            id: ovalMask
+                            anchors.centerIn: parent
+                            width: guide.ovalW
+                            height: guide.ovalH
+                            layer.enabled: true
+                            visible: false
+                            Canvas {
+                                anchors.fill: parent
+                                onPaint: {
+                                    const ctx = getContext("2d");
+                                    ctx.clearRect(0, 0, width, height);
+                                    ctx.fillStyle = "white";
+                                    ctx.beginPath();
+                                    ctx.ellipse(0, 0, width, height);
+                                    ctx.fill();
+                                }
+                            }
+                        }
+
+                        MultiEffect {
+                            anchors.centerIn: parent
+                            width: guide.ovalW
+                            height: guide.ovalH
+                            source: preview
+                            maskEnabled: true
+                            maskSource: ovalMask
+                            maskThresholdMin: 0.5
+                            maskSpreadAtMin: 0.08
+                            visible: preview.status === Image.Ready
+                        }
+
+                        Canvas {
+                            id: overlay
                             anchors.fill: parent
                             onPaint: {
                                 const ctx = getContext("2d");
                                 ctx.clearRect(0, 0, width, height);
-                                const cx = width / 2;
-                                const cy = height / 2;
-                                const rx = width * 0.22;
-                                const ry = height * 0.36;
+                                const cx = width / 2, cy = height / 2;
+                                const rx = guide.ovalW / 2, ry = guide.ovalH / 2;
 
-                                /* Face guide oval */
-                                ctx.strokeStyle = Qt.alpha(Kirigami.Theme.textColor, 0.45);
+                                ctx.strokeStyle = Qt.alpha(Kirigami.Theme.textColor, 0.35);
                                 ctx.lineWidth = 2;
                                 ctx.beginPath();
                                 ctx.ellipse(cx - rx, cy - ry, rx * 2, ry * 2);
                                 ctx.stroke();
 
-                                /* Progress ring */
-                                ctx.strokeStyle = Kirigami.Theme.highlightColor;
-                                ctx.lineWidth = 3;
-                                ctx.beginPath();
-                                ctx.arc(cx, cy, Math.min(width, height) * 0.41, -Math.PI / 2,
-                                        -Math.PI / 2 + Math.PI * 2 * Math.min(1, Math.max(0, kcm.calibrationProgress)));
-                                ctx.stroke();
+                                /* Overall progress around the oval. */
+                                const p = Math.min(1, Math.max(0, kcm.calibrationProgress));
+                                const pad = Kirigami.Units.smallSpacing + 2;
+                                if (p > 0) {
+                                    ctx.save();
+                                    ctx.translate(cx, cy);
+                                    ctx.scale(rx + pad, ry + pad);
+                                    ctx.beginPath();
+                                    ctx.arc(0, 0, 1, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * p);
+                                    ctx.restore();
+                                    ctx.strokeStyle = Kirigami.Theme.highlightColor;
+                                    ctx.lineWidth = 4;
+                                    ctx.stroke();
+                                }
 
-                                /* Directional marker: 0=center, 1=up, 2=right, 3=down, 4=left, 5=distance */
-                                let tx = cx;
-                                let ty = cy;
-                                const offset = Math.min(width, height) * 0.31;
-                                if (kcm.calibrationPhase === 1) ty = cy - offset;
-                                else if (kcm.calibrationPhase === 2) tx = cx + offset;
-                                else if (kcm.calibrationPhase === 3) ty = cy + offset;
-                                else if (kcm.calibrationPhase === 4) tx = cx - offset;
-
-                                if (kcm.calibrationPhase === 5) {
-                                    ctx.strokeStyle = Kirigami.Theme.positiveTextColor;
+                                /* Lean back / lean in: dashed ring the face should match.
+                                 * The preview crop is fixed, so the face visibly shrinks/grows. */
+                                if (guide.depthStep && kcm.depthTarget > 0) {
+                                    const fw = rx * 2 * 0.38 * kcm.depthTarget;
+                                    const fh = fw * 1.3;
+                                    ctx.strokeStyle = kcm.depthProgress >= 1 ? Kirigami.Theme.positiveTextColor
+                                                                            : Kirigami.Theme.neutralTextColor;
                                     ctx.lineWidth = 2.5;
                                     ctx.setLineDash([6, 4]);
                                     ctx.beginPath();
-                                    ctx.arc(cx, cy, Math.min(width, height) * 0.2, 0, Math.PI * 2);
-                                    ctx.stroke();
-                                    ctx.beginPath();
-                                    ctx.arc(cx, cy, Math.min(width, height) * 0.36, 0, Math.PI * 2);
+                                    ctx.ellipse(cx - fw / 2, cy - fh / 2, fw, fh);
                                     ctx.stroke();
                                     ctx.setLineDash([]);
-                                } else {
-                                    ctx.fillStyle = Kirigami.Theme.positiveTextColor;
-                                    ctx.beginPath();
-                                    ctx.arc(tx, ty, 7, 0, Math.PI * 2);
-                                    ctx.fill();
                                 }
                             }
-
                             Connections {
                                 target: kcm
-                                function onCalibrationChanged() {
-                                    hudCanvas.requestPaint();
-                                }
+                                function onCalibrationChanged() { overlay.requestPaint(); }
                             }
+                        }
+
+                        /* Gaze target: centre first, then one smooth circle around the oval. */
+                        Rectangle {
+                            id: dot
+                            width: Kirigami.Units.gridUnit * 0.9
+                            height: width
+                            radius: width / 2
+                            color: Kirigami.Theme.positiveTextColor
+                            border.color: Kirigami.Theme.backgroundColor
+                            border.width: 2
+                            visible: kcm.calibrating && !guide.depthStep
+                            x: guide.width / 2 + kcm.targetX * guide.orbitX - width / 2
+                            y: guide.height / 2 + kcm.targetY * guide.orbitY - height / 2
+                            Behavior on x { NumberAnimation { duration: 90 } }
+                            Behavior on y { NumberAnimation { duration: 90 } }
                         }
                     }
 
                     QQC2.Label {
                         Layout.fillWidth: true
                         horizontalAlignment: Text.AlignHCenter
-                        text: kcm.calibrationHint.length > 0 ? kcm.calibrationHint : i18n("Follow the marker")
-                    }
-
-                    QQC2.ProgressBar {
-                        Layout.fillWidth: true
-                        from: 0
-                        to: 1
-                        value: kcm.calibrationProgress
+                        wrapMode: Text.WordWrap
+                        text: kcm.calibrationHint.length > 0 ? kcm.calibrationHint : i18n("Look at the dot")
                     }
                 }
             }
@@ -282,13 +346,6 @@ Kirigami.ScrollablePage {
 
                 contentItem: RowLayout {
                     spacing: Kirigami.Units.smallSpacing
-
-                    QQC2.Button {
-                        text: i18n("Enroll")
-                        icon.name: "list-add-user"
-                        enabled: kcm.connected && !kcm.busy && !kcm.calibrating
-                        onClicked: kcm.enroll()
-                    }
 
                     QQC2.Button {
                         text: i18n("Test")
@@ -316,9 +373,9 @@ Kirigami.ScrollablePage {
                     }
 
                     QQC2.Button {
-                        text: kcm.calibrating ? i18n("Stop Setup") : i18n("Set Up Camera")
+                        text: kcm.calibrating ? i18n("Stop") : i18n("Set Up Face")
                         icon.name: kcm.calibrating ? "process-stop" : "camera-web"
-                        enabled: !kcm.busy
+                        enabled: kcm.connected && !kcm.busy
                         onClicked: kcm.calibrating ? kcm.stopCalibration() : kcm.startCalibration()
                     }
                 }

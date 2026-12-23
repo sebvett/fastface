@@ -27,7 +27,7 @@ $(BUILD)/fastface: src/ff_cli.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 $(BUILD)/fastfaced: src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/fastfaced.c $(CORE_SRC) $(ORT_LD)
 
-$(BUILD)/fastface-enroll-helper: src/ff_enroll_helper.c src/proto.h | $(BUILD)
+$(BUILD)/fastface-enroll-helper: src/ff_enroll_helper.c src/proto.h src/face_pipe.h src/liveness.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/ff_enroll_helper.c
 
 $(BUILD)/pam_fastface.so: src/pam_fastface.c src/proto.h third_party/pam_abi.h | $(BUILD)

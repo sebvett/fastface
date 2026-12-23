@@ -7,7 +7,10 @@
 #include <QPointer>
 #include <QProcess>
 #include <QString>
+#include <QTemporaryDir>
 #include <QTimer>
+
+#include <memory>
 
 #include <cstdint>
 
@@ -43,6 +46,13 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(int calibrationPhase READ calibrationPhase NOTIFY calibrationChanged)
     Q_PROPERTY(double calibrationProgress READ calibrationProgress NOTIFY calibrationChanged)
     Q_PROPERTY(QString calibrationHint READ calibrationHint NOTIFY calibrationChanged)
+    /* Guided setup: live preview frame, gaze target (-1..1, 0 = centre) and distance step. */
+    Q_PROPERTY(QString previewUrl READ previewUrl NOTIFY previewChanged)
+    Q_PROPERTY(double targetX READ targetX NOTIFY calibrationChanged)
+    Q_PROPERTY(double targetY READ targetY NOTIFY calibrationChanged)
+    Q_PROPERTY(double depthRatio READ depthRatio NOTIFY calibrationChanged)
+    Q_PROPERTY(double depthTarget READ depthTarget NOTIFY calibrationChanged)
+    Q_PROPERTY(double depthProgress READ depthProgress NOTIFY calibrationChanged)
     Q_PROPERTY(bool pamEnabled READ pamEnabled NOTIFY pamChanged)
     Q_PROPERTY(bool lockEnabled READ lockEnabled NOTIFY pamChanged)
     Q_PROPERTY(bool loginEnabled READ loginEnabled NOTIFY pamChanged)
@@ -98,6 +108,12 @@ public:
     int calibrationPhase() const;
     double calibrationProgress() const;
     QString calibrationHint() const;
+    QString previewUrl() const { return m_previewUrl; }
+    double targetX() const { return m_targetX; }
+    double targetY() const { return m_targetY; }
+    double depthRatio() const { return m_depthRatio; }
+    double depthTarget() const { return m_depthTarget; }
+    double depthProgress() const { return m_depthProgress; }
 
     quint32 flagAllowDarkIr() const { return FF_FLAG_ALLOW_DARK_IR; }
     quint32 flagRaceFprintd() const { return FF_FLAG_RACE_FPRINTD; }
@@ -131,6 +147,7 @@ Q_SIGNALS:
     void resultChanged();
     void optionsChanged();
     void calibrationChanged();
+    void previewChanged();
     void pamChanged();
     void pamBusyChanged();
     void factorsChanged();
@@ -144,7 +161,7 @@ private Q_SLOTS:
 
 private:
     void sendRequest(enum ff_req_type type, uint32_t flags, uint32_t timeoutMs, int socketTimeoutMs);
-    void runPrivilegedHelper(enum ff_req_type type);
+    void runPrivilegedHelper(enum ff_req_type type, const QString &arg = QString());
     void handleResponse(const struct ff_response &resp);
     void finishRequest();
     void setConnected(bool value);
@@ -207,6 +224,14 @@ private:
     QPointer<QProcess> m_helperProc;
     QPointer<QProcess> m_fprintProc;
     QByteArray m_calBuf;
+    std::unique_ptr<QTemporaryDir> m_setupDir;
+    QString m_previewUrl;
+    int m_previewSerial = 0;
+    double m_targetX = 0.0;
+    double m_targetY = 0.0;
+    double m_depthRatio = 0.0;
+    double m_depthTarget = 0.0;
+    double m_depthProgress = 0.0;
 
     bool m_daemonPending = false;
     bool m_testActive = false;
