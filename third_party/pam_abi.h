@@ -25,6 +25,10 @@ typedef struct pam_handle pam_handle_t;
 
 /* Module flags */
 #define PAM_SILENT            0x8000
+#define PAM_ESTABLISH_CRED    0x0002
+#define PAM_DELETE_CRED       0x0004
+#define PAM_REINITIALIZE_CRED 0x0008
+#define PAM_REFRESH_CRED      0x0010
 
 /* Item types */
 #define PAM_SERVICE           1
@@ -38,6 +42,9 @@ typedef struct pam_handle pam_handle_t;
 int pam_get_user(pam_handle_t *pamh, const char **user, const char *prompt);
 int pam_get_item(const pam_handle_t *pamh, int item_type, const void **item);
 int pam_set_item(pam_handle_t *pamh, int item_type, const void *item);
+int pam_set_data(pam_handle_t *pamh, const char *module_data_name, void *data,
+                 void (*cleanup)(pam_handle_t *pamh, void *data, int error_status));
+int pam_get_data(const pam_handle_t *pamh, const char *module_data_name, const void **data);
 
 /* Service module entry points exported by pam_fastface.so */
 int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv);

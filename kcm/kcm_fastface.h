@@ -37,6 +37,8 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(bool allowDarkIr READ allowDarkIr NOTIFY optionsChanged)
     Q_PROPERTY(bool raceFprintd READ raceFprintd NOTIFY optionsChanged)
     Q_PROPERTY(bool sshBypass READ sshBypass NOTIFY optionsChanged)
+    Q_PROPERTY(bool lockOnSpoof READ lockOnSpoof NOTIFY optionsChanged)
+    Q_PROPERTY(bool lockOnImpostor READ lockOnImpostor NOTIFY optionsChanged)
     Q_PROPERTY(bool calibrating READ calibrating NOTIFY calibrationChanged)
     Q_PROPERTY(int calibrationPhase READ calibrationPhase NOTIFY calibrationChanged)
     Q_PROPERTY(double calibrationProgress READ calibrationProgress NOTIFY calibrationChanged)
@@ -47,6 +49,8 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(quint32 flagAllowDarkIr READ flagAllowDarkIr CONSTANT)
     Q_PROPERTY(quint32 flagRaceFprintd READ flagRaceFprintd CONSTANT)
     Q_PROPERTY(quint32 flagSshBypass READ flagSshBypass CONSTANT)
+    Q_PROPERTY(quint32 flagLockOnSpoof READ flagLockOnSpoof CONSTANT)
+    Q_PROPERTY(quint32 flagLockOnImpostor READ flagLockOnImpostor CONSTANT)
 
 public:
     enum OptionFlag {
@@ -84,6 +88,8 @@ public:
     bool allowDarkIr() const;
     bool raceFprintd() const;
     bool sshBypass() const;
+    bool lockOnSpoof() const;
+    bool lockOnImpostor() const;
     bool calibrating() const;
     int calibrationPhase() const;
     double calibrationProgress() const;
@@ -94,6 +100,8 @@ public:
     quint32 flagAllowDarkIr() const { return FF_FLAG_ALLOW_DARK_IR; }
     quint32 flagRaceFprintd() const { return FF_FLAG_RACE_FPRINTD; }
     quint32 flagSshBypass() const { return FF_FLAG_SSH_BYPASS; }
+    quint32 flagLockOnSpoof() const { return FF_FLAG_LOCK_ON_SPOOF; }
+    quint32 flagLockOnImpostor() const { return FF_FLAG_LOCK_ON_IMPOSTOR; }
 
     Q_INVOKABLE void refreshStatus();
     Q_INVOKABLE void enroll();
@@ -125,6 +133,7 @@ private Q_SLOTS:
 
 private:
     void sendRequest(enum ff_req_type type, uint32_t flags, uint32_t timeoutMs, int socketTimeoutMs);
+    void runPrivilegedHelper(enum ff_req_type type);
     void handleResponse(const struct ff_response &resp);
     void finishRequest();
     void setConnected(bool value);
@@ -159,6 +168,8 @@ private:
     bool m_allowDarkIr = false;
     bool m_raceFprintd = false;
     bool m_sshBypass = false;
+    bool m_lockOnSpoof = false;
+    bool m_lockOnImpostor = false;
 
     bool m_calibrating = false;
     int m_calPhase = 0;
@@ -167,6 +178,7 @@ private:
     bool m_saveDevVideo = false;
     bool m_pamEnabled = false;
     QProcess *m_calProc = nullptr;
+    QPointer<QProcess> m_helperProc;
     QByteArray m_calBuf;
 
     QLocalSocket *m_socket = nullptr;

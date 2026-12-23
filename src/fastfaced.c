@@ -39,7 +39,10 @@
 #define FF_ENROLL_MIN_BOX       60.0f
 #define FF_COOLDOWN_FAILS       3u
 #define FF_COOLDOWN_MS          1000.0
-#define FF_COOLDOWN_SLOTS       16
+#define FF_COOLDOWN_SLOTS       64
+/* Consecutive failed matches (wrong face or spoof) before face auth is disabled for
+ * that user until a password/fingerprint login succeeds (reported by pam_sm_setcred). */
+#define FF_LOCKOUT_MATCH_FAILS  5u
 #define FF_CONFIG_FLAGS_MASK    (FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS | \
                                  FF_FLAG_LOCK_ON_SPOOF | FF_FLAG_LOCK_ON_IMPOSTOR)
 #define FF_IMPOSTOR_LOCK_SIM    0.25f
@@ -70,6 +73,8 @@ struct ff_daemon_cfg {
 struct ff_cooldown_entry {
     char     user[FF_USER_MAX];
     uint32_t consec_fails;
+    uint32_t match_fails;
+    int      locked_out;
     double   cooldown_until_ms;
     double   last_touch_ms;
 };
@@ -281,39 +286,71 @@ static int lookup_user_uid(const char *user, uid_t *uid_out) {
     return 0;
 }
 
-static struct ff_cooldown_entry *get_cooldown_entry(struct ff_daemon *d, const char *user,
-                                                    double now_ms) {
-    int oldest = 0;
+static struct ff_cooldown_entry *find_cooldown_entry(struct ff_daemon *d, const char *user) {
     for (int i = 0; i < FF_COOLDOWN_SLOTS; i++) {
-        if (strcmp(d->cooldown[i].user, user) == 0) {
-            d->cooldown[i].last_touch_ms = now_ms;
+        if (d->cooldown[i].user[0] != '\0' && strcmp(d->cooldown[i].user, user) == 0) {
             return &d->cooldown[i];
         }
+    }
+    return NULL;
+}
+
+/* Returns NULL only when every slot holds an active lockout (caller must fail closed). */
+static struct ff_cooldown_entry *get_cooldown_entry(struct ff_daemon *d, const char *user,
+                                                    double now_ms) {
+    struct ff_cooldown_entry *e = find_cooldown_entry(d, user);
+    if (e) {
+        e->last_touch_ms = now_ms;
+        return e;
+    }
+    int victim = -1;
+    for (int i = 0; i < FF_COOLDOWN_SLOTS; i++) {
         if (d->cooldown[i].user[0] == '\0') {
-            oldest = i;
+            victim = i;
             break;
         }
-        if (d->cooldown[i].last_touch_ms < d->cooldown[oldest].last_touch_ms) {
-            oldest = i;
+        /* Never evict a locked-out user: otherwise touching enough other accounts
+         * (e.g. via su) would silently clear someone else's lockout. */
+        if (d->cooldown[i].locked_out) continue;
+        if (victim < 0 || d->cooldown[i].last_touch_ms < d->cooldown[victim].last_touch_ms) {
+            victim = i;
         }
     }
-    memset(&d->cooldown[oldest], 0, sizeof(d->cooldown[oldest]));
-    copy_str(d->cooldown[oldest].user, sizeof(d->cooldown[oldest].user), user);
-    d->cooldown[oldest].last_touch_ms = now_ms;
-    return &d->cooldown[oldest];
+    if (victim < 0) return NULL;
+    memset(&d->cooldown[victim], 0, sizeof(d->cooldown[victim]));
+    copy_str(d->cooldown[victim].user, sizeof(d->cooldown[victim].user), user);
+    d->cooldown[victim].last_touch_ms = now_ms;
+    return &d->cooldown[victim];
+}
+
+static void clear_lockout(struct ff_daemon *d, const char *user) {
+    struct ff_cooldown_entry *e = find_cooldown_entry(d, user);
+    if (e) memset(e, 0, sizeof(*e));
 }
 
 static uint32_t record_verify_result(struct ff_daemon *d, const char *user,
                                      enum ff_resp_status status, double now_ms) {
     struct ff_cooldown_entry *e = get_cooldown_entry(d, user, now_ms);
+    if (!e) return 0;
     if (status == FF_RESP_OK) {
         e->consec_fails = 0;
+        e->match_fails = 0;
         e->cooldown_until_ms = 0.0;
     } else if (status == FF_RESP_NO_MATCH || status == FF_RESP_SPOOF ||
                status == FF_RESP_NO_FACE || status == FF_RESP_TIMEOUT) {
         e->consec_fails++;
         if (e->consec_fails >= FF_COOLDOWN_FAILS) {
             e->cooldown_until_ms = now_ms + FF_COOLDOWN_MS;
+        }
+        /* Only a face that was seen and rejected counts toward lockout; "nobody there"
+         * must not let an unattended sudo prompt lock the owner out. */
+        if (status == FF_RESP_NO_MATCH || status == FF_RESP_SPOOF) {
+            e->match_fails++;
+            if (e->match_fails >= FF_LOCKOUT_MATCH_FAILS && !e->locked_out) {
+                e->locked_out = 1;
+                log_msg("face auth locked out for user=%s after %u failed matches; "
+                        "password login required to re-enable", user, e->match_fails);
+            }
         }
     }
     return e->consec_fails;
@@ -347,6 +384,13 @@ static void handle_status(const struct ff_daemon *d, const struct ff_request *re
         }
     }
     copy_str(resp->message, sizeof(resp->message), "ok");
+    if (req->user[0] != '\0') {
+        const struct ff_cooldown_entry *e = find_cooldown_entry((struct ff_daemon *)d, req->user);
+        if (e && e->locked_out) {
+            copy_str(resp->message, sizeof(resp->message),
+                     "locked out: sign in with your password to re-enable face auth");
+        }
+    }
 }
 
 static void handle_config(struct ff_daemon *d, const struct ff_request *req,
@@ -398,15 +442,6 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         return;
     }
 
-    if (!dry_run && req->user[0] != '\0') {
-        struct ff_cooldown_entry *cd = get_cooldown_entry(d, req->user, t_start);
-        if (t_start < cd->cooldown_until_ms) {
-            resp->status = FF_RESP_BUSY;
-            copy_str(resp->message, sizeof(resp->message), "cooldown active");
-            return;
-        }
-    }
-
     struct ff_template_store *tpl = calloc(1, sizeof(*tpl));
     struct ff_cam_ring *ring = NULL;
     struct ff_frame_pair *fp = NULL;
@@ -427,6 +462,24 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         }
         resp->enrolled_ir = tpl->n_ir;
         resp->enrolled_rgb = tpl->n_rgb;
+
+        /* Lockout state is only tracked for enrolled users, so unknown names
+         * cannot be used to churn the table. */
+        struct ff_cooldown_entry *cd = get_cooldown_entry(d, req->user, t_start);
+        const char *why = NULL;
+        if (!cd || cd->locked_out) {
+            resp->status = FF_RESP_LOCKED_OUT;
+            why = "locked out: password required";
+        } else if (t_start < cd->cooldown_until_ms) {
+            resp->status = FF_RESP_BUSY;
+            why = "cooldown active";
+        }
+        if (why) {
+            copy_str(resp->message, sizeof(resp->message), why);
+            explicit_bzero(tpl, sizeof(tpl[0]));
+            free(tpl);
+            return;
+        }
     }
 
     ring = calloc(1, sizeof(*ring));
@@ -805,6 +858,7 @@ static void handle_enroll(struct ff_daemon *d, int client_fd,
             resp->status = FF_RESP_OK;
             resp->enrolled_ir = tpl->n_ir;
             resp->enrolled_rgb = tpl->n_rgb;
+            clear_lockout(d, req->user);
             copy_str(resp->message, sizeof(resp->message),
                      (d->cfg.tpm_seal && ff_tpm_available()) ? "enrolled (tpm2)" : "enrolled");
         }
@@ -865,13 +919,25 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
         }
         break;
     case FF_REQ_VERIFY:
-    case FF_REQ_ENROLL:
-    case FF_REQ_DELETE:
         if (sanitize_user(req.user)) {
             uid_t target_uid = (uid_t)-1;
             if (lookup_user_uid(req.user, &target_uid) == 0) {
                 allowed = (cred.uid == 0 || cred.uid == target_uid);
             }
+        }
+        break;
+    case FF_REQ_ENROLL:
+    case FF_REQ_DELETE:
+    case FF_REQ_RESET:
+        /*
+         * Changing who can log in as a user, or clearing a lockout, must be backed by a
+         * fresh authentication. Only root may ask; unprivileged clients go through
+         * fastface-enroll-helper under pkexec (polkit auth_self), which re-verifies the
+         * user before acting on their behalf.
+         */
+        if (cred.uid == 0 && sanitize_user(req.user)) {
+            uid_t target_uid = (uid_t)-1;
+            allowed = (lookup_user_uid(req.user, &target_uid) == 0);
         }
         break;
     case FF_REQ_CANCEL:
@@ -920,6 +986,13 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
         break;
     case FF_REQ_DELETE:
         handle_delete(d, &req, &resp);
+        if (resp.status == FF_RESP_OK) clear_lockout(d, req.user);
+        break;
+    case FF_REQ_RESET:
+        clear_lockout(d, req.user);
+        resp.status = FF_RESP_OK;
+        copy_str(resp.message, sizeof(resp.message), "lockout cleared");
+        log_msg("lockout cleared for user=%s", req.user);
         break;
     case FF_REQ_CANCEL:
         resp.status = FF_RESP_CANCELLED;

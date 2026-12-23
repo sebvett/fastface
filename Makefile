@@ -8,9 +8,9 @@ BUILD   := build
 CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c
 CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h
 
-.PHONY: all clean run bench test
+.PHONY: all clean run bench test fuzz
 
-all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so
+all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so $(BUILD)/fastface-enroll-helper
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -27,6 +27,9 @@ $(BUILD)/fastface: src/ff_cli.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 $(BUILD)/fastfaced: src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/fastfaced.c $(CORE_SRC) $(ORT_LD)
 
+$(BUILD)/fastface-enroll-helper: src/ff_enroll_helper.c src/proto.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/ff_enroll_helper.c
+
 $(BUILD)/pam_fastface.so: src/pam_fastface.c src/proto.h third_party/pam_abi.h | $(BUILD)
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ src/pam_fastface.c $(PAM_LIB) -pthread
 
@@ -41,6 +44,12 @@ $(BUILD)/test_regression: tests/test_regression.c $(CORE_SRC) $(CORE_HDR) | $(BU
 
 test: $(BUILD)/test_regression
 	./$(BUILD)/test_regression
+
+$(BUILD)/fuzz_parsers: tests/fuzz_parsers.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/fuzz_parsers.c $(CORE_SRC) $(ORT_LD)
+
+fuzz: $(BUILD)/fuzz_parsers
+	./$(BUILD)/fuzz_parsers
 
 clean:
 	rm -rf $(BUILD)

@@ -74,6 +74,10 @@ install -D -m 0755 build/fastface %{buildroot}%{_bindir}/fastface
 install -D -m 0755 build/fastfaced %{buildroot}%{_bindir}/fastfaced
 install -D -m 0755 deploy/fastface-fetch-models %{buildroot}%{_bindir}/fastface-fetch-models
 install -D -m 0755 deploy/fastface-pam-ctl %{buildroot}%{_libexecdir}/fastface-pam-ctl
+%{_libexecdir}/fastface-enroll-helper
+%{_sysusersdir}/fastface.conf
+install -D -m 0755 build/fastface-enroll-helper %{buildroot}%{_libexecdir}/fastface-enroll-helper
+install -D -m 0644 deploy/fastface.sysusers %{buildroot}%{_sysusersdir}/fastface.conf
 install -D -m 0755 build/pam_fastface.so %{buildroot}%{_libdir}/security/pam_fastface.so
 install -D -m 0644 deploy/uk.sebvett.fastface.policy %{buildroot}%{_datadir}/polkit-1/actions/uk.sebvett.fastface.policy
 
@@ -81,6 +85,7 @@ install -D -m 0644 deploy/uk.sebvett.fastface.policy %{buildroot}%{_datadir}/pol
 install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface
 install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface/models
 install -d -m 0700 %{buildroot}%{_sharedstatedir}/fastface/templates
+install -d -m 0700 %{buildroot}%{_sharedstatedir}/fastface/secrets
 
 # Systemd system unit (rewrite /usr/local/bin -> /usr/bin)
 install -d -m 0755 %{buildroot}%{_unitdir}
@@ -125,7 +130,8 @@ DESTDIR=%{buildroot} cmake --install build/kcm
 %{_datadir}/polkit-1/actions/uk.sebvett.fastface.policy
 %dir %{_sharedstatedir}/fastface
 %dir %{_sharedstatedir}/fastface/models
-%dir %attr(0700,root,root) %{_sharedstatedir}/fastface/templates
+%dir %attr(0700,fastface,fastface) %{_sharedstatedir}/fastface/templates
+%dir %attr(0700,fastface,fastface) %{_sharedstatedir}/fastface/secrets
 
 %files hud
 %{_bindir}/fastface-hud

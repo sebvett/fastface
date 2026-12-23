@@ -428,6 +428,34 @@ Kirigami.ScrollablePage {
                     checked = Qt.binding(() => kcm.sshBypass);
                 }
             }
+
+            FormCard.FormDelegateSeparator { above: sshBypassSwitch; below: lockSpoofSwitch }
+
+            FormCard.FormSwitchDelegate {
+                id: lockSpoofSwitch
+                text: i18n("Lock Session on Spoof (Alpha · Untested)")
+                description: i18n("Locks to password screen via loginctl after sustained high-confidence spoof cues (screen/parallax mismatch). Off by default; not yet live-tested on prints or 3D masks.")
+                checked: kcm.lockOnSpoof
+                enabled: kcm.connected && !kcm.busy
+                onToggled: {
+                    kcm.setOption(kcm.flagLockOnSpoof, checked);
+                    checked = Qt.binding(() => kcm.lockOnSpoof);
+                }
+            }
+
+            FormCard.FormDelegateSeparator { above: lockSpoofSwitch; below: lockImpostorSwitch }
+
+            FormCard.FormSwitchDelegate {
+                id: lockImpostorSwitch
+                text: i18n("Lock Session on Unrecognised Face (Experimental)")
+                description: i18n("Locks to password screen after 2 failed attempts with sustained unknown face (< 0.25 similarity). Dead-zone protects bad lighting days; password login always works.")
+                checked: kcm.lockOnImpostor
+                enabled: kcm.connected && !kcm.busy
+                onToggled: {
+                    kcm.setOption(kcm.flagLockOnImpostor, checked);
+                    checked = Qt.binding(() => kcm.lockOnImpostor);
+                }
+            }
         }
 
         Item {

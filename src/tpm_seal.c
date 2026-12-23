@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "tpm_seal.h"
+#include "proto.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +52,41 @@ static int valid_cred_name(const char *name) {
         }
     }
     return 1;
+}
+
+/*
+ * fastfaced runs as the unprivileged "fastface" user, which can only use credentials
+ * through systemd's io.systemd.Credentials service, and only user-scoped ones. So:
+ *   - unprivileged callers (the daemon) use --user (scoped to themselves);
+ *   - root (CLI seal-* commands) encrypts for --uid=fastface so the daemon can read it;
+ *   - root without a fastface account falls back to legacy system-scoped tpm2.
+ * User-scoped credentials require the host key as well as the TPM (host+tpm2).
+ */
+struct cred_scope {
+    char uid_arg[96];
+    const char *key_arg;
+    int scoped;
+};
+
+static void get_cred_scope(struct cred_scope *sc) {
+    memset(sc, 0, sizeof(*sc));
+    if (geteuid() != 0) {
+        snprintf(sc->uid_arg, sizeof(sc->uid_arg), "--user");
+        sc->key_arg = "--with-key=host+tpm2";
+        sc->scoped = 1;
+        return;
+    }
+    struct passwd pwd;
+    struct passwd *res = NULL;
+    char buf[1024];
+    if (getpwnam_r(FF_DAEMON_USER_NAME, &pwd, buf, sizeof(buf), &res) == 0 && res) {
+        snprintf(sc->uid_arg, sizeof(sc->uid_arg), "--uid=%lu", (unsigned long)res->pw_uid);
+        sc->key_arg = "--with-key=host+tpm2";
+        sc->scoped = 1;
+        return;
+    }
+    sc->key_arg = "--with-key=tpm2";
+    sc->scoped = 0;
 }
 
 static int wait_child(pid_t pid, int *status_out) {
@@ -194,7 +231,8 @@ static int read_up_to(int fd, void *out, size_t cap, size_t *out_len, int *overf
 }
 
 int ff_tpm_available(void) {
-    return (access(FF_TPM_DEV, R_OK | W_OK) == 0 &&
+    /* Existence, not our own access: unprivileged callers reach the TPM via systemd. */
+    return (access(FF_TPM_DEV, F_OK) == 0 &&
             access(FF_SYSTEMD_CREDS, X_OK) == 0) ? 1 : 0;
 }
 
@@ -250,15 +288,18 @@ int ff_tpm_seal_buf(const void *in, size_t in_len, const char *cred_name,
         redirect_to_devnull(STDOUT_FILENO, O_WRONLY);
         redirect_to_devnull(STDERR_FILENO, O_WRONLY);
 
-        char *const argv[] = {
-            (char *)"systemd-creds",
-            (char *)"encrypt",
-            (char *)"--with-key=tpm2",
-            name_arg,
-            (char *)"-",
-            tmp_path,
-            NULL
-        };
+        struct cred_scope sc;
+        get_cred_scope(&sc);
+        char *argv[8];
+        int ai = 0;
+        argv[ai++] = (char *)"systemd-creds";
+        argv[ai++] = (char *)"encrypt";
+        if (sc.scoped) argv[ai++] = sc.uid_arg;
+        argv[ai++] = (char *)sc.key_arg;
+        argv[ai++] = name_arg;
+        argv[ai++] = (char *)"-";
+        argv[ai++] = tmp_path;
+        argv[ai] = NULL;
         char *const envp[] = {
             (char *)"PATH=/usr/bin:/bin",
             NULL
@@ -279,6 +320,17 @@ int ff_tpm_seal_buf(const void *in, size_t in_len, const char *cred_name,
         return -1;
     }
 
+    if (geteuid() == 0) {
+        /* Sealed by root (fastface seal-*) for the daemon: hand the file to its account. */
+        struct passwd pwd;
+        struct passwd *res = NULL;
+        char pbuf[1024];
+        if (getpwnam_r(FF_DAEMON_USER_NAME, &pwd, pbuf, sizeof(pbuf), &res) == 0 && res &&
+            chown(tmp_path, res->pw_uid, res->pw_gid) != 0) {
+            unlink(tmp_path);
+            return -1;
+        }
+    }
     if (chmod(tmp_path, 0600) != 0 || rename(tmp_path, out_path) != 0) {
         unlink(tmp_path);
         return -1;
@@ -320,14 +372,17 @@ int ff_tpm_unseal_buf(const char *in_path, const char *cred_name,
         redirect_to_devnull(STDIN_FILENO, O_RDONLY);
         redirect_to_devnull(STDERR_FILENO, O_WRONLY);
 
-        char *const argv[] = {
-            (char *)"systemd-creds",
-            (char *)"decrypt",
-            name_arg,
-            (char *)in_path,
-            (char *)"-",
-            NULL
-        };
+        struct cred_scope sc;
+        get_cred_scope(&sc);
+        char *argv[7];
+        int ai = 0;
+        argv[ai++] = (char *)"systemd-creds";
+        argv[ai++] = (char *)"decrypt";
+        if (sc.scoped) argv[ai++] = sc.uid_arg;
+        argv[ai++] = name_arg;
+        argv[ai++] = (char *)in_path;
+        argv[ai++] = (char *)"-";
+        argv[ai] = NULL;
         char *const envp[] = {
             (char *)"PATH=/usr/bin:/bin",
             NULL
@@ -373,7 +428,10 @@ int ff_templates_load_any(const char *store_dir, const char *user,
     }
 
     struct stat sb;
-    if (stat(cred_path, &sb) == 0) {
+    if (lstat(cred_path, &sb) == 0) {
+        if (!S_ISREG(sb.st_mode)) {
+            return -1;
+        }
         struct ff_template_store tmp;
         size_t got = 0;
         if (ff_tpm_unseal_buf(cred_path, FF_TPL_CRED_NAME,

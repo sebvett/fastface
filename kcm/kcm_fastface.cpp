@@ -19,10 +19,8 @@ K_PLUGIN_CLASS_WITH_JSON(FastfaceKcm, "kcm_fastface.json")
 namespace
 {
 constexpr uint32_t kDefaultVerifyTimeoutMs = 5000;
-constexpr uint32_t kDefaultEnrollTimeoutMs = 15000;
 constexpr int kQuickSocketTimeoutMs = 5000;
 constexpr int kVerifySocketTimeoutMs = 10000;
-constexpr int kEnrollSocketTimeoutMs = 20000;
 }
 
 FastfaceKcm::FastfaceKcm(QObject *parent, const KPluginMetaData &metaData)
@@ -297,6 +295,16 @@ bool FastfaceKcm::sshBypass() const
     return m_sshBypass;
 }
 
+bool FastfaceKcm::lockOnSpoof() const
+{
+    return m_lockOnSpoof;
+}
+
+bool FastfaceKcm::lockOnImpostor() const
+{
+    return m_lockOnImpostor;
+}
+
 void FastfaceKcm::refreshStatus()
 {
     sendRequest(FF_REQ_STATUS, m_activeFlags, 0, kQuickSocketTimeoutMs);
@@ -304,7 +312,7 @@ void FastfaceKcm::refreshStatus()
 
 void FastfaceKcm::enroll()
 {
-    sendRequest(FF_REQ_ENROLL, m_activeFlags, kDefaultEnrollTimeoutMs, kEnrollSocketTimeoutMs);
+    runPrivilegedHelper(FF_REQ_ENROLL);
 }
 
 void FastfaceKcm::testVerify()
@@ -314,11 +322,78 @@ void FastfaceKcm::testVerify()
 
 void FastfaceKcm::deleteTemplates()
 {
-    sendRequest(FF_REQ_DELETE, m_activeFlags, 0, kQuickSocketTimeoutMs);
+    runPrivilegedHelper(FF_REQ_DELETE);
+}
+
+/*
+ * fastfaced only accepts enroll/delete from root. Go through pkexec so polkit makes the
+ * user re-authenticate (auth_self) before the set of faces that unlock the account changes.
+ */
+void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type)
+{
+    if (m_busy) {
+        return;
+    }
+    const QString helper = QFile::exists(QStringLiteral("/usr/libexec/fastface-enroll-helper"))
+        ? QStringLiteral("/usr/libexec/fastface-enroll-helper")
+        : QStringLiteral("/usr/local/libexec/fastface-enroll-helper");
+
+    m_pendingType = type;
+    setBusy(true);
+
+    auto *proc = new QProcess(this);
+    m_helperProc = proc;
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc, type](int exitCode, QProcess::ExitStatus st) {
+        const QString out = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+        proc->deleteLater();
+        m_helperProc = nullptr;
+
+        static const QRegularExpression re(
+            QStringLiteral("^status=(\\d+) ir=(\\d+) rgb=(\\d+) message=(.*)$"),
+            QRegularExpression::MultilineOption);
+        const auto m = re.match(out);
+        if (st == QProcess::NormalExit && m.hasMatch()) {
+            const auto status = static_cast<uint16_t>(m.captured(1).toUInt());
+            const QString msg = m.captured(4);
+            m_lastStatus = status;
+            m_hasResult = (type == FF_REQ_ENROLL);
+            m_lastLatencyMs = 0;
+            m_lastIdentityScore = 0.0;
+            m_lastLiveScore = 0.0;
+            m_lastBlinkSeen = false;
+            m_lastUsedIrOnly = false;
+            if (status == FF_RESP_OK && type == FF_REQ_DELETE) {
+                m_lastMessage = i18n("Face templates deleted.");
+            } else {
+                m_lastMessage = msg.isEmpty() ? statusSummary(status) : msg;
+            }
+        } else if (exitCode == 126 || exitCode == 127) {
+            /* pkexec: authentication dismissed or not authorized. */
+            m_lastStatus = static_cast<int>(FF_RESP_DENIED);
+            m_hasResult = false;
+            m_lastMessage = i18n("Authentication is required to change enrolled faces.");
+        } else {
+            m_lastStatus = static_cast<int>(FF_RESP_ERROR);
+            m_hasResult = false;
+            m_lastMessage = i18n("Failed to run fastface-enroll-helper.");
+        }
+        Q_EMIT resultChanged();
+        setBusy(false);
+        refreshStatus();
+    });
+    proc->start(QStringLiteral("pkexec"),
+                { helper, type == FF_REQ_ENROLL ? QStringLiteral("enroll") : QStringLiteral("delete") });
 }
 
 void FastfaceKcm::cancelOperation()
 {
+    if (m_helperProc) {
+        /* The helper runs as root; we cannot signal it, but it aborts on "cancel" / stdin EOF. */
+        m_helperProc->write("cancel\n");
+        m_helperProc->closeWriteChannel();
+        return;
+    }
     if (!m_busy || m_cancelSocket) {
         return;
     }
@@ -355,7 +430,8 @@ void FastfaceKcm::cancelOperation()
 
 void FastfaceKcm::setOption(quint32 flag, bool enabled)
 {
-    const uint32_t allowedMask = FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS;
+    const uint32_t allowedMask = FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS |
+                                 FF_FLAG_LOCK_ON_SPOOF | FF_FLAG_LOCK_ON_IMPOSTOR;
     if ((flag & ~allowedMask) != 0 || flag == 0) {
         return;
     }
@@ -528,16 +604,22 @@ void FastfaceKcm::handleResponse(const struct ff_response &resp)
     const bool nextDarkIr = (resp.flags & FF_FLAG_ALLOW_DARK_IR) != 0;
     const bool nextRaceFprintd = (resp.flags & FF_FLAG_RACE_FPRINTD) != 0;
     const bool nextSshBypass = (resp.flags & FF_FLAG_SSH_BYPASS) != 0;
+    const bool nextLockSpoof = (resp.flags & FF_FLAG_LOCK_ON_SPOOF) != 0;
+    const bool nextLockImpostor = (resp.flags & FF_FLAG_LOCK_ON_IMPOSTOR) != 0;
     const bool optsChanged =
         m_activeFlags != resp.flags ||
         m_allowDarkIr != nextDarkIr ||
         m_raceFprintd != nextRaceFprintd ||
-        m_sshBypass != nextSshBypass;
+        m_sshBypass != nextSshBypass ||
+        m_lockOnSpoof != nextLockSpoof ||
+        m_lockOnImpostor != nextLockImpostor;
 
     m_activeFlags = resp.flags;
     m_allowDarkIr = nextDarkIr;
     m_raceFprintd = nextRaceFprintd;
     m_sshBypass = nextSshBypass;
+    m_lockOnSpoof = nextLockSpoof;
+    m_lockOnImpostor = nextLockImpostor;
 
     if (optsChanged) {
         Q_EMIT optionsChanged();
@@ -632,6 +714,8 @@ QString FastfaceKcm::statusSummary(uint16_t status)
         return i18n("Request denied by fastfaced.");
     case FF_RESP_CANCELLED:
         return i18n("Operation cancelled.");
+    case FF_RESP_LOCKED_OUT:
+        return i18n("Face authentication is locked after too many failed attempts. Sign in with your password to re-enable it.");
     case FF_RESP_ERROR:
     default:
         return i18n("Daemon reported an error.");

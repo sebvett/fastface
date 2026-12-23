@@ -1,0 +1,2 @@
+# Unprivileged account for fastfaced (camera access via SupplementaryGroups=video).
+u fastface - "fastface face authentication daemon" - -

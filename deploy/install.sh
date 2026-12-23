@@ -23,13 +23,19 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="/var/lib/fastface/pam-backup-${STAMP}"
 
 echo "[1/7] Installing binaries, HUD, PAM module, and models..."
-install -d -m 0755 /usr/local/bin /usr/local/lib64/security /etc/systemd/user
+install -d -m 0755 /usr/local/bin /usr/local/libexec /usr/local/lib64/security /etc/systemd/user /etc/sysusers.d
 install -d -m 0755 /var/lib/fastface /var/lib/fastface/models
-install -d -m 0700 /var/lib/fastface/templates
+install -d -m 0700 /var/lib/fastface/templates /var/lib/fastface/secrets
+
+# fastfaced runs as an unprivileged "fastface" account.
+install -m 0644 "$REPO_DIR/deploy/fastface.sysusers" /etc/sysusers.d/fastface.conf
+systemd-sysusers /etc/sysusers.d/fastface.conf
 
 install -m 0755 "$REPO_DIR/build/fastface" /usr/local/bin/fastface
 install -m 0755 "$REPO_DIR/build/fastfaced" /usr/local/bin/fastfaced
 install -m 0755 "$REPO_DIR/build/pam_fastface.so" /usr/local/lib64/security/pam_fastface.so
+# Enroll/delete go through this helper under pkexec (the daemon only accepts them from root).
+install -m 0755 "$REPO_DIR/build/fastface-enroll-helper" /usr/local/libexec/fastface-enroll-helper
 if [[ -f "$REPO_DIR/build/fastface-hud" ]]; then
     install -m 0755 "$REPO_DIR/build/fastface-hud" /usr/local/bin/fastface-hud
     install -m 0644 "$REPO_DIR/deploy/fastface-hud.service" /etc/systemd/user/fastface-hud.service
@@ -60,9 +66,13 @@ else
     echo "  (warning: no user.fftpl found at $TARGET_HOME/.local/share/fastface/user.fftpl)"
 fi
 if [[ -f "$TARGET_HOME/.local/share/fastface/calibration.bin" ]]; then
-    install -m 0600 "$TARGET_HOME/.local/share/fastface/calibration.bin" /var/lib/fastface/calibration.bin
+    install -m 0644 "$TARGET_HOME/.local/share/fastface/calibration.bin" /var/lib/fastface/calibration.bin
     echo "  -> /var/lib/fastface/calibration.bin"
 fi
+# The daemon no longer runs as root: it owns its template/secret stores and only reads
+# calibration and models (root-owned, world-readable, not secret).
+chown -R fastface:fastface /var/lib/fastface/templates /var/lib/fastface/secrets
+[[ -f /var/lib/fastface/calibration.bin ]] && chmod 0644 /var/lib/fastface/calibration.bin
 
 echo "[3/7] Disabling conflicting irlume units (keeping irlume package installed for comparison)..."
 for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
@@ -221,7 +231,7 @@ fi
 
 echo "[7/7] Relabeling SELinux contexts..."
 if command -v restorecon >/dev/null 2>&1; then
-    restorecon -Rv /usr/local/bin/fastface /usr/local/bin/fastfaced /usr/local/bin/fastface-hud /usr/local/lib64/security/pam_fastface.so /var/lib/fastface /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/kde-face /etc/pam.d/plasmalogin /etc/xdg/kscreenlockerrc /etc/systemd/system/fastfaced.service /etc/systemd/user/fastface-hud.service >/dev/null 2>&1 || true
+    restorecon -Rv /usr/local/bin/fastface /usr/local/bin/fastfaced /usr/local/libexec/fastface-enroll-helper /usr/local/bin/fastface-hud /usr/local/lib64/security/pam_fastface.so /var/lib/fastface /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/kde /etc/pam.d/kde-face /etc/pam.d/plasmalogin /etc/xdg/kscreenlockerrc /etc/systemd/system/fastfaced.service /etc/systemd/user/fastface-hud.service >/dev/null 2>&1 || true
 fi
 
 echo "Done! Backup saved at $BACKUP_DIR"

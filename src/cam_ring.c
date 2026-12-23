@@ -89,6 +89,31 @@ static void *cam_open_thread(void *arg) {
         cam_dev_close(c);
         return NULL;
     }
+    /*
+     * VIDIOC_S_FMT may legitimately adjust the format, and a hostile or unexpected
+     * USB device can advertise anything. Downstream code indexes frames as
+     * height * bytesperline inside fixed-size buffers, so reject any negotiated
+     * format that would not fit rather than trusting it.
+     */
+    {
+        uint32_t req_fmt = c->pixfmt;
+        uint32_t got_fmt = fmt.fmt.pix.pixelformat;
+        uint32_t w = fmt.fmt.pix.width;
+        uint32_t h = fmt.fmt.pix.height;
+        uint32_t bpl = fmt.fmt.pix.bytesperline;
+        uint32_t bpp = (got_fmt == V4L2_PIX_FMT_YUYV) ? 2u : 1u;
+        size_t cap = (got_fmt == V4L2_PIX_FMT_YUYV) ? (size_t)FF_RGB_BYTES : (size_t)FF_IR_BYTES;
+        if (got_fmt != req_fmt ||
+            (got_fmt != V4L2_PIX_FMT_GREY && got_fmt != V4L2_PIX_FMT_YUYV) ||
+            w == 0 || h == 0 || w > 4096 || h > 4096 ||
+            bpl < w * bpp || bpl > w * bpp + 4096u ||
+            (size_t)h * (size_t)bpl > cap) {
+            fprintf(stderr, "[%s] rejecting negotiated format fourcc=0x%08x %ux%u bpl=%u\n",
+                    c->name, got_fmt, w, h, bpl);
+            cam_dev_close(c);
+            return NULL;
+        }
+    }
     c->width = fmt.fmt.pix.width;
     c->height = fmt.fmt.pix.height;
     c->pixfmt = fmt.fmt.pix.pixelformat;
@@ -279,9 +304,20 @@ static void *capture_thread_fn(void *arg) {
 
             double arrive = ff_now_ms();
             double ktime = tv_to_ms(buf.timestamp);
+            if (buf.index >= (uint32_t)c->nbufs) {
+                continue;
+            }
             const uint8_t *src = (const uint8_t *)c->bufs[buf.index].start;
             size_t max_bytes = is_ir[p] ? FF_IR_BYTES : FF_RGB_BYTES;
-            size_t copy_bytes = buf.bytesused < max_bytes ? buf.bytesused : max_bytes;
+            size_t frame_bytes = (size_t)c->height * (size_t)c->bytesperline;
+            if (buf.bytesused > c->bufs[buf.index].length ||
+                buf.bytesused < frame_bytes || frame_bytes > max_bytes ||
+                (buf.flags & V4L2_BUF_FLAG_ERROR)) {
+                /* Short, oversized or corrupt frame: drop it instead of reading past valid data. */
+                (void)xioctl(c->fd, VIDIOC_QBUF, &buf);
+                continue;
+            }
+            size_t copy_bytes = frame_bytes;
             double luma = compute_luma(c->pixfmt, src, copy_bytes);
 
             if (c->frames == 0) {

@@ -17,4 +17,16 @@
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/fastface-pam-ctl</annotate>
   </action>
+
+  <action id="uk.sebvett.fastface.enroll">
+    <description>Enroll or remove your face for fastface authentication</description>
+    <message>Authentication is required to change which faces can unlock your account</message>
+    <icon_name>preferences-desktop-user-password</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/fastface-enroll-helper</annotate>
+  </action>
 </policyconfig>

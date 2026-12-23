@@ -5,26 +5,56 @@ MODEL_DIR="${FASTFACE_MODEL_DIR:-/var/lib/fastface/models}"
 mkdir -p "$MODEL_DIR"
 
 YUNET_URL="https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+YUNET_SHA256="8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+
 MBF_ZIP_URL="https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip"
+MBF_SHA256="9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f"
+
+verify_sha256() {
+    local file="$1"
+    local expected="$2"
+    echo "${expected}  ${file}" | sha256sum -c --status
+}
 
 if [[ ! -s "$MODEL_DIR/face_detection_yunet_2023mar.onnx" ]]; then
     echo "Downloading face_detection_yunet_2023mar.onnx..."
     curl -fsSL -o "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp" "$YUNET_URL"
+    if ! verify_sha256 "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp" "$YUNET_SHA256"; then
+        rm -f "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp"
+        echo "ERROR: SHA-256 verification failed for face_detection_yunet_2023mar.onnx" >&2
+        exit 1
+    fi
     chmod 0644 "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp"
     mv "$MODEL_DIR/face_detection_yunet_2023mar.onnx.tmp" "$MODEL_DIR/face_detection_yunet_2023mar.onnx"
 else
-    echo "OK: face_detection_yunet_2023mar.onnx already present"
+    if verify_sha256 "$MODEL_DIR/face_detection_yunet_2023mar.onnx" "$YUNET_SHA256"; then
+        echo "OK: face_detection_yunet_2023mar.onnx verified (SHA-256)"
+    else
+        echo "ERROR: SHA-256 mismatch for existing face_detection_yunet_2023mar.onnx" >&2
+        exit 1
+    fi
 fi
 
 if [[ ! -s "$MODEL_DIR/w600k_mbf.onnx" ]]; then
     echo "Downloading w600k_mbf.onnx (InsightFace buffalo_sc)..."
     TMPZIP="$(mktemp /tmp/fastface-mbf.XXXXXX.zip)"
-    trap 'rm -f "$TMPZIP"' EXIT
+    TMPDIR="$(mktemp -d /tmp/fastface-mbf.XXXXXX)"
+    trap 'rm -rf "$TMPZIP" "$TMPDIR"' EXIT
     curl -fsSL -o "$TMPZIP" "$MBF_ZIP_URL"
-    unzip -o -j "$TMPZIP" "w600k_mbf.onnx" -d "$MODEL_DIR"
-    chmod 0644 "$MODEL_DIR/w600k_mbf.onnx"
+    unzip -o -j "$TMPZIP" "w600k_mbf.onnx" -d "$TMPDIR"
+    if ! verify_sha256 "$TMPDIR/w600k_mbf.onnx" "$MBF_SHA256"; then
+        echo "ERROR: SHA-256 verification failed for w600k_mbf.onnx" >&2
+        exit 1
+    fi
+    chmod 0644 "$TMPDIR/w600k_mbf.onnx"
+    mv "$TMPDIR/w600k_mbf.onnx" "$MODEL_DIR/w600k_mbf.onnx"
 else
-    echo "OK: w600k_mbf.onnx already present"
+    if verify_sha256 "$MODEL_DIR/w600k_mbf.onnx" "$MBF_SHA256"; then
+        echo "OK: w600k_mbf.onnx verified (SHA-256)"
+    else
+        echo "ERROR: SHA-256 mismatch for existing w600k_mbf.onnx" >&2
+        exit 1
+    fi
 fi
 
-echo "Models ready in $MODEL_DIR"
+echo "Models verified and ready in $MODEL_DIR"

@@ -27,12 +27,25 @@
 #include <time.h>
 #include <unistd.h>
 
-extern char **environ;
-
 #define FF_PAM_DEFAULT_TIMEOUT_MS 2500
 #define FF_PAM_MIN_TIMEOUT_MS     100
 #define FF_PAM_MAX_TIMEOUT_MS     60000
 #define FF_FPRINTD_VERIFY_PATH    "/usr/bin/fprintd-verify"
+#define FF_LOGINCTL_PATH          "/usr/bin/loginctl"
+#define FF_DAEMON_USER            FF_DAEMON_USER_NAME
+#define FF_PAM_DATA_FACE_OK       "pam_fastface_bio_ok"
+
+/*
+ * Children of this module run with root privileges but would otherwise inherit the
+ * environment of whoever invoked sudo/su/pkexec. Never pass that through: variables
+ * such as LD_PRELOAD or DBUS_SYSTEM_BUS_ADDRESS would let the caller run code as
+ * root or impersonate fprintd. Always exec with this fixed environment.
+ */
+static char *const ff_child_envp[] = {
+    (char *)"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+    (char *)"LANG=C",
+    NULL
+};
 
 struct ff_pam_opts {
     const char *socket_path;
@@ -172,11 +185,12 @@ static pid_t spawn_fprintd(const char *user) {
             if (devnull > STDERR_FILENO) close(devnull);
         }
         char *const argv[] = {
-            "fprintd-verify",
+            (char *)"fprintd-verify",
+            (char *)"--",
             (char *)user,
             NULL
         };
-        execve(FF_FPRINTD_VERIFY_PATH, argv, environ);
+        execve(FF_FPRINTD_VERIFY_PATH, argv, ff_child_envp);
         _exit(127);
     }
     /* Best effort to ensure process group exists before any kill(-pid, ...). */
@@ -330,17 +344,120 @@ static const char *get_pam_service(pam_handle_t *pamh) {
     return "auth";
 }
 
+static void lock_current_session(const struct ff_pam_opts *opts) {
+    /* Only lock to the password screen via loginctl; never disables password login. */
+    pid_t pid = fork();
+    if (pid < 0) {
+        pam_dbg(opts, "lock_session fork failed: %s", strerror(errno));
+        return;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        /* No session-id argument: loginctl locks the caller's own session, which it
+         * resolves from our cgroup, so the invoker cannot redirect it via the environment. */
+        char *const argv[] = {
+            (char *)"loginctl", (char *)"lock-session", NULL
+        };
+        execve(FF_LOGINCTL_PATH, argv, ff_child_envp);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    pam_dbg(opts, "lock_session executed (status=%d)", st);
+}
+
 static void maybe_apply_kwallet_hook(pam_handle_t *pamh, const struct ff_pam_opts *opts,
                                      struct ff_response *resp) {
-    if (!opts->kwallet_hook || !resp) return;
-    resp->auth_token[FF_AUTHTOK_MAX - 1] = '\0';
-    if (resp->auth_token[0] != '\0') {
-        int rc = pam_set_item(pamh, PAM_AUTHTOK, resp->auth_token);
-        pam_dbg(opts, "kwallet_hook applied PAM_AUTHTOK (rc=%d)", rc);
-        explicit_bzero(resp->auth_token, sizeof(resp->auth_token));
-    } else {
-        pam_dbg(opts, "kwallet_hook enabled (no sealed token returned)");
+    if (!resp) return;
+    if (opts->kwallet_hook) {
+        resp->auth_token[FF_AUTHTOK_MAX - 1] = '\0';
+        if (resp->auth_token[0] != '\0') {
+            int rc = pam_set_item(pamh, PAM_AUTHTOK, resp->auth_token);
+            pam_dbg(opts, "kwallet_hook applied PAM_AUTHTOK (rc=%d)", rc);
+        } else {
+            pam_dbg(opts, "kwallet_hook enabled (no sealed token returned)");
+        }
     }
+    explicit_bzero(resp->auth_token, sizeof(resp->auth_token));
+}
+
+/* The daemon socket lives in a root-owned directory, but verify the peer anyway so a
+ * misconfigured socket= path can never let an arbitrary process answer "verified". */
+static int daemon_peer_trusted(int fd) {
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || len != sizeof(cred)) {
+        return 0;
+    }
+    if (cred.uid == 0) return 1;
+    struct passwd pwd;
+    struct passwd *res = NULL;
+    char buf[1024];
+    if (getpwnam_r(FF_DAEMON_USER, &pwd, buf, sizeof(buf), &res) == 0 && res &&
+        res->pw_uid == cred.uid && cred.uid != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void face_ok_cleanup(pam_handle_t *pamh, void *data, int error_status) {
+    (void)pamh;
+    (void)data;
+    (void)error_status;
+}
+
+static int finish_success(pam_handle_t *pamh, const struct ff_pam_opts *opts,
+                          struct ff_response *resp) {
+    static int marker = 1;
+    /* Tell pam_sm_setcred that biometrics, not a password, authenticated this handle. */
+    (void)pam_set_data(pamh, FF_PAM_DATA_FACE_OK, &marker, face_ok_cleanup);
+    maybe_apply_kwallet_hook(pamh, opts, resp);
+    return PAM_SUCCESS;
+}
+
+/* Blocking request with a short deadline, used outside the interactive auth loop. */
+static int simple_request(const char *socket_path, const struct ff_request *req,
+                          struct ff_response *resp) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (!socket_path || strlen(socket_path) >= sizeof(addr.sun_path)) return -1;
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, socket_path, strlen(socket_path) + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || !daemon_peer_trusted(fd)) {
+        close(fd);
+        return -1;
+    }
+    const uint8_t *wp = (const uint8_t *)req;
+    size_t off = 0;
+    while (off < sizeof(*req)) {
+        ssize_t w = send(fd, wp + off, sizeof(*req) - off, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); return -1; }
+        off += (size_t)w;
+    }
+    uint8_t *rp = (uint8_t *)resp;
+    off = 0;
+    while (off < sizeof(*resp)) {
+        ssize_t r = read(fd, rp + off, sizeof(*resp) - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { close(fd); return -1; }
+        off += (size_t)r;
+    }
+    close(fd);
+    explicit_bzero(resp->auth_token, sizeof(resp->auth_token));
+    return (resp->magic == FF_PROTO_MAGIC && resp->version == FF_PROTO_VERSION) ? 0 : -1;
 }
 
 int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv) {
@@ -358,7 +475,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         pam_dbg(&opts, "failed to get PAM user");
         return PAM_IGNORE;
     }
-    if (strlen(user) >= FF_USER_MAX) {
+    if (user[0] == '-' || strlen(user) >= FF_USER_MAX) {
         pam_dbg(&opts, "username too long");
         return PAM_IGNORE;
     }
@@ -512,8 +629,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                                 hud_send_line(hud_fd, "DONE ok\n");
                                 close(hud_fd);
                                 hud_fd = -1;
-                                maybe_apply_kwallet_hook(pamh, &opts, &resp);
-                                return PAM_SUCCESS;
+                                return finish_success(pamh, &opts, &resp);
                             }
                             /* Clear consumed buffer to avoid re-matching */
                             hud_off = 0;
@@ -602,6 +718,11 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                     }
                 }
                 if (sock_fd >= 0 && resp_off == sizeof(resp)) {
+                    if (!daemon_peer_trusted(sock_fd)) {
+                        pam_dbg(&opts, "ignoring response from untrusted socket peer");
+                        resp.status = FF_RESP_DENIED;
+                        resp.flags = 0;
+                    }
                     close(sock_fd);
                     sock_fd = -1;
                     sock_state = FF_SOCK_DONE;
@@ -617,13 +738,18 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         if (!opts.confirm || user_confirmed) {
                             hud_send_line(hud_fd, "DONE ok\n");
                             if (hud_fd >= 0) close(hud_fd);
-                            maybe_apply_kwallet_hook(pamh, &opts, &resp);
-                            return PAM_SUCCESS;
+                            return finish_success(pamh, &opts, &resp);
                         }
                         /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
                     } else {
                         pam_dbg(&opts, "face verification failed status=%u msg=%s",
                                 resp.status, resp.message);
+                        if ((resp.flags & FF_RESP_FLAG_LOCK_SESSION) != 0 &&
+                            (resp.status == FF_RESP_SPOOF || resp.status == FF_RESP_NO_MATCH) &&
+                            !cancelled) {
+                            pam_dbg(&opts, "daemon requested session lock (status=%u)", resp.status);
+                            lock_current_session(&opts);
+                        }
                     }
                 }
             }
@@ -644,8 +770,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                     if (!opts.confirm || user_confirmed) {
                         hud_send_line(hud_fd, "DONE ok\n");
                         if (hud_fd >= 0) close(hud_fd);
-                        maybe_apply_kwallet_hook(pamh, &opts, &resp);
-                        return PAM_SUCCESS;
+                        return finish_success(pamh, &opts, &resp);
                     }
                     /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
                 } else {
@@ -666,9 +791,40 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
 }
 
 int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv) {
-    (void)pamh;
-    (void)flags;
-    (void)argc;
-    (void)argv;
+    /*
+     * pam_setcred() is only called after the whole auth stack succeeded. If that
+     * success did not come from us (password, or fingerprint via another module),
+     * a human just proved who they are: clear any biometric lockout for this user.
+     */
+    int action = flags & (PAM_ESTABLISH_CRED | PAM_REINITIALIZE_CRED | PAM_REFRESH_CRED);
+    if (action == 0) return PAM_SUCCESS;
+
+    const void *marker = NULL;
+    if (pam_get_data(pamh, FF_PAM_DATA_FACE_OK, &marker) == PAM_SUCCESS && marker != NULL) {
+        return PAM_SUCCESS;
+    }
+
+    struct ff_pam_opts opts;
+    parse_opts(argc, argv, &opts);
+    const void *item = NULL;
+    if (pam_get_item(pamh, PAM_USER, &item) != PAM_SUCCESS || item == NULL) {
+        return PAM_SUCCESS;
+    }
+    const char *user = (const char *)item;
+    if (user[0] == '\0' || user[0] == '-' || strlen(user) >= FF_USER_MAX) {
+        return PAM_SUCCESS;
+    }
+
+    struct ff_request req;
+    memset(&req, 0, sizeof(req));
+    req.magic = FF_PROTO_MAGIC;
+    req.version = FF_PROTO_VERSION;
+    req.type = FF_REQ_RESET;
+    memcpy(req.user, user, strlen(user) + 1);
+    struct ff_response resp;
+    memset(&resp, 0, sizeof(resp));
+    if (simple_request(opts.socket_path, &req, &resp) == 0) {
+        pam_dbg(&opts, "cleared biometric lockout after non-biometric auth (status=%u)", resp.status);
+    }
     return PAM_SUCCESS;
 }

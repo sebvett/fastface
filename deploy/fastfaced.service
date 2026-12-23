@@ -8,12 +8,21 @@ ExecStart=/usr/local/bin/fastfaced --socket /run/fastface/fastfaced.sock --store
 Restart=on-failure
 RestartSec=2
 
+# Runs unprivileged. Only root (the PAM module) may request the sealed KWallet token,
+# and only root may enroll/delete/reset (see fastface-enroll-helper).
+User=fastface
+Group=fastface
+SupplementaryGroups=video
+
 RuntimeDirectory=fastface
 RuntimeDirectoryMode=0755
-StateDirectory=fastface
-StateDirectoryMode=0755
+# Only these subdirectories are owned and writable by the daemon. /var/lib/fastface
+# itself, the models and calibration stay root-owned and read-only to it.
+StateDirectory=fastface/templates fastface/secrets
+StateDirectoryMode=0700
 
-SupplementaryGroups=video tss
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
 
 PrivateTmp=yes
 NoNewPrivileges=yes
@@ -21,12 +30,22 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 LockPersonality=yes
 RestrictRealtime=yes
-ReadWritePaths=/var/lib/fastface /run/fastface
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @reboot @swap @clock @debug @cpu-emulation @obsolete @raw-io
+SystemCallErrorNumber=EPERM
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

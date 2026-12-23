@@ -8,6 +8,7 @@
 #define FF_DEFAULT_SOCKET    "/run/fastface/fastfaced.sock"
 #define FF_DEFAULT_STORE_DIR   "/var/lib/fastface/templates"
 #define FF_DEFAULT_SECRETS_DIR "/var/lib/fastface/secrets"
+#define FF_DAEMON_USER_NAME    "fastface"
 #define FF_USER_MAX            64
 #define FF_PATH_MAX            256
 #define FF_MSG_MAX             128
@@ -20,6 +21,7 @@ enum ff_req_type {
     FF_REQ_CANCEL = 4,
     FF_REQ_DELETE = 5,
     FF_REQ_CONFIG = 6,
+    FF_REQ_RESET  = 7, /* root only: clear biometric lockout after a non-biometric login */
 };
 
 enum ff_resp_status {
@@ -33,6 +35,7 @@ enum ff_resp_status {
     FF_RESP_DENIED       = 7,
     FF_RESP_ERROR        = 8,
     FF_RESP_CANCELLED    = 9,
+    FF_RESP_LOCKED_OUT   = 10, /* too many failed matches; password required to re-enable */
 };
 
 /* Request / config flags */
