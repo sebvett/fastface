@@ -15,7 +15,7 @@
 | `timeout=<ms>` | `2500` | Per-request verification deadline (`100..5000`) |
 | `race_fprintd` | off | Race `/usr/bin/fprintd-verify` in parallel with face verification |
 | `confirm` | off | Require explicit Enter confirmation via `fastface-hud` (e.g. `sudo`, `polkit-1`) |
-| `factors=` | `face,enter` with `confirm` | Steps after the face match: `face,enter`, `face,hand`, `face,finger` or `face,finger,enter`. `hand` and `finger` are checked by root from hardware; `enter` comes from the HUD and only proves presence. Replaces `confirm` (= `face,enter`) and `gesture_confirm` (= `face,hand`) |
+| `factors=` | `face,enter` with `confirm` | Steps for `sudo` and `polkit-1`. The face is always required; add any of `finger`, `hand`, `turn` (of the head) and `enter`, e.g. `face,hand` or `face,turn,enter`. All but `enter` are checked by root from hardware; `enter` comes from the HUD and only proves presence. Replaces `confirm` (= `face,enter`) and `gesture_confirm` (= `face,hand`) |
 | `gesture_confirm` | off | Legacy, same as `factors=face,hand`. Approve by raising an open hand beside your face, checked by `fastfaced` from the camera. Replaces `confirm`; the HUD becomes display-only, so user-level software cannot approve. Needs the palm model (`fastface-fetch-models`) |
 | `no_hud` | off | Skip connecting to `fastface-hud.sock` (used for lockscreen `kde-face`) |
 | `no_ssh_bypass` | off | Disable automatic SSH/remote session bypass (not recommended) |

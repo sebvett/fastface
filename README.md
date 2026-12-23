@@ -34,7 +34,7 @@ Sub-500 ms, continuous-video, dual-camera (850 nm IR + RGB) face authentication 
 | Detector model | `face_detection_yunet_2023mar.onnx` | 228 KB, fixed `640×640` input |
 | ONNX CPU threads | `4` | `inter_op=1`, `ORT_ENABLE_ALL` |
 | Lit / dark cosine threshold | `0.42` / `0.42` | Genuine: `0.69–0.77`, tested impostors: `0.02–0.23` |
-| Require head turn | Off | `fastface-pam-ctl face-check enhanced`; applies to every face unlock, lit or dark. Simulated flat prints, moved, tilted or shaken: none passed. Not tested on real prints or masks |
+| Require head turn | Off | A step for `sudo` and admin prompts only: `fastface-pam-ctl factors face,turn`; works lit or dark. Simulated flat prints, moved, tilted or shaken: none passed. Not tested on real prints or masks |
 | Dark IR-only luma threshold | `20.0` | RGB Y-plane below `20` falls back to IR-only + temporal PAD (5 matching frames instead of 3); a missing or busy RGB camera is refused, not treated as dark |
 | Stereo sync tolerance | `5.0 ms` | Measured steady-state jitter is `0.4–0.6 ms` |
 | Scan timeout (`sudo`/`polkit-1`) | `30 s` | `Esc` cancels immediately to password; Enter wait is indefinite |

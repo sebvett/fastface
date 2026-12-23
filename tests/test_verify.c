@@ -19,9 +19,10 @@ struct step {
     double pause_ms;     /* extra time before this frame */
     float turn;          /* nose out of place for a flat picture, in eye distances */
     int   posed;         /* hold still apart from `turn` */
+    int   hand;          /* an open hand raised beside the face */
 };
 
-static struct step g_steps[80];
+static struct step g_steps[160];
 static int g_n, g_pos, g_rgb_fd = 5, g_pass, g_fail, g_searches;
 static char g_used_ir[FF_PATH_MAX], g_used_rgb[FF_PATH_MAX];
 static double g_t;
@@ -125,10 +126,39 @@ int __wrap_ff_rec_embed_112(struct ff_face_pipe *p, const uint8_t *c, float *e) 
 int __wrap_ff_face_pipe_emb_dim(const struct ff_face_pipe *p) { (void)p; return FF_EMB_DIM; }
 const char *__wrap_ff_face_pipe_rec_name(const struct ff_face_pipe *p) { (void)p; return "stub"; }
 
+int __wrap_ff_face_pipe_has_palm(const struct ff_face_pipe *p);
+int __wrap_ff_detect_palm_grey(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
+                               float t, struct ff_palm_det *o, int m);
+int __wrap_ff_detect_palm_yuyv(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
+                               float t, struct ff_palm_det *o, int m);
+static int put_palm(const struct ff_face_det *f, struct ff_palm_det *o) {
+    if (!g_steps[g_pos - 1].hand) return 0;
+    memset(o, 0, sizeof(*o));
+    float cx = f->x + 2.0f * f->w, cy = f->y + f->h;
+    o->score = 0.9f;
+    o->w = o->h = 0.6f * f->w;
+    o->x = cx - 0.5f * o->w; o->y = cy - 0.5f * o->h;
+    o->kps[0][0] = cx; o->kps[0][1] = cy + 0.5f * o->h;
+    o->kps[2][0] = cx; o->kps[2][1] = cy - 0.3f * o->h;
+    return 1;
+}
+int __wrap_ff_face_pipe_has_palm(const struct ff_face_pipe *p) { (void)p; return 1; }
+int __wrap_ff_detect_palm_grey(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
+                               float t, struct ff_palm_det *o, int m) {
+    (void)p; (void)g; (void)w; (void)h; (void)b; (void)t; (void)m;
+    return put_palm(&g_ir, o);
+}
+int __wrap_ff_detect_palm_yuyv(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
+                               float t, struct ff_palm_det *o, int m) {
+    (void)p; (void)g; (void)w; (void)h; (void)b; (void)t; (void)m;
+    return put_palm(&g_rgb, o);
+}
+
 /* ---- scripting ---- */
+static int g_hand_told; /* times the caller was told of a raised hand before the end */
 static void script(void) { g_n = 0; }
 static void add(int count, struct step s) {
-    for (int i = 0; i < count && g_n < 80; i++) g_steps[g_n++] = s;
+    for (int i = 0; i < count && g_n < 160; i++) g_steps[g_n++] = s;
 }
 #define FRAMES(n, ...) add((n), (struct step){ __VA_ARGS__ })
 
@@ -156,6 +186,11 @@ static struct ff_response verify(uint32_t flags) {
     memcpy(q.user, "alice", 6);
     init_response(&g_d, &r);
     handle_verify(&g_d, sv[0], &q, &r);
+    struct ff_response prog;
+    g_hand_told = 0;
+    while (recv(sv[1], &prog, sizeof(prog), MSG_DONTWAIT) == (ssize_t)sizeof(prog)) {
+        g_hand_told += prog.status == FF_RESP_PROGRESS && (prog.flags & FF_RESP_FLAG_HAND_SEEN) != 0;
+    }
     close(sv[0]);
     close(sv[1]);
     return r;
@@ -232,9 +267,6 @@ int main(void) {
     g_d.cfg.store_dir = dir;
     g_d.cfg.devices_dir = dir;
     g_d.cfg.devices_owner = geteuid();
-    char level[128]; /* never the machine's own setting */
-    snprintf(level, sizeof(level), "%s/face-check", dir);
-    g_d.cfg.level_file = level;
     snprintf(g_d.ir_path, sizeof(g_d.ir_path), "ir");
     snprintf(g_d.rgb_path, sizeof(g_d.rgb_path), "rgb");
     const uint32_t defaults = FF_FLAG_SSH_BYPASS | FF_FLAG_ALLOW_DARK_IR;
@@ -346,35 +378,52 @@ int main(void) {
 
     printf("=== Head turn required ===\n");
     script(); FRAMES(8, .sim = .87f);
-    expect("no_setting_means_normal", 0, FF_RESP_OK, 3);
-    check("normal_saved", ff_write_public_file(level, "normal\n", 7) == 0);
-    expect("normal_unchanged", 0, FF_RESP_OK, 3);
-    check("enhanced_saved", ff_write_public_file(level, "enhanced\n", 9) == 0);
+    expect("not_asked_for", 0, FF_RESP_OK, 3);
     script(); FRAMES(60, .sim = .87f);
-    expect("looking_is_not_enough", 0, FF_RESP_TIMEOUT, 0);
+    expect("looking_is_not_enough", FF_FLAG_HEAD_TURN, FF_RESP_TIMEOUT, 0);
     script(); FRAMES(4, .sim = .87f, .posed = 1); TURN(.35f, .sim = .87f);
-    expect("turn", 0, FF_RESP_OK, 14);
+    expect("turn", FF_FLAG_HEAD_TURN, FF_RESP_OK, 14);
     script(); TURN(-.35f, .sim = .87f);
-    expect("turn_other_way", 0, FF_RESP_OK, 12);
+    expect("turn_other_way", FF_FLAG_HEAD_TURN, FF_RESP_OK, 12);
     script(); TURN(.35f, .sim = .62f, .colour = FF_VP_DARK);
-    expect("works_in_the_dark", 0, FF_RESP_OK, 14);
+    expect("works_in_the_dark", FF_FLAG_HEAD_TURN, FF_RESP_OK, 14);
     /* The colour camera sees no face until after the turn, so the turn must be remembered. */
     script(); TURN(.35f, .sim = .87f, .colour = FF_VP_LIT_NO_FACE); FRAMES(8, .sim = .10f, .posed = 1); FRAMES(8, .sim = .87f, .posed = 1);
-    expect("own_face_scoring_badly_mid_turn", 0, FF_RESP_OK, 0);
+    expect("own_face_scoring_badly_mid_turn", FF_FLAG_HEAD_TURN, FF_RESP_OK, 0);
     script(); TURN(.16f, .sim = .87f); TURN(-.02f, .sim = .87f); TURN(.16f, .sim = .87f);
-    expect("tilted_print", 0, FF_RESP_TIMEOUT, 0);
+    expect("tilted_print", FF_FLAG_HEAD_TURN, FF_RESP_TIMEOUT, 0);
     script(); FRAMES(8, .sim = .87f, .posed = 1); FRAMES(8, .sim = .87f, .posed = 1, .turn = .35f); FRAMES(8, .sim = .87f, .posed = 1);
-    expect("two_photos_of_different_poses", 0, FF_RESP_TIMEOUT, 0);
+    expect("two_photos_of_different_poses", FF_FLAG_HEAD_TURN, FF_RESP_TIMEOUT, 0);
     script(); TURN(.35f, .sim = .87f, .colour = FF_VP_LIT_NO_FACE); FRAMES(3, .sim = .05f, .posed = 1, .shift = -170); FRAMES(12, .sim = .87f, .posed = 1);
-    expect("turn_does_not_survive_a_face_change", 0, FF_RESP_TIMEOUT, 0);
+    expect("turn_does_not_survive_a_face_change", FF_FLAG_HEAD_TURN, FF_RESP_TIMEOUT, 0);
     script(); TURN(.35f, .sim = .87f, .colour = FF_VP_LIT_NO_FACE); FRAMES(50, .sim = .05f, .posed = 1); FRAMES(12, .sim = .87f, .posed = 1);
-    expect("turn_does_not_survive_a_stranger", 0, FF_RESP_NO_MATCH, 0);
+    expect("turn_does_not_survive_a_stranger", FF_FLAG_HEAD_TURN, FF_RESP_NO_MATCH, 0);
     script(); TURN(.35f, .sim = .05f);
-    expect("stranger_turns", 0, FF_RESP_NO_MATCH, 0);
-    script(); FRAMES(30, .sim = .87f);
-    check("garbled_saved", ff_write_public_file(level, "x", 1) == 0);
-    expect("garbled_setting_means_enhanced", 0, FF_RESP_TIMEOUT, 0);
-    (void)unlink(level);
+    expect("stranger_turns", FF_FLAG_HEAD_TURN, FF_RESP_NO_MATCH, 0);
+
+    printf("=== Raised hand, alone and with a head turn ===\n");
+    const uint32_t both = FF_FLAG_GESTURE_CONFIRM | FF_FLAG_HEAD_TURN;
+    script(); FRAMES(5, .sim = .87f); FRAMES(24, .sim = .87f, .hand = 1);
+    expect("hand", FF_FLAG_GESTURE_CONFIRM, FF_RESP_OK, 27);
+    script(); FRAMES(5, .sim = .87f); FRAMES(12, .sim = .87f, .hand = 1); FRAMES(20, .sim = .87f);
+    expect("hand_too_short", FF_FLAG_GESTURE_CONFIRM, FF_RESP_TIMEOUT, 0);
+    script(); FRAMES(24, .sim = .87f, .posed = 1, .hand = 1); FRAMES(10, .sim = .87f, .posed = 1); TURN(.35f, .sim = .87f);
+    expect("hand_lowered_then_turn", both, FF_RESP_OK, 48);
+    check("hand_reported_before_the_turn", g_hand_told == 1);
+    script(); TURN(.35f, .sim = .87f); FRAMES(5, .sim = .87f, .posed = 1); FRAMES(24, .sim = .87f, .posed = 1, .hand = 1);
+    expect("turn_then_hand", both, FF_RESP_OK, 0);
+    script(); FRAMES(24, .sim = .87f, .posed = 1, .hand = 1); FRAMES(6, .sim = .10f, .posed = 1); TURN(.35f, .sim = .87f);
+    expect("hand_survives_a_badly_scoring_moment", both, FF_RESP_OK, 0);
+    script(); FRAMES(60, .sim = .87f, .posed = 1, .hand = 1);
+    expect("hand_without_turn", both, FF_RESP_TIMEOUT, 0);
+    script(); TURN(.35f, .sim = .87f); FRAMES(30, .sim = .87f, .posed = 1);
+    expect("turn_without_hand", both, FF_RESP_TIMEOUT, 0);
+    script(); FRAMES(24, .sim = .87f, .posed = 1, .hand = 1); FRAMES(3, .sim = .05f, .posed = 1, .shift = -170); TURN(.35f, .sim = .87f); FRAMES(10, .sim = .87f, .posed = 1);
+    expect("hand_does_not_survive_a_face_change", both, FF_RESP_TIMEOUT, 0);
+    script(); FRAMES(24, .sim = .87f, .posed = 1, .hand = 1); FRAMES(50, .sim = .05f, .posed = 1); TURN(.35f, .sim = .87f); FRAMES(40, .sim = .87f, .posed = 1);
+    expect("hand_does_not_survive_a_stranger", both, FF_RESP_TIMEOUT, 0);
+    script(); FRAMES(40, .sim = .05f, .hand = 1);
+    expect("strangers_hand", FF_FLAG_GESTURE_CONFIRM, FF_RESP_NO_MATCH, 0);
 
     struct ff_liveness_ctx dirty;
     memset(&dirty, 0xAB, sizeof(dirty));

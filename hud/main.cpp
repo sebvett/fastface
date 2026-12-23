@@ -1,5 +1,8 @@
 #include <LayerShellQt/Window>
 
+#include <KGlobalAccel>
+
+#include <QAction>
 #include <QByteArray>
 #include <QFile>
 #include <QGuiApplication>
@@ -68,15 +71,28 @@ public:
         , m_server(new QLocalServer(this))
         , m_hideTimer(new QTimer(this))
         , m_focusTimer(new QTimer(this))
+        , m_escape(new QAction(this))
     {
         m_hideTimer->setSingleShot(true);
         m_focusTimer->setSingleShot(true);
         connect(m_hideTimer, &QTimer::timeout, this, &HudController::doHide);
         connect(m_focusTimer, &QTimer::timeout, this, &HudController::reclaimFocus);
         connect(m_server, &QLocalServer::newConnection, this, &HudController::onNewConnection);
+
+        m_escape->setObjectName(QStringLiteral("cancel"));
+        m_escape->setText(QStringLiteral("Cancel face authentication"));
+        m_escape->setProperty("componentName", QStringLiteral("fastface-hud"));
+        m_escape->setProperty("componentDisplayName", QStringLiteral("Face Authentication"));
+        connect(m_escape, &QAction::triggered, this, &HudController::cancel);
+        connect(this, &HudController::changed, this, &HudController::updateEscape);
     }
 
-    ~HudController() override { cleanup(); }
+    ~HudController() override
+    {
+        m_state = QStringLiteral("idle");
+        updateEscape();
+        cleanup();
+    }
 
     QString state() const { return m_state; }
     QString service() const { return m_service; }
@@ -338,6 +354,23 @@ private:
         return m_state == QStringLiteral("active") && nextStep() == QStringLiteral("enter");
     }
 
+    /* Esc cancels at every step, but the keyboard stays with the focused window until the
+     * Enter step. So take just that key, as a global shortcut, while a prompt is active. */
+    void updateEscape()
+    {
+        const bool want = m_state == QStringLiteral("active");
+        if (want == m_escapeHeld) {
+            return;
+        }
+        m_escapeHeld = want;
+        if (want) {
+            KGlobalAccel::self()->setShortcut(m_escape, { QKeySequence(Qt::Key_Escape) },
+                                              KGlobalAccel::NoAutoloading);
+        } else {
+            KGlobalAccel::self()->removeAllShortcuts(m_escape);
+        }
+    }
+
     void updateKeyboard()
     {
         if (!m_window || !m_window->isVisible()) {
@@ -558,6 +591,8 @@ private:
     QPointer<QQuickWindow> m_window;
     QTimer *m_hideTimer = nullptr;
     QTimer *m_focusTimer = nullptr;
+    QAction *m_escape = nullptr;
+    bool m_escapeHeld = false;
     QByteArray m_readBuf;
 
     QString m_state = QStringLiteral("idle");

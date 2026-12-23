@@ -1,5 +1,4 @@
 #include "kcm_fastface.h"
-#include "../src/enhanced.h"
 
 #include <KLocalizedString>
 #include <KPluginFactory>
@@ -211,11 +210,6 @@ bool FastfaceKcm::pamEnabled() const
     return m_pamEnabled;
 }
 
-bool FastfaceKcm::enhancedCheck() const
-{
-    return m_enhancedCheck;
-}
-
 bool FastfaceKcm::lockEnabled() const
 {
     return m_lockEnabled;
@@ -286,7 +280,6 @@ void FastfaceKcm::readPamState()
 
     m_lockEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/kde-face"));
     m_loginEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/plasmalogin"));
-    m_enhancedCheck = ff_enhanced_enabled(FF_DEFAULT_LEVEL_FILE, 0);
     m_sudoEnabled = false;
     m_factors = QStringLiteral("face,enter");
 
@@ -319,7 +312,7 @@ void FastfaceKcm::readPamState()
         QFile factorsFile(QStringLiteral("/var/lib/fastface/factors"));
         if (factorsFile.open(QIODevice::ReadOnly)) {
             const QString saved = QString::fromUtf8(factorsFile.readAll()).trimmed();
-            static const QRegularExpression ok(QStringLiteral("^(face|finger|hand|enter)(,(face|finger|hand|enter))*$"));
+            static const QRegularExpression ok(QStringLiteral("^(face|finger|hand|turn|enter)(,(face|finger|hand|turn|enter))*$"));
             if (ok.match(saved).hasMatch()) {
                 m_factors = saved;
             }
@@ -340,20 +333,14 @@ QString FastfaceKcm::factors() const
 
 void FastfaceKcm::setFactors(const QString &factors)
 {
-    /* Any of face, finger, hand, enter; fastface-pam-ctl normalises and validates
-     * (hand implies face, face or finger required) and is the authority. */
-    static const QRegularExpression ok(QStringLiteral("^(face|finger|hand|enter)(,(face|finger|hand|enter))*$"));
+    /* Any of face, finger, hand, turn, enter; fastface-pam-ctl normalises, always adds
+     * the face, and is the authority. */
+    static const QRegularExpression ok(QStringLiteral("^(face|finger|hand|turn|enter)(,(face|finger|hand|turn|enter))*$"));
     if (!ok.match(factors).hasMatch()) {
         return;
     }
-    runPamCtl({ QStringLiteral("factors"), factors },
-              i18n("sudo and admin prompts now require: %1.", factors));
-}
-
-/* No success message: the switch settling into place says it. */
-void FastfaceKcm::setEnhancedCheck(bool on)
-{
-    runPamCtl({ QStringLiteral("face-check"), on ? QStringLiteral("enhanced") : QStringLiteral("normal") }, QString());
+    /* No success message: the switch settling into place says it. */
+    runPamCtl({ QStringLiteral("factors"), factors }, QString());
 }
 
 /* PAM changes are root-only and go through pkexec + polkit (auth_admin). Afterwards
@@ -535,8 +522,11 @@ void FastfaceKcm::startHudSession(const QString &factors, uint32_t timeoutMs)
         if (!m_testActive || sock != m_hudSocket) {
             return;
         }
-        sendHudLine(QStringLiteral("START test %1 0 %2").arg(factors).arg(timeoutMs));
-        if (m_enhancedCheck && factors.contains(QLatin1String("face"))) {
+        /* As in pam_fastface: the head turn is part of the face step, sent as a hint. */
+        QStringList steps = factors.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        const bool turn = steps.removeAll(QStringLiteral("turn")) > 0;
+        sendHudLine(QStringLiteral("START test %1 0 %2").arg(steps.join(QLatin1Char(','))).arg(timeoutMs));
+        if (turn) {
             sendHudLine(QStringLiteral("HINT turn"));
         }
         sendHudLine(QStringLiteral("FROM systemsettings"));
@@ -734,9 +724,12 @@ void FastfaceKcm::testVerify()
         return;
     }
 
-    const QString activeFactors = m_factors.isEmpty() ? QStringLiteral("face,enter") : m_factors;
+    QString activeFactors = m_factors.isEmpty() ? QStringLiteral("face,enter") : m_factors;
+    if (!activeFactors.split(QLatin1Char(',')).contains(QStringLiteral("face"))) {
+        activeFactors.prepend(QStringLiteral("face,")); /* always required */
+    }
     const QStringList list = activeFactors.split(QLatin1Char(','), Qt::SkipEmptyParts);
-    m_testNeedFace = list.contains(QStringLiteral("face")) || list.contains(QStringLiteral("hand"));
+    m_testNeedFace = true;
     m_testNeedHand = list.contains(QStringLiteral("hand"));
     m_testNeedFinger = list.contains(QStringLiteral("finger"));
     m_testNeedEnter = list.contains(QStringLiteral("enter"));
@@ -763,6 +756,11 @@ void FastfaceKcm::testVerify()
             flags |= FF_FLAG_GESTURE_CONFIRM;
         } else {
             flags &= ~FF_FLAG_GESTURE_CONFIRM;
+        }
+        if (list.contains(QStringLiteral("turn"))) {
+            flags |= FF_FLAG_HEAD_TURN;
+        } else {
+            flags &= ~FF_FLAG_HEAD_TURN;
         }
         std::memset(&m_pendingReq, 0, sizeof(m_pendingReq));
         m_pendingReq.magic = FF_PROTO_MAGIC;
@@ -991,6 +989,10 @@ void FastfaceKcm::onSocketReadyRead()
         m_readBuf.remove(0, static_cast<qsizetype>(sizeof(resp)));
 
         if (m_testActive && resp.status == FF_RESP_PROGRESS) {
+            if (resp.flags & FF_RESP_FLAG_HAND_SEEN) {
+                sendHudLine(QStringLiteral("STEP hand")); /* display only until the final answer */
+                continue;
+            }
             m_testFaceOk = true;
             if (!m_testFaceSent) {
                 sendHudLine(QStringLiteral("STEP face"));

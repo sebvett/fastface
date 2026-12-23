@@ -1,6 +1,7 @@
 #include "enhanced.h"
 
 #include <math.h>
+#include <string.h>
 
 void ff_enh_reset(struct ff_enhanced *e) {
     e->n = 0;

@@ -58,11 +58,12 @@ struct ff_pam_opts {
     int         no_hud;
     /* Required steps: every selected one must pass, in any order. face, finger and
      * hand are checked by root from hardware; enter comes from the HUD, which runs as
-     * the user, so it only ever proves presence. hand implies face (the daemon checks
-     * the hand beside the matched face). At least one of face / finger is required. */
+     * the user, so it only ever proves presence. The face is always required; the others
+     * are in addition to it. hand and turn are checked by the daemon on the matched face. */
     int         need_face;
     int         need_finger;
     int         need_hand;
+    int         need_turn;
     int         need_enter;
     int         invalid;
 };
@@ -91,7 +92,9 @@ static void pam_dbg(const struct ff_pam_opts *opts, const char *fmt, ...) {
 }
 
 static void parse_factors(const char *list, struct ff_pam_opts *opts) {
-    opts->need_face = opts->need_enter = opts->need_hand = opts->need_finger = 0;
+    int known = 0;
+    opts->need_face = 1;
+    opts->need_enter = opts->need_hand = opts->need_turn = opts->need_finger = 0;
     char buf[64];
     snprintf(buf, sizeof(buf), "%s", list);
     char *save = NULL;
@@ -99,10 +102,13 @@ static void parse_factors(const char *list, struct ff_pam_opts *opts) {
         if (strcmp(tok, "face") == 0) opts->need_face = 1;
         else if (strcmp(tok, "enter") == 0) opts->need_enter = 1;
         else if (strcmp(tok, "hand") == 0) opts->need_hand = 1;
+        else if (strcmp(tok, "turn") == 0) opts->need_turn = 1;
         else if (strcmp(tok, "finger") == 0) opts->need_finger = 1;
-        /* unknown tokens are ignored */
+        else continue; /* unknown tokens are ignored */
+        known++;
     }
-    if (opts->need_hand) opts->need_face = 1;
+    /* Nothing usable in the list: refuse rather than settle for the face alone. */
+    if (!known) opts->invalid = 1;
 }
 
 static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
@@ -145,13 +151,10 @@ static void parse_opts(int argc, const char **argv, struct ff_pam_opts *opts) {
     if (factors) {
         parse_factors(factors, opts); /* overrides legacy confirm / gesture_confirm */
     }
-    /* Enter alone proves nothing (any program running as the user can send it). */
-    if (!opts->need_face && !opts->need_finger) {
-        opts->invalid = 1;
-    }
 }
 
-/* Selected steps in speed order (quickest to resolve first): face, finger, hand, enter. */
+/* Selected steps in speed order (quickest to resolve first): face, finger, hand, enter.
+ * The head turn is part of the face step in the HUD, announced by "HINT turn". */
 static void factors_str(const struct ff_pam_opts *opts, char *out, size_t sz) {
     snprintf(out, sz, "%s%s%s%s",
              opts->need_face ? "face," : "",
@@ -611,13 +614,12 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     }
 
     if (opts.invalid) {
-        pam_dbg(&opts, "factors= must include face or finger; falling back to password");
+        pam_dbg(&opts, "factors= names no known step; falling back to password");
         return PAM_IGNORE;
     }
 
     /* Turning the head takes longer than a glance. */
-    int enhanced = opts.need_face && ff_enhanced_enabled(FF_DEFAULT_LEVEL_FILE, 0);
-    if (enhanced && opts.timeout_ms < FF_ENH_MIN_TIMEOUT_MS) opts.timeout_ms = FF_ENH_MIN_TIMEOUT_MS;
+    if (opts.need_turn && opts.timeout_ms < FF_ENH_MIN_TIMEOUT_MS) opts.timeout_ms = FF_ENH_MIN_TIMEOUT_MS;
 
     const char *service = get_pam_service(pamh);
     char factors[48];
@@ -634,7 +636,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         sanitize_text(svc, sizeof(svc), service);
         for (char *c = svc; *c; c++) if (*c == ' ') *c = '_';
         hud_printf(hud_fd, "START %s %s 0 %d", svc, factors, opts.timeout_ms);
-        if (enhanced) hud_printf(hud_fd, "HINT turn");
+        if (opts.need_turn) hud_printf(hud_fd, "HINT turn");
         char parent[64];
         read_parent_comm(parent, sizeof(parent));
         if (parent[0]) hud_printf(hud_fd, "FROM %s", parent);
@@ -653,7 +655,8 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     req.type = FF_REQ_VERIFY;
     req.flags = (opts.no_ssh_bypass ? 0u : FF_FLAG_SSH_BYPASS) |
                 (opts.kwallet_hook ? FF_FLAG_REQUEST_TOKEN : 0u) |
-                (opts.need_hand ? FF_FLAG_GESTURE_CONFIRM : 0u);
+                (opts.need_hand ? FF_FLAG_GESTURE_CONFIRM : 0u) |
+                (opts.need_turn ? FF_FLAG_HEAD_TURN : 0u);
     req.timeout_ms = (uint32_t)opts.timeout_ms;
     memcpy(req.user, user, strlen(user) + 1);
 
@@ -694,7 +697,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     /* Step state. Only face/hand (daemon) and finger (fprintd) are hardware-backed;
      * enter_ok comes from the HUD and is consulted only when an Enter step is configured. */
     int face_ok = 0, hand_ok = 0, finger_ok = 0, enter_ok = 0;
-    int face_sent = 0;
+    int face_sent = 0, hand_sent = 0;
     int cancelled = 0;
     const char *reason = NULL;
 
@@ -910,6 +913,11 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                 if (!trusted) pam_dbg(&opts, "ignoring response from untrusted socket peer");
 
                 if (valid && resp.status == FF_RESP_PROGRESS) {
+                    if (resp.flags & FF_RESP_FLAG_HAND_SEEN) {
+                        /* Shown as done; it only counts with the daemon's final answer. */
+                        if (opts.need_hand && !hand_sent) { hud_printf(hud_fd, "STEP hand"); hand_sent = 1; }
+                        continue;
+                    }
                     if (!face_ok) {
                         face_ok = 1;
                         if (!face_sent) { hud_printf(hud_fd, "STEP face"); face_sent = 1; }
@@ -929,7 +937,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                     if (!face_sent) { hud_printf(hud_fd, "STEP face"); face_sent = 1; }
                     if (opts.need_hand) {
                         hand_ok = 1;
-                        hud_printf(hud_fd, "STEP hand");
+                        if (!hand_sent) { hud_printf(hud_fd, "STEP hand"); hand_sent = 1; }
                     }
                 } else {
                     if (!valid) resp.status = FF_RESP_ERROR;

@@ -69,7 +69,6 @@ struct ff_daemon_cfg {
     const char *ir_override;
     const char *cal_path;
     const char *devices_dir;
-    const char *level_file;
     uid_t       devices_owner; /* of both the above: root, except in tests */
     int         threads;
     int         rec_swap_rb;
@@ -488,7 +487,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
     uint32_t timeout_ms = req->timeout_ms ? req->timeout_ms : FF_DEFAULT_TIMEOUT_MS;
     if (timeout_ms > FF_MAX_TIMEOUT_MS) timeout_ms = FF_MAX_TIMEOUT_MS;
-    int enhanced = !dry_run && ff_enhanced_enabled(d->cfg.level_file, d->cfg.devices_owner);
+    int enhanced = !dry_run && (req->flags & FF_FLAG_HEAD_TURN) != 0;
     if (enhanced && timeout_ms < FF_ENH_MIN_TIMEOUT_MS) timeout_ms = FF_ENH_MIN_TIMEOUT_MS;
 
     char tpl_path[FF_PATH_MAX];
@@ -631,6 +630,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     float emb[FF_EMB_DIM];
     float rgb_emb[FF_EMB_DIM];
     int face_verified = 0;
+    int hand_held = 0;            /* raise seen; kept so a slower head turn need not wait for it */
     struct ff_gesture_hold hold;
     ff_gesture_hold_reset(&hold);
     /* Per-verify gesture timing, logged once at the end: when the face was accepted,
@@ -663,7 +663,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                                   FF_DET_SCORE_VERIFY, ir_dets, FF_MAX_DETS);
         if (n_ir <= 0 && want_gesture) {
             int prev = hold.frames;
-            (void)ff_gesture_hold_update(&hold, now, 0);
+            (void)ff_gesture_hold_update(&hold, fp->ir_ktime_ms, 0);
             gd.frames++;
             gd.no_face++;
             if (prev > 0 && hold.frames == 0) gd.restarts++;
@@ -707,7 +707,8 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             }
         }
 
-        if (ff_vp_begin_frame(&vp, fp->ir_ktime_ms, ir_face, sim, colour)) {
+        int restarted = ff_vp_begin_frame(&vp, fp->ir_ktime_ms, ir_face, sim, colour);
+        if (restarted) {
             /* Possibly another face: nothing seen so far may vouch for this one. */
             ff_liveness_reset(&live_ctx);
             if (dev.has_cal) ff_liveness_set_calibration(&live_ctx, &dev.cal);
@@ -717,6 +718,14 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             if (vp.new_face) ff_enh_reset(&enh);
             if (vp.unmatched) ff_enh_break(&enh, fp->ir_ktime_ms, !(sim >= FF_VP_STRANGER_SIM));
             else ff_enh_update(&enh, fp->ir_ktime_ms, ir_face);
+            /* The owner scores badly for a moment mid-turn. Forget the hand only when the
+             * turn is forgotten too: another face, or a stranger for a while. */
+            restarted = vp.new_face || (enh.stranger_since > 0.0 &&
+                                        fp->ir_ktime_ms - enh.stranger_since >= FF_ENH_STRANGER_MS);
+        }
+        if (restarted) {
+            hand_held = 0;
+            ff_gesture_hold_reset(&hold);
         }
 
         struct ff_liveness_result lr;
@@ -793,7 +802,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             int raised = 0;
             gd.frames++;
             if (sim < thresh) gd.sim_low++;
-            if (sim >= thresh) {
+            if (sim >= thresh && !hand_held) {
                 int on_rgb = rgb_face != NULL;
                 if (on_rgb) gd.src_rgb++; else gd.src_ir++;
                 int n_palm = on_rgb
@@ -828,10 +837,21 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             }
             int prev_hold = hold.frames;
             double prev_start = hold.start_ms;
-            int held = ff_gesture_hold_update(&hold, now, raised);
+            if (!hand_held && ff_gesture_hold_update(&hold, fp->ir_ktime_ms, raised)) {
+                hand_held = 1;
+                if (!face_verified) {
+                    /* Display only, like the message above. */
+                    struct ff_response prog = *resp;
+                    prog.status = FF_RESP_PROGRESS;
+                    prog.flags |= FF_RESP_FLAG_HAND_SEEN;
+                    explicit_bzero(prog.auth_token, sizeof(prog.auth_token));
+                    copy_str(prog.message, sizeof(prog.message), "raised hand seen");
+                    (void)write_full(client_fd, &prog, sizeof(prog));
+                }
+            }
             if (prev_hold > 0 && (hold.frames == 0 || hold.start_ms != prev_start)) gd.restarts++;
             if (hold.frames == 1 && raised) gd.last_hold_start_ms = now - t_start;
-            if (!(face_verified && held)) continue;
+            if (!(face_verified && hand_held)) continue;
             resp->status = FF_RESP_OK;
             copy_str(resp->message, sizeof(resp->message), "verified (raised hand)");
             matched = 1;
@@ -1196,7 +1216,6 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
     cfg->tpm_seal = 0;
     cfg->cal_path = FF_DEFAULT_CAL_PATH;
     cfg->devices_dir = FF_DEFAULT_DEVICES_DIR;
-    cfg->level_file = FF_DEFAULT_LEVEL_FILE;
 
     static const struct option opts[] = {
         { "socket",        required_argument, NULL, 's' },

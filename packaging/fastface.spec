@@ -17,6 +17,7 @@ BuildRequires:  systemd-rpm-macros
 BuildRequires:  qt6-qtbase-devel
 BuildRequires:  qt6-qtdeclarative-devel
 BuildRequires:  layer-shell-qt-devel
+BuildRequires:  kf6-kglobalaccel-devel
 BuildRequires:  kf6-kcmutils-devel
 BuildRequires:  kf6-ki18n-devel
 BuildRequires:  kf6-kcoreaddons-devel
@@ -149,7 +150,8 @@ make test
 - Security: changing the enrolled face now needs authentication; the daemon no longer runs as root
 - Security: every accepted frame must match the owner, look live and be seen by both cameras
 - Security: face unlock uses only the cameras it was set up with; lockout after 5 failed matches
-- New: raised hand and fingerprint steps for sudo and admin prompts, optional head turn
+- New: raised hand, head turn and fingerprint steps for sudo and admin prompts, always on top of the face
+- New: Esc cancels at every step
 - New: guided face setup with live preview
 
 * Mon Dec 21 2026 Sebastian Vetterlein <dev@sebvett.uk> - 0.1.0-1

@@ -45,7 +45,7 @@ $(BUILD)/test_regression: tests/test_regression.c tests/synth_frames.h $(CORE_SR
 
 # Drives the daemon's real verify code; cameras and models are replaced at link time.
 VERIFY_WRAP := ff_cam_ring_start ff_cam_ring_stop ff_cam_ring_pop ff_detect_grey ff_detect_yuyv \
-	ff_rec_embed_112 ff_face_pipe_emb_dim ff_face_pipe_rec_name ff_v4l2_discover
+	ff_rec_embed_112 ff_detect_palm_grey ff_detect_palm_yuyv ff_face_pipe_has_palm ff_face_pipe_emb_dim ff_face_pipe_rec_name ff_v4l2_discover
 
 $(BUILD)/test_verify: tests/test_verify.c tests/synth_frames.h src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_verify.c $(CORE_SRC) $(VERIFY_WRAP:%=-Wl,--wrap=%) $(ORT_LD)
@@ -55,10 +55,14 @@ DEV_TEST_SRC := $(filter-out src/v4l2_discover.c,$(CORE_SRC))
 $(BUILD)/test_devices: tests/test_devices.c src/v4l2_discover.c $(DEV_TEST_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_devices.c $(DEV_TEST_SRC) $(ORT_LD)
 
-test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices
+$(BUILD)/test_pam_factors: tests/test_pam_factors.c src/pam_fastface.c src/proto.h src/enhanced.h src/face_pipe.h third_party/pam_abi.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_pam_factors.c $(PAM_LIB) -pthread
+
+test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_pam_factors
 	./$(BUILD)/test_regression
 	./$(BUILD)/test_verify
 	./$(BUILD)/test_devices
+	./$(BUILD)/test_pam_factors
 
 $(BUILD)/fuzz_parsers: tests/fuzz_parsers.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/fuzz_parsers.c $(CORE_SRC) $(ORT_LD)

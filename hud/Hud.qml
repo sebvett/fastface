@@ -143,27 +143,25 @@ Window {
                     readonly property int small: 18
                     readonly property int big: 30
 
-                    /* The final step says what finishes it ("… to allow"); face, as a
-                     * passive step, never needs a label. */
+                    /* Every step the user has to act on says what to do, and the final one
+                     * what it finishes ("… to allow"). Just looking needs no label. */
                     readonly property int remaining: {
                         let n = 0
                         for (let i = 0; i < hud.configSteps.length; i++)
                             if (hud.doneSteps.indexOf(hud.configSteps[i]) < 0) n++
                         return n
                     }
-                    function finalLabel(n) {
-                        if (n === "face" && n === next && hud.turnHint) return root.stepLabel(n)
-                        if (n !== next || remaining !== 1) return ""
-                        if (n === "enter") return qsTr("Press Enter to allow")
-                        if (n === "hand") return qsTr("Raise hand to allow")
-                        if (n === "finger") return qsTr("Touch fingerprint to allow")
-                        return ""
+                    function nextLabelText(n) {
+                        if (n !== next || (n === "face" && !hud.turnHint)) return ""
+                        if (remaining === 1 && n === "hand") return qsTr("Raise hand to allow")
+                        if (remaining === 1 && n === "finger") return qsTr("Touch fingerprint sensor to allow")
+                        return root.stepLabel(n)
                     }
-                    TextMetrics { id: labelTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: strip.finalLabel(strip.next) }
+                    TextMetrics { id: labelTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: strip.nextLabelText(strip.next) }
 
                     function sizeOf(n) { return n === next ? big : small }
                     function labelW(n) {
-                        return finalLabel(n).length > 0 ? gap + 2 + labelTm.advanceWidth : 0
+                        return nextLabelText(n).length > 0 ? gap + 2 + labelTm.advanceWidth : 0
                     }
                     function xOf(n) {
                         let x = 0
@@ -224,7 +222,7 @@ Window {
 
                     Text {
                         id: nextLabel
-                        text: strip.finalLabel(strip.next)
+                        text: strip.nextLabelText(strip.next)
                         visible: text.length > 0
                         x: strip.xOf(strip.next) + strip.big + strip.gap + 2
                         y: (strip.height - height) / 2
@@ -232,7 +230,7 @@ Window {
                         font.pixelSize: 15
                         font.weight: Font.DemiBold
                         Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
-                        onTextChanged: if (text.length > 0) fadeIn.restart()
+                        onTextChanged: if (nextLabel.text.length > 0) fadeIn.restart()
                         NumberAnimation { id: fadeIn; target: nextLabel; property: "opacity"; from: 0; to: 1; duration: 220 }
                     }
                 }

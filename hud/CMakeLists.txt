@@ -8,6 +8,7 @@ set(CMAKE_AUTORCC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick)
 find_package(LayerShellQt REQUIRED)
+find_package(KF6GlobalAccel REQUIRED)
 
 add_executable(fastface-hud
     main.cpp
@@ -21,6 +22,7 @@ target_link_libraries(fastface-hud PRIVATE
     Qt6::Qml
     Qt6::Quick
     LayerShellQt::Interface
+    KF6::GlobalAccel
 )
 
 install(TARGETS fastface-hud DESTINATION bin)

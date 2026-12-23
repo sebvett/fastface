@@ -67,51 +67,52 @@ Kirigami.ScrollablePage {
                     suffix);
     }
 
-    QtObject {
-        id: factorsDraft
-        property bool face: true
-        property bool finger: false
-        property bool hand: false
-        property bool enter: true
+    /* Steps for sudo and admin prompts on top of the face, which is always required. */
+    readonly property var steps: (kcm.factors || "face,enter").split(",")
 
-        function load() {
-            const list = (kcm.factors || "face,enter").split(",");
-            hand = list.indexOf("hand") >= 0;
-            face = list.indexOf("face") >= 0 || hand;
-            finger = list.indexOf("finger") >= 0;
-            enter = list.indexOf("enter") >= 0;
-        }
-
-        readonly property string value: {
-            const out = [];
-            if (face) {
-                out.push("face");
-            }
-            if (finger) {
-                out.push("finger");
-            }
-            if (face && hand) {
-                out.push("hand");
-            }
-            if (enter) {
-                out.push("enter");
-            }
-            return out.join(",");
-        }
-
-        readonly property bool valid: face || finger
-        readonly property bool dirty: value !== kcm.factors
-
-        Component.onCompleted: load()
+    function hasStep(name) {
+        return steps.indexOf(name) >= 0;
     }
 
-    /* Only resync the draft when the on-disk factors actually change, so a
-     * cancelled or failed pkexec prompt keeps the pending selection and Retry. */
-    Connections {
-        target: kcm
-        function onFactorsChanged() {
-            factorsDraft.load();
+    function toggleStep(name) {
+        const next = steps.filter(s => s !== name && s !== "face");
+        if (!hasStep(name)) {
+            next.push(name);
         }
+        kcm.setFactors(["face"].concat(next).join(","));
+    }
+
+    component OptionIcon: Kirigami.Icon {
+        isMask: true
+        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+        implicitHeight: Kirigami.Units.iconSizes.smallMedium
+    }
+
+    /* The switch follows `on`, the configured state, so a dismissed password prompt leaves
+     * it where it was. Not a FormSwitchDelegate: its knob sticks on such toggles. */
+    component SwitchRow: FormCard.FormTextDelegate {
+        id: switchRow
+        required property bool on
+        property alias iconSource: rowIcon.source
+        signal switched()
+        leading: OptionIcon { id: rowIcon }
+        leadingPadding: Kirigami.Units.largeSpacing
+        onClicked: switched()
+        trailing: QQC2.Switch {
+            checked: switchRow.on
+            enabled: switchRow.enabled
+            onClicked: {
+                checked = Qt.binding(() => switchRow.on);
+                switchRow.switched();
+            }
+        }
+    }
+
+    component StepDelegate: SwitchRow {
+        required property string step
+        on: root.hasStep(step)
+        enabled: kcm.sudoEnabled && !kcm.calibrating && !kcm.pamBusy
+        onSwitched: root.toggleStep(step)
     }
 
     ColumnLayout {
@@ -152,7 +153,7 @@ Kirigami.ScrollablePage {
 
         /* Face enrollment and calibration */
         FormCard.FormHeader {
-            title: i18n("Face")
+            title: i18n("Your Face")
         }
 
         FormCard.FormCard {
@@ -437,223 +438,139 @@ Kirigami.ScrollablePage {
                     }
                 }
             }
+        }
 
-            /* Verification steps nested directly under sudo */
-            ColumnLayout {
+        /* Extra steps for sudo and admin prompts */
+        FormCard.FormHeader {
+            id: stepsHeader
+            title: i18n("Supplementary Authentication")
+        }
+
+        QQC2.Label {
+            Layout.fillWidth: true
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 30
+            Layout.alignment: Qt.AlignHCenter
+            Layout.bottomMargin: Kirigami.Units.smallSpacing
+            /* Lines up with the section title, whose inset depends on the page width. */
+            leftPadding: stepsHeader.leftPadding
+            rightPadding: stepsHeader.rightPadding
+            text: i18n("Required in addition to your face, for sudo and admin prompts only")
+            color: Kirigami.Theme.disabledTextColor
+            wrapMode: Text.WordWrap
+        }
+
+        FormCard.FormCard {
+            StepDelegate {
+                id: handStep
+                step: "hand"
+                iconSource: Qt.resolvedUrl("icons/hand.svg")
+                text: i18n("Raised hand")
+                description: i18n("Hold an open hand beside your face")
+            }
+
+            FormCard.FormDelegateSeparator { above: handStep; below: turnStep }
+
+            StepDelegate {
+                id: turnStep
+                step: "turn"
+                iconSource: Qt.resolvedUrl("icons/turn.svg")
+                text: i18n("Head turn")
+                description: i18n("Resists flat photos (untested on real prints or masks)")
+            }
+
+            Kirigami.InlineMessage {
                 Layout.fillWidth: true
-                Layout.bottomMargin: Kirigami.Units.smallSpacing
-                visible: kcm.sudoEnabled
-                spacing: 0
+                Layout.leftMargin: Kirigami.Units.largeSpacing
+                Layout.rightMargin: Kirigami.Units.largeSpacing
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                Layout.bottomMargin: Kirigami.Units.largeSpacing
+                visible: kcm.sudoEnabled && root.hasStep("turn") && !root.hasStep("hand")
+                         && !root.hasStep("finger") && !root.hasStep("enter")
+                type: Kirigami.MessageType.Information
+                text: i18n("Turning your head also approves the prompt. To confirm separately, add another step.")
+            }
 
-                FormCard.FormCheckDelegate {
-                    id: faceCheck
-                    Layout.leftMargin: Kirigami.Units.gridUnit
-                    text: i18n("Face")
-                    leading: StepIcon {
-                        kind: "face"
-                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
-                        color: factorsDraft.face ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
-                    }
-                    checked: factorsDraft.face
-                    enabled: !kcm.calibrating && !kcm.pamBusy
-                    onToggled: {
-                        factorsDraft.face = checked;
-                        if (!checked) {
-                            factorsDraft.hand = false;
-                        }
-                    }
-                }
+            FormCard.FormDelegateSeparator { above: turnStep; below: fingerStep }
 
-                FormCard.FormCheckDelegate {
-                    id: handCheck
-                    Layout.leftMargin: Kirigami.Units.gridUnit * 2
-                    visible: factorsDraft.face
-                    text: i18n("Raised hand")
-                    leading: StepIcon {
-                        kind: "hand"
-                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
-                        color: factorsDraft.hand ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
-                    }
-                    checked: factorsDraft.hand
-                    enabled: !kcm.calibrating && !kcm.pamBusy
-                    onToggled: factorsDraft.hand = checked
-                }
+            StepDelegate {
+                id: fingerStep
+                step: "finger"
+                iconSource: "fingerprint"
+                text: i18n("Fingerprint")
+            }
 
-                Kirigami.InlineMessage {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.gridUnit + Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    Layout.bottomMargin: Kirigami.Units.smallSpacing
-                    visible: factorsDraft.face && !factorsDraft.hand && !factorsDraft.finger && !factorsDraft.enter
-                    type: Kirigami.MessageType.Warning
-                    text: i18n("Face alone can approve prompts without intent.")
-                }
+            FormCard.FormDelegateSeparator { above: fingerStep; below: enterStep }
 
-                FormCard.FormCheckDelegate {
-                    id: fingerCheck
-                    Layout.leftMargin: Kirigami.Units.gridUnit
-                    text: i18n("Fingerprint")
-                    leading: StepIcon {
-                        kind: "finger"
-                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
-                        color: factorsDraft.finger ? Kirigami.Theme.highlightColor : Kirigami.Theme.disabledTextColor
-                    }
-                    checked: factorsDraft.finger
-                    enabled: !kcm.calibrating && !kcm.pamBusy
-                    onToggled: factorsDraft.finger = checked
-                }
+            StepDelegate {
+                id: enterStep
+                step: "enter"
+                iconSource: "key-enter"
+                text: i18n("Enter key")
+                description: i18n("Other programs can fake this key press")
+            }
 
-                FormCard.FormCheckDelegate {
-                    id: enterCheck
-                    Layout.leftMargin: Kirigami.Units.gridUnit
-                    text: i18n("Enter key")
-                    leading: StepIcon {
-                        kind: "enter"
-                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
-                        color: factorsDraft.enter ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.disabledTextColor
-                    }
-                    checked: factorsDraft.enter
-                    enabled: !kcm.calibrating && !kcm.pamBusy
-                    onToggled: factorsDraft.enter = checked
-                }
-
-                Kirigami.InlineMessage {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.gridUnit + Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    Layout.bottomMargin: Kirigami.Units.smallSpacing
-                    visible: factorsDraft.enter
-                    type: Kirigami.MessageType.Warning
-                    text: i18n("Enter key can be sent by local apps.")
-                }
-
-                Kirigami.InlineMessage {
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Kirigami.Units.gridUnit + Kirigami.Units.largeSpacing
-                    Layout.rightMargin: Kirigami.Units.largeSpacing
-                    Layout.bottomMargin: Kirigami.Units.smallSpacing
-                    visible: !factorsDraft.valid
-                    type: Kirigami.MessageType.Warning
-                    text: i18n("Select Face or Fingerprint.")
-                }
-
-                FormCard.AbstractFormDelegate {
-                    id: factorsActionsRow
-                    visible: factorsDraft.dirty || kcm.pamBusy
-                    Layout.leftMargin: Kirigami.Units.gridUnit
-                    focusPolicy: Qt.NoFocus
-                    background: null
-
-                    contentItem: RowLayout {
-                        spacing: Kirigami.Units.smallSpacing
-
-                        QQC2.Button {
-                            text: i18n("Apply")
-                            highlighted: factorsDraft.valid
-                            enabled: !kcm.calibrating && !kcm.pamBusy && factorsDraft.valid
-                            onClicked: kcm.setFactors(factorsDraft.value)
-                        }
-
-                        QQC2.Button {
-                            text: i18n("Reset")
-                            enabled: !kcm.pamBusy
-                            onClicked: factorsDraft.load()
-                        }
-
-                        Item {
-                            Layout.fillWidth: true
-                        }
-
-                        QQC2.BusyIndicator {
-                            running: kcm.pamBusy
-                            visible: kcm.pamBusy
-                            implicitWidth: Kirigami.Units.iconSizes.smallMedium
-                            implicitHeight: Kirigami.Units.iconSizes.smallMedium
-                        }
-                    }
-                }
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
+                Layout.leftMargin: Kirigami.Units.largeSpacing
+                Layout.rightMargin: Kirigami.Units.largeSpacing
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                Layout.bottomMargin: Kirigami.Units.largeSpacing
+                visible: kcm.sudoEnabled && root.steps.every(s => s === "face")
+                type: Kirigami.MessageType.Warning
+                text: i18n("A glance at the camera could approve a prompt by accident. Turn on at least one step.")
             }
         }
 
         /* Daemon options */
         FormCard.FormHeader {
-            title: i18n("Options")
+            title: i18n("Face Detection Options")
         }
 
         FormCard.FormCard {
-            FormCard.FormTextDelegate {
-                id: enhancedSwitch
-                text: i18n("Require head turn")
-                description: i18n("Slower; resists flat photos. Untested on real prints or masks.")
-                enabled: !kcm.calibrating && !kcm.pamBusy
-                onClicked: kcm.setEnhancedCheck(!kcm.enhancedCheck)
-                trailing: QQC2.Switch {
-                    checked: kcm.enhancedCheck
-                    enabled: enhancedSwitch.enabled
-                    onClicked: {
-                        checked = Qt.binding(() => kcm.enhancedCheck);
-                        kcm.setEnhancedCheck(!kcm.enhancedCheck);
-                    }
-                }
-            }
-
-            FormCard.FormDelegateSeparator { above: enhancedSwitch; below: darkIrSwitch }
-
-            FormCard.FormSwitchDelegate {
+            SwitchRow {
                 id: darkIrSwitch
+                iconSource: Qt.resolvedUrl("icons/dark.svg")
                 text: i18n("Dark IR fallback")
-                description: i18n("Use IR only in low light")
-                checked: kcm.allowDarkIr
+                description: i18n("Uses only the IR camera when it is too dark for color")
+                on: kcm.allowDarkIr
                 enabled: kcm.connected && !kcm.busy
-                onToggled: {
-                    kcm.setOption(kcm.flagAllowDarkIr, checked);
-                    checked = Qt.binding(() => kcm.allowDarkIr);
-                }
+                onSwitched: kcm.setOption(kcm.flagAllowDarkIr, !on)
             }
 
             FormCard.FormDelegateSeparator { above: darkIrSwitch; below: sshBypassSwitch }
 
-            FormCard.FormSwitchDelegate {
+            SwitchRow {
                 id: sshBypassSwitch
+                iconSource: Qt.resolvedUrl("icons/ssh.svg")
                 text: i18n("Skip on SSH")
-                checked: kcm.sshBypass
+                description: i18n("Remote sessions go straight to the password")
+                on: kcm.sshBypass
                 enabled: kcm.connected && !kcm.busy
-                onToggled: {
-                    kcm.setOption(kcm.flagSshBypass, checked);
-                    checked = Qt.binding(() => kcm.sshBypass);
-                }
+                onSwitched: kcm.setOption(kcm.flagSshBypass, !on)
             }
 
             FormCard.FormDelegateSeparator { above: sshBypassSwitch; below: lockSpoofSwitch }
 
-            FormCard.FormSwitchDelegate {
+            SwitchRow {
                 id: lockSpoofSwitch
+                iconSource: Qt.resolvedUrl("icons/photolock.svg")
                 text: i18n("Lock on spoof")
-                description: i18n("Alpha · untested on prints or masks")
-                checked: kcm.lockOnSpoof
+                description: i18n("Locks the screen on a suspected fake (untested on real ones)")
+                on: kcm.lockOnSpoof
                 enabled: kcm.connected && !kcm.busy
-                onToggled: {
-                    kcm.setOption(kcm.flagLockOnSpoof, checked);
-                    checked = Qt.binding(() => kcm.lockOnSpoof);
-                }
+                onSwitched: kcm.setOption(kcm.flagLockOnSpoof, !on)
             }
 
             FormCard.FormDelegateSeparator { above: lockSpoofSwitch; below: lockImpostorSwitch }
 
-            FormCard.FormSwitchDelegate {
+            SwitchRow {
                 id: lockImpostorSwitch
+                iconSource: Qt.resolvedUrl("icons/unknownlock.svg")
                 text: i18n("Lock on unknown face")
-                description: i18n("Experimental · locks after repeated mismatches")
-                checked: kcm.lockOnImpostor
+                description: i18n("Locks the screen after repeated mismatches (experimental)")
+                on: kcm.lockOnImpostor
                 enabled: kcm.connected && !kcm.busy
-                onToggled: {
-                    kcm.setOption(kcm.flagLockOnImpostor, checked);
-                    checked = Qt.binding(() => kcm.lockOnImpostor);
-                }
+                onSwitched: kcm.setOption(kcm.flagLockOnImpostor, !on)
             }
         }
 

@@ -3,14 +3,10 @@
 
 #include "face_pipe.h"
 
-#include <fcntl.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 /*
- * Enhanced face check: the matched face must also turn, in a way no flat picture can. Uses
- * the IR landmarks alone, so it applies in the dark too.
+ * Head turn step (FF_FLAG_HEAD_TURN, asked for by sudo and admin prompts): the matched face
+ * must also turn, in a way no flat picture can. Uses the IR landmarks alone, so it applies
+ * in the dark too.
  *
  * A flat picture, however it is moved or tilted, maps from one view to the next by
  * (nearly) an affine transform. The eyes and mouth corners give that transform; on a real
@@ -56,22 +52,7 @@ void ff_enh_break(struct ff_enhanced *e, double ts_ms, int stranger);
 /* Feed one frame of the matched face only. */
 void ff_enh_update(struct ff_enhanced *e, double ts_ms, const struct ff_face_det *face);
 
-/* ---- the setting: one root-owned word, shared by the daemon and the PAM module ---- */
-#define FF_DEFAULT_LEVEL_FILE  "/var/lib/fastface/face-check"
+/* Turning the head takes longer than a glance. */
 #define FF_ENH_MIN_TIMEOUT_MS  8000
-
-/* Missing means normal. Present but not trustworthy or not understood means enhanced. */
-static inline int ff_enhanced_enabled(const char *file, uid_t owner) {
-    struct stat sb;
-    char buf[16] = {0};
-    int fd = open(file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return access(file, F_OK) == 0;
-    ssize_t n = -1;
-    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == owner && (sb.st_mode & 022) == 0) {
-        n = read(fd, buf, sizeof(buf) - 1);
-    }
-    close(fd);
-    return !(n > 0 && strcmp(buf, "normal\n") == 0);
-}
 
 #endif /* FASTFACE_ENHANCED_H */
