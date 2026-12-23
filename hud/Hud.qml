@@ -143,15 +143,26 @@ Window {
                     readonly property int small: 18
                     readonly property int big: 30
 
-                    TextMetrics { id: handTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: root.stepLabel("hand") }
-                    TextMetrics { id: enterTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: root.stepLabel("enter") }
+                    /* The final step says what finishes it ("… to allow"); face, as a
+                     * passive step, never needs a label. */
+                    readonly property int remaining: {
+                        let n = 0
+                        for (let i = 0; i < hud.configSteps.length; i++)
+                            if (hud.doneSteps.indexOf(hud.configSteps[i]) < 0) n++
+                        return n
+                    }
+                    function finalLabel(n) {
+                        if (n !== next || remaining !== 1) return ""
+                        if (n === "enter") return qsTr("Press Enter to allow")
+                        if (n === "hand") return qsTr("Raise hand to allow")
+                        if (n === "finger") return qsTr("Touch fingerprint to allow")
+                        return ""
+                    }
+                    TextMetrics { id: labelTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: strip.finalLabel(strip.next) }
 
                     function sizeOf(n) { return n === next ? big : small }
                     function labelW(n) {
-                        if (n !== next) return 0
-                        if (n === "hand") return gap + 2 + handTm.advanceWidth
-                        if (n === "enter") return gap + 2 + enterTm.advanceWidth
-                        return 0
+                        return finalLabel(n).length > 0 ? gap + 2 + labelTm.advanceWidth : 0
                     }
                     function xOf(n) {
                         let x = 0
@@ -210,10 +221,9 @@ Window {
                         }
                     }
 
-                    /* Hand and Enter keep a label; face and fingerprint icons speak for themselves. */
                     Text {
                         id: nextLabel
-                        text: (strip.next === "hand" || strip.next === "enter") ? root.stepLabel(strip.next) : ""
+                        text: strip.finalLabel(strip.next)
                         visible: text.length > 0
                         x: strip.xOf(strip.next) + strip.big + strip.gap + 2
                         y: (strip.height - height) / 2
