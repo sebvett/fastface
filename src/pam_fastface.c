@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -185,9 +186,16 @@ static int open_pidfd(pid_t pid) {
 }
 
 static pid_t spawn_fprintd(const char *user) {
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        /* Die with the authenticating process. Otherwise, if e.g. the polkit agent
+         * kills its helper, an orphaned fprintd-verify keeps the sensor claimed:
+         * later attempts get "Device was already claimed" and the next touch goes
+         * to the orphan. */
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent) _exit(127);
         (void)setpgid(0, 0);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
@@ -539,7 +547,13 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
 
     pid_t fprint_pid = -1;
     int fprint_pidfd = -1;
+    /* fprintd-verify makes a single attempt and exits at once if the sensor is still
+     * claimed, so restart it a few times (like pam_fprintd's max-tries). */
+    double fprint_started_ms = 0.0;
+    double fprint_retry_at = 0.0;
+    int fprint_retries = 0;
     if (opts.race_fprintd) {
+        fprint_started_ms = pam_now_ms();
         fprint_pid = spawn_fprintd(user);
         if (fprint_pid > 0) {
             fprint_pidfd = open_pidfd(fprint_pid);
@@ -573,9 +587,25 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     double deadline = pam_now_ms() + (double)opts.timeout_ms + 500.0;
     int pam_rc = PAM_IGNORE;
 
-    while ((sock_fd >= 0 || fprint_pid > 0 || (bio_ok && opts.confirm && !user_confirmed && hud_fd >= 0)) &&
+    while ((sock_fd >= 0 || fprint_pid > 0 || fprint_retry_at > 0.0 ||
+            (bio_ok && opts.confirm && !user_confirmed && hud_fd >= 0)) &&
            !cancelled) {
-        int waiting_confirm_only = (bio_ok && opts.confirm && !user_confirmed && sock_fd < 0 && fprint_pid <= 0);
+        if (bio_ok) {
+            fprint_retry_at = 0.0;
+        }
+        /* Scheduled fprintd-verify restart. */
+        if (fprint_retry_at > 0.0 && fprint_pid <= 0 && pam_now_ms() >= fprint_retry_at) {
+            fprint_retry_at = 0.0;
+            fprint_started_ms = pam_now_ms();
+            fprint_pid = spawn_fprintd(user);
+            if (fprint_pid > 0) {
+                fprint_pidfd = open_pidfd(fprint_pid);
+                pam_dbg(&opts, "fprintd-verify restarted (attempt %d)", fprint_retries + 1);
+            }
+            continue;
+        }
+        int waiting_confirm_only = (bio_ok && opts.confirm && !user_confirmed && sock_fd < 0 &&
+                                    fprint_pid <= 0 && fprint_retry_at <= 0.0);
         int wait_ms = -1;
         if (!waiting_confirm_only) {
             double now = pam_now_ms();
@@ -586,6 +616,11 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
             wait_ms = (int)(deadline - now);
             if (fprint_pid > 0 && fprint_pidfd < 0 && wait_ms > 50) {
                 wait_ms = 50; /* Fallback polling interval if pidfd_open is unavailable. */
+            }
+            if (fprint_retry_at > 0.0) {
+                int until_retry = (int)(fprint_retry_at - now);
+                if (until_retry < 1) until_retry = 1;
+                if (until_retry < wait_ms) wait_ms = until_retry;
             }
         }
 
@@ -788,6 +823,12 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         return finish_success(pamh, &opts, &resp);
                     }
                     /* Stay up indefinitely waiting for Enter / Esc / Ctrl+C. */
+                } else if (!bio_ok && fprint_retries < 3 && pam_now_ms() + 1000.0 < deadline) {
+                    int quick = pam_now_ms() - fprint_started_ms < 1500.0;
+                    fprint_retries++;
+                    fprint_retry_at = pam_now_ms() + (quick ? 700.0 : 250.0);
+                    pam_dbg(&opts, "fprintd-verify ended without match (%s); retry %d",
+                            quick ? "sensor busy" : "no match", fprint_retries);
                 } else {
                     pam_dbg(&opts, "fprintd-verify exited without match");
                 }
