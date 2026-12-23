@@ -42,24 +42,19 @@ const char *ff_spoof_reason_str(enum ff_spoof_reason r) {
         case FF_SPOOF_FLAT_TEXTURE:        return "flat_texture";
         case FF_SPOOF_STATIC_FROZEN:       return "static_frozen";
         case FF_SPOOF_CROSS_SPEC_MISMATCH: return "cross_spec_mismatch";
+        case FF_SPOOF_NO_RGB_FACE:         return "no_rgb_face";
         default:                           return "unknown";
     }
 }
 
 void ff_liveness_reset(struct ff_liveness_ctx *ctx) {
     if (!ctx) return;
-    int had_cal = ctx->has_cal;
-    struct ff_parallax_cal saved = ctx->cal;
     memset(ctx, 0, sizeof(*ctx));
-    if (had_cal) {
-        ctx->has_cal = 1;
-        ctx->cal = saved;
-    }
 }
 
 void ff_liveness_set_calibration(struct ff_liveness_ctx *ctx, const struct ff_parallax_cal *cal) {
     if (!ctx) return;
-    if (!cal || cal->magic != FF_CAL_MAGIC || cal->version != FF_CAL_VERSION || cal->samples == 0) {
+    if (!ff_parallax_valid(cal)) {
         ctx->has_cal = 0;
         memset(&ctx->cal, 0, sizeof(ctx->cal));
         return;
@@ -75,9 +70,7 @@ int ff_parallax_load(const char *path, struct ff_parallax_cal *cal) {
     struct ff_parallax_cal tmp;
     size_t n = fread(&tmp, 1, sizeof(tmp), f);
     fclose(f);
-    if (n != sizeof(tmp) || tmp.magic != FF_CAL_MAGIC || tmp.version != FF_CAL_VERSION ||
-        tmp.samples == 0 || !isfinite(tmp.ax) || !isfinite(tmp.bx) ||
-        !isfinite(tmp.ay) || !isfinite(tmp.by) || !isfinite(tmp.scale_ratio)) {
+    if (n != sizeof(tmp) || !ff_parallax_valid(&tmp)) {
         return -1;
     }
     *cal = tmp;
@@ -85,7 +78,8 @@ int ff_parallax_load(const char *path, struct ff_parallax_cal *cal) {
 }
 
 int ff_parallax_save(const char *path, const struct ff_parallax_cal *cal) {
-    if (!path || !cal) return -1;
+    /* Never write something ff_parallax_load would then refuse. */
+    if (!path || !ff_parallax_valid(cal)) return -1;
     char tmp_path[512];
     int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
     if (pn < 0 || (size_t)pn >= sizeof(tmp_path)) return -1;
@@ -457,6 +451,18 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
             }
             cross_spec = clampf(cross_spec, 0.0f, 1.0f);
         }
+    }
+
+    /* The colour camera has a usable image but no face in it. Its pixels say nothing about
+     * a face the cameras do not agree on, so leave the evidence so far untouched. */
+    if (has_rgb && !rgb_det && !screen_absorb) {
+        out->ir_mean = ir_mean;
+        out->ir_contrast = ir_std;
+        out->ir_texture = ir_lap;
+        out->ir_glare = ir_glare;
+        out->ir_spec_peak = ir_spec_peak;
+        out->reason = FF_SPOOF_NO_RGB_FACE;
+        return;
     }
 
     /* Push new sample into the circular rolling window. */

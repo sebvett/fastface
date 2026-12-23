@@ -1,12 +1,15 @@
 #define _GNU_SOURCE
 
 #include "cam_ring.h"
+#include "device_store.h"
+#include "enhanced.h"
 #include "face_pipe.h"
 #include "gesture.h"
 #include "liveness.h"
 #include "proto.h"
 #include "tpm_seal.h"
 #include "v4l2_discover.h"
+#include "verify_policy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -31,13 +34,7 @@
 #define FF_DEFAULT_THREADS      4
 #define FF_DEFAULT_TIMEOUT_MS   2500u
 #define FF_MAX_TIMEOUT_MS       60000u
-#define FF_ENROLL_TIMEOUT_MS    5000u
-#define FF_ENROLL_TARGET_FRAMES 6
-#define FF_ENROLL_MAX_SIM       0.96f
-#define FF_ENROLL_FORCE_MS      800.0
 #define FF_DET_SCORE_VERIFY     0.60f
-#define FF_DET_SCORE_ENROLL     0.70f
-#define FF_ENROLL_MIN_BOX       60.0f
 #define FF_COOLDOWN_FAILS       3u
 #define FF_COOLDOWN_MS          1000.0
 #define FF_COOLDOWN_SLOTS       64
@@ -52,6 +49,13 @@
 #define FF_LOCK_IMPOSTOR_FRAMES 15u
 #define FF_LOCK_IMPOSTOR_FAILS  2u
 
+/* Shown to the user in System Settings. */
+#define FF_MSG_NO_IR        "Could not access the infrared camera. Check that it is connected and not in use."
+#define FF_MSG_NO_RGB       "The colour camera is unavailable. Close apps using it or check it is connected."
+#define FF_MSG_NO_RGB_FACE  "Could not see your face clearly. Avoid bright light behind you and try again."
+#define FF_MSG_TURN         "Face recognised, but no head turn detected. Try again."
+#define FF_MSG_SETUP_AGAIN  "Saved camera settings are damaged. Select \"Set Up Face\" to set up face unlock again."
+
 static volatile sig_atomic_t g_stop = 0;
 
 struct ff_daemon_cfg {
@@ -64,6 +68,9 @@ struct ff_daemon_cfg {
     const char *rgb_override;
     const char *ir_override;
     const char *cal_path;
+    const char *devices_dir;
+    const char *level_file;
+    uid_t       devices_owner; /* of both the above: root, except in tests */
     int         threads;
     int         rec_swap_rb;
     int         tpm_seal;
@@ -260,6 +267,36 @@ static void refresh_cameras(struct ff_daemon *d, int force_discover) {
     }
 }
 
+/* What a user's face was set up with. Read for each request: root may rewrite it. */
+struct ff_user_devices {
+    enum ff_campin pin;
+    char rgb[FF_PATH_MAX];
+    char ir[FF_PATH_MAX];
+    int has_cal;
+    struct ff_parallax_cal cal;
+};
+
+static void load_user_devices(const struct ff_daemon *d, const char *user, struct ff_user_devices *u) {
+    memset(u, 0, sizeof(*u));
+    char path[FF_PATH_MAX];
+    if (sanitize_user(user) && ff_device_file(d->cfg.devices_dir, user, ".cam", path, sizeof(path)) == 0) {
+        u->pin = ff_campin_load(path, d->cfg.devices_owner, u->rgb, sizeof(u->rgb), u->ir, sizeof(u->ir));
+    }
+    if (u->pin == FF_CAMPIN_NONE) {
+        /* Set up before cameras were remembered: shared calibration, discovered cameras. */
+        u->has_cal = d->has_cal;
+        u->cal = d->cal;
+    } else if (ff_device_file(d->cfg.devices_dir, user, ".cal", path, sizeof(path)) == 0 &&
+               ff_parallax_load(path, &u->cal) == 0) {
+        u->has_cal = 1;
+    }
+    /* Explicit --ir / --rgb on the daemon's command line win. */
+    if (u->pin == FF_CAMPIN_OK) {
+        if (d->cfg.ir_override && d->cfg.ir_override[0]) copy_str(u->ir, sizeof(u->ir), d->cfg.ir_override);
+        if (d->cfg.rgb_override && d->cfg.rgb_override[0]) copy_str(u->rgb, sizeof(u->rgb), d->cfg.rgb_override);
+    }
+}
+
 static int start_cameras_with_heal(struct ff_daemon *d, struct ff_cam_ring *ring) {
     if (!d->ir_path[0]) {
         refresh_cameras(d, 1);
@@ -267,7 +304,8 @@ static int start_cameras_with_heal(struct ff_daemon *d, struct ff_cam_ring *ring
     if (d->ir_path[0]) {
         const char *rgb = d->rgb_path[0] ? d->rgb_path : NULL;
         if (ff_cam_ring_start(ring, rgb, d->ir_path, d->cfg.dark_thresh) == 0) {
-            return 0;
+            if (ring->rgb.fd >= 0) return 0;
+            ff_cam_ring_stop(ring); /* IR only: the colour camera may have moved */
         }
     }
     /* Re-discover once to self-heal hotplug / /dev/video* renumbering. */
@@ -375,6 +413,12 @@ static void handle_status(const struct ff_daemon *d, const struct ff_request *re
     resp->status = FF_RESP_OK;
     resp->flags = d->config_flags;
     if (req->user[0] != '\0' && sanitize_user(req->user)) {
+        struct ff_user_devices dev;
+        load_user_devices(d, req->user, &dev);
+        if (dev.pin == FF_CAMPIN_OK) {
+            copy_str(resp->ir_path, sizeof(resp->ir_path), dev.ir);
+            copy_str(resp->rgb_path, sizeof(resp->rgb_path), dev.rgb);
+        }
         struct ff_template_store *st = calloc(1, sizeof(*st));
         if (st) {
             if (ff_templates_load_any(d->cfg.store_dir, req->user, st) == 0) {
@@ -432,7 +476,8 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                           const struct ff_request *req, struct ff_response *resp) {
     double t_start = ff_now_ms();
     int dry_run = (req->flags & FF_FLAG_DRY_RUN) != 0;
-    int allow_dark_ir = ((d->config_flags | req->flags) & FF_FLAG_ALLOW_DARK_IR) != 0;
+    /* Daemon setting only: a client must not be able to pick the easier mode. */
+    int allow_dark_ir = (d->config_flags & FF_FLAG_ALLOW_DARK_IR) != 0;
     int want_gesture = !dry_run && (req->flags & FF_FLAG_GESTURE_CONFIRM) != 0;
     if (want_gesture && !ff_face_pipe_has_palm(d->pipe)) {
         /* Fail closed: the caller asked for a raised hand and we cannot check for one. */
@@ -443,6 +488,8 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
     uint32_t timeout_ms = req->timeout_ms ? req->timeout_ms : FF_DEFAULT_TIMEOUT_MS;
     if (timeout_ms > FF_MAX_TIMEOUT_MS) timeout_ms = FF_MAX_TIMEOUT_MS;
+    int enhanced = !dry_run && ff_enhanced_enabled(d->cfg.level_file, d->cfg.devices_owner);
+    if (enhanced && timeout_ms < FF_ENH_MIN_TIMEOUT_MS) timeout_ms = FF_ENH_MIN_TIMEOUT_MS;
 
     char tpl_path[FF_PATH_MAX];
     if (!dry_run && build_tpl_path(d, req->user, tpl_path, sizeof(tpl_path)) != 0) {
@@ -502,21 +549,49 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         return;
     }
 
-    if (start_cameras_with_heal(d, ring) != 0) {
+    struct ff_user_devices dev;
+    load_user_devices(d, req->user, &dev);
+    int cam_rc;
+    if (dev.pin == FF_CAMPIN_OK) {
+        /* Only the cameras this face was set up with. No searching for others. */
+        cam_rc = ff_cam_ring_start(ring, dev.rgb, dev.ir, d->cfg.dark_thresh);
+    } else if (dev.pin == FF_CAMPIN_BAD) {
+        log_msg("verify user=%s refused: camera record is damaged", req->user);
+        cam_rc = -1;
+    } else {
+        cam_rc = start_cameras_with_heal(d, ring);
+        copy_str(dev.ir, sizeof(dev.ir), d->ir_path);
+        copy_str(dev.rgb, sizeof(dev.rgb), d->rgb_path);
+    }
+    if (cam_rc != 0) {
         resp->status = FF_RESP_ERROR;
-        copy_str(resp->message, sizeof(resp->message), "failed to open cameras");
+        copy_str(resp->message, sizeof(resp->message),
+                 dev.pin == FF_CAMPIN_BAD ? FF_MSG_SETUP_AGAIN : FF_MSG_NO_IR);
         free(fp);
         free(ring);
         free(tpl);
         return;
     }
-    copy_str(resp->ir_path, sizeof(resp->ir_path), d->ir_path);
-    copy_str(resp->rgb_path, sizeof(resp->rgb_path), d->rgb_path);
+    copy_str(resp->ir_path, sizeof(resp->ir_path), dev.ir);
+    copy_str(resp->rgb_path, sizeof(resp->rgb_path), dev.rgb);
+
+    /* Missing, busy or broken is not the same as dark: never fall back to IR alone. */
+    if (!dry_run && ring->rgb.fd < 0) {
+        ff_cam_ring_stop(ring);
+        log_msg("verify user=%s refused: colour camera unavailable", req->user);
+        resp->status = FF_RESP_ERROR;
+        copy_str(resp->message, sizeof(resp->message), FF_MSG_NO_RGB);
+        free(fp);
+        free(ring);
+        explicit_bzero(tpl, sizeof(*tpl));
+        free(tpl);
+        return;
+    }
 
     struct ff_liveness_ctx live_ctx;
     ff_liveness_reset(&live_ctx);
-    if (d->has_cal) {
-        ff_liveness_set_calibration(&live_ctx, &d->cal);
+    if (dev.has_cal) {
+        ff_liveness_set_calibration(&live_ctx, &dev.cal);
     }
 
     uint8_t *crop_bgr = malloc(112 * 112 * 3);
@@ -534,16 +609,18 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     int saw_face = 0;
     int matched = 0;
     int cancelled = 0;
-    int eval_count = 0;
-    float top1_sim = -1.0f;
-    float top2_sim = -1.0f;
-    float last_thresh = d->cfg.sim_thresh;
+    int basic_ok = 0;             /* passed everything except the enhanced check */
+    struct ff_enhanced enh;
+    memset(&enh, 0, sizeof(enh));
+    struct ff_verify_policy vp;
+    ff_vp_init(&vp, d->cfg.sim_thresh, d->cfg.sim_thresh_ir, allow_dark_ir);
     float best_live = 0.0f;
     int blink_seen = 0;
     uint32_t last_used_ir_only = 0;
     uint32_t consec_hi_spoof = 0;
     uint32_t consec_impostor = 0;
     enum ff_spoof_reason last_reason = FF_SPOOF_INSUFFICIENT_DATA;
+    enum ff_spoof_reason last_spoof = FF_SPOOF_NONE;
     struct ff_liveness_result last_lr;
     memset(&last_lr, 0, sizeof(last_lr));
     uint32_t reason_counts[8] = {0};
@@ -593,8 +670,10 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         }
         if (n_ir <= 0) continue;
 
+        const struct ff_face_det *ir_face =
+            &ir_dets[ff_vp_pick_face(&vp, ir_dets, n_ir, fp->ir_ktime_ms)];
         ff_align_grey_112(fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
-                          ir_dets[0].kps, crop_bgr);
+                          ir_face->kps, crop_bgr);
         int dim = ff_rec_embed_112(d->pipe, crop_bgr, emb);
         if (dim <= 0) continue;
 
@@ -608,18 +687,51 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                                    FF_DET_SCORE_VERIFY, rgb_dets, FF_MAX_DETS);
         }
 
+        const struct ff_face_det *rgb_face = NULL;
+        if (n_rgb > 0) {
+            rgb_face = &rgb_dets[ff_vp_pick_rgb(ir_face, fp->ir_w, fp->ir_h, rgb_dets, n_rgb,
+                                                fp->rgb_w, fp->rgb_h, dev.has_cal ? &dev.cal : NULL)];
+        }
+        enum ff_vp_colour colour = use_rgb ? (rgb_face ? FF_VP_LIT : FF_VP_LIT_NO_FACE)
+                                 : (fp->has_rgb || fp->rgb_dark) ? FF_VP_DARK : FF_VP_NO_COLOUR;
+
+        float sim = -1.0f;
+        if (tpl->n_ir > 0) {
+            sim = ff_templates_best_sim(tpl, 1, emb, dim);
+        } else if (rgb_face && tpl->n_rgb > 0) {
+            ff_align_yuyv_112(fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
+                              rgb_face->kps, crop_bgr);
+            int rdim = ff_rec_embed_112(d->pipe, crop_bgr, rgb_emb);
+            if (rdim > 0) {
+                sim = ff_templates_best_sim(tpl, 0, rgb_emb, rdim);
+            }
+        }
+
+        if (ff_vp_begin_frame(&vp, fp->ir_ktime_ms, ir_face, sim, colour)) {
+            /* Possibly another face: nothing seen so far may vouch for this one. */
+            ff_liveness_reset(&live_ctx);
+            if (dev.has_cal) ff_liveness_set_calibration(&live_ctx, &dev.cal);
+            face_verified = 0;
+        }
+        if (enhanced) {
+            if (vp.new_face) ff_enh_reset(&enh);
+            if (vp.unmatched) ff_enh_break(&enh, fp->ir_ktime_ms, !(sim >= FF_VP_STRANGER_SIM));
+            else ff_enh_update(&enh, fp->ir_ktime_ms, ir_face);
+        }
+
         struct ff_liveness_result lr;
         memset(&lr, 0, sizeof(lr));
         ff_liveness_update(&live_ctx, fp->ir_ktime_ms,
-                           fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline, &ir_dets[0],
+                           fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline, ir_face,
                            use_rgb,
                            use_rgb ? fp->rgb : NULL, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
-                           (use_rgb && n_rgb > 0) ? &rgb_dets[0] : NULL,
+                           rgb_face,
                            &lr);
 
         if (lr.live_score > best_live) best_live = lr.live_score;
         if (lr.blink_seen) blink_seen = 1;
         last_reason = lr.reason;
+        if (ff_vp_is_spoof(lr.reason)) last_spoof = lr.reason;
         last_lr = lr;
         if ((unsigned)lr.reason < 8u) reason_counts[(unsigned)lr.reason]++;
         last_used_ir_only = use_rgb ? 0u : 1u;
@@ -643,20 +755,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             break;
         }
 
-        float sim = -1.0f;
-        if (tpl->n_ir > 0) {
-            sim = ff_templates_best_sim(tpl, 1, emb, dim);
-        } else if (use_rgb && n_rgb > 0 && tpl->n_rgb > 0) {
-            ff_align_yuyv_112(fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
-                              rgb_dets[0].kps, crop_bgr);
-            int rdim = ff_rec_embed_112(d->pipe, crop_bgr, rgb_emb);
-            if (rdim > 0) {
-                sim = ff_templates_best_sim(tpl, 0, rgb_emb, rdim);
-            }
-        }
-
-        float thresh = use_rgb ? d->cfg.sim_thresh : d->cfg.sim_thresh_ir;
-        last_thresh = thresh;
+        float thresh = use_rgb ? vp.thresh : vp.thresh_dark;
 
         /* Track sustained unknown face strictly inside dead-zone (< 0.25). */
         if (sim >= -0.99f && sim < FF_IMPOSTOR_LOCK_SIM) {
@@ -665,23 +764,16 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             consec_impostor = 0;
         }
 
-        if (sim > top1_sim) {
-            top2_sim = top1_sim;
-            top1_sim = sim;
-        } else if (sim > top2_sim) {
-            top2_sim = sim;
+        int face_ok_now = ff_vp_end_frame(&vp, &lr);
+        if (enhanced && face_ok_now) {
+            basic_ok = 1;
+            face_ok_now = enh.turned;
         }
-        eval_count++;
-
-        float eff_sim = (eval_count >= 2 && top2_sim >= -0.99f)
-                            ? (0.5f * (top1_sim + top2_sim))
-                            : top1_sim;
-        resp->identity_score = eff_sim;
+        resp->identity_score = ff_vp_score(&vp);
         resp->live_score = lr.live_score;
         resp->blink_seen = (uint32_t)blink_seen;
         resp->used_ir_only = last_used_ir_only;
 
-        int face_ok_now = lr.ready_early_exit && eff_sim >= thresh && (use_rgb || allow_dark_ir);
         if (want_gesture) {
             if (face_ok_now && !face_verified) {
                 face_verified = 1;
@@ -702,14 +794,14 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             gd.frames++;
             if (sim < thresh) gd.sim_low++;
             if (sim >= thresh) {
-                int on_rgb = (use_rgb && n_rgb > 0);
+                int on_rgb = rgb_face != NULL;
                 if (on_rgb) gd.src_rgb++; else gd.src_ir++;
                 int n_palm = on_rgb
                     ? ff_detect_palm_yuyv(d->pipe, fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
                                           FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS)
                     : ff_detect_palm_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
                                           FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS);
-                const struct ff_face_det *ref = on_rgb ? &rgb_dets[0] : &ir_dets[0];
+                const struct ff_face_det *ref = on_rgb ? rgb_face : ir_face;
                 for (int k = 0; k < n_palm && !raised; k++) {
                     raised = ff_hand_raised_beside_face(ref, &palms[k]);
                 }
@@ -723,7 +815,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                     n_palm = ff_detect_palm_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
                                                  FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS);
                     for (int k = 0; k < n_palm && !raised; k++) {
-                        raised = ff_hand_raised_beside_face(&ir_dets[0], &palms[k]);
+                        raised = ff_hand_raised_beside_face(ir_face, &palms[k]);
                     }
                     if (raised) gd.ir_fallback_hit++;
                 }
@@ -774,17 +866,19 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         } else if (!saw_face) {
             resp->status = FF_RESP_NO_FACE;
             copy_str(resp->message, sizeof(resp->message), "no face detected");
-        } else if (last_reason != FF_SPOOF_NONE &&
-                   last_reason != FF_SPOOF_INSUFFICIENT_DATA &&
-                   best_live < 0.5f) {
+        } else if (ff_vp_outcome(&vp) == FF_VP_SPOOF ||
+                   (ff_vp_is_spoof(last_reason) && best_live < 0.5f)) {
             resp->status = FF_RESP_SPOOF;
-            copy_str(resp->message, sizeof(resp->message), ff_spoof_reason_str(last_reason));
-        } else if (resp->identity_score < last_thresh) {
+            copy_str(resp->message, sizeof(resp->message), ff_spoof_reason_str(last_spoof));
+        } else if (ff_vp_outcome(&vp) == FF_VP_NO_MATCH) {
             resp->status = FF_RESP_NO_MATCH;
             copy_str(resp->message, sizeof(resp->message), "identity mismatch");
         } else {
             resp->status = FF_RESP_TIMEOUT;
-            copy_str(resp->message, sizeof(resp->message), "verification timeout");
+            copy_str(resp->message, sizeof(resp->message),
+                     basic_ok ? FF_MSG_TURN :
+                     2 * vp.no_rgb_face >= vp.judged ? FF_MSG_NO_RGB_FACE
+                                                     : "verification timeout");
         }
     }
 
@@ -812,6 +906,10 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             req->user[0] ? req->user : "-", resp->status, resp->message,
             resp->latency_ms, resp->frames_used, resp->identity_score,
             resp->live_score, resp->blink_seen, resp->used_ir_only);
+    if (enhanced) {
+        log_msg("verify enhanced user=%s turned=%d (best %.2f) wiped=%d face_ok=%d",
+                req->user, enh.turned, enh.best_turn, enh.wiped, basic_ok);
+    }
     if (want_gesture) {
         log_msg("verify gesture user=%s face_ok=%+.0fms first_hand=%+.0fms hold_start=%+.0fms done=%ums "
                 "restarts=%u | frames=%u raised=%u no_face=%u sim_low=%u no_palm=%u rule_no=%u src_rgb=%u src_ir=%u "
@@ -822,156 +920,16 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     }
     if (saw_face && (resp->status != FF_RESP_OK || resp->frames_used > 10u || resp->latency_ms > 1500u)) {
         log_msg("verify diag user=%s last_reason=%s ir_mean=%.1f ir_std=%.1f ir_lap=%.2f glare=%.2f spec=%.2f xspec=%.2f "
-                "counts[none=%u low_ctr=%u scr=%u flat=%u frz=%u xmis=%u]",
+                "counts[none=%u low_ctr=%u scr=%u flat=%u frz=%u xmis=%u norgb=%u]",
                 req->user[0] ? req->user : "-", ff_spoof_reason_str(last_reason),
                 last_lr.ir_mean, last_lr.ir_contrast, last_lr.ir_texture,
                 last_lr.ir_glare, last_lr.ir_spec_peak, last_lr.cross_spec,
                 reason_counts[FF_SPOOF_NONE], reason_counts[FF_SPOOF_LOW_IR_CONTRAST],
                 reason_counts[FF_SPOOF_SCREEN_ABSORB_IR], reason_counts[FF_SPOOF_FLAT_TEXTURE],
-                reason_counts[FF_SPOOF_STATIC_FROZEN], reason_counts[FF_SPOOF_CROSS_SPEC_MISMATCH]);
+                reason_counts[FF_SPOOF_STATIC_FROZEN], reason_counts[FF_SPOOF_CROSS_SPEC_MISMATCH],
+                reason_counts[FF_SPOOF_NO_RGB_FACE]);
     }
 
-    free(crop_bgr);
-    free(fp);
-    free(ring);
-    free(tpl);
-}
-
-static void handle_enroll(struct ff_daemon *d, int client_fd,
-                          const struct ff_request *req, struct ff_response *resp) {
-    double t_start = ff_now_ms();
-    char tpl_path[FF_PATH_MAX];
-    if (build_tpl_path(d, req->user, tpl_path, sizeof(tpl_path)) != 0) {
-        resp->status = FF_RESP_DENIED;
-        copy_str(resp->message, sizeof(resp->message), "invalid username");
-        return;
-    }
-
-    uint32_t timeout_ms = req->timeout_ms ? req->timeout_ms : FF_ENROLL_TIMEOUT_MS;
-    if (timeout_ms > FF_ENROLL_TIMEOUT_MS) timeout_ms = FF_ENROLL_TIMEOUT_MS;
-
-    struct ff_template_store *tpl = calloc(1, sizeof(*tpl));
-    struct ff_cam_ring *ring = calloc(1, sizeof(*ring));
-    struct ff_frame_pair *fp = calloc(1, sizeof(*fp));
-    uint8_t *crop_bgr = malloc(112 * 112 * 3);
-    if (!tpl || !ring || !fp || !crop_bgr) {
-        free(crop_bgr);
-        free(fp);
-        free(ring);
-        free(tpl);
-        resp->status = FF_RESP_ERROR;
-        copy_str(resp->message, sizeof(resp->message), "out of memory");
-        return;
-    }
-
-    tpl->emb_dim = (uint32_t)ff_face_pipe_emb_dim(d->pipe);
-
-    if (start_cameras_with_heal(d, ring) != 0) {
-        free(crop_bgr);
-        free(fp);
-        free(ring);
-        free(tpl);
-        resp->status = FF_RESP_ERROR;
-        copy_str(resp->message, sizeof(resp->message), "failed to open cameras");
-        return;
-    }
-    copy_str(resp->ir_path, sizeof(resp->ir_path), d->ir_path);
-    copy_str(resp->rgb_path, sizeof(resp->rgb_path), d->rgb_path);
-
-    double deadline = t_start + (double)timeout_ms;
-    double last_accept_ms = t_start;
-    int cancelled = 0;
-    int seen_ir_frames = 0;
-    struct ff_face_det ir_dets[FF_MAX_DETS];
-    struct ff_face_det rgb_dets[FF_MAX_DETS];
-    float emb[FF_EMB_DIM];
-    float rgb_emb[FF_EMB_DIM];
-
-    while (!g_stop && tpl->n_ir < FF_ENROLL_TARGET_FRAMES) {
-        double now = ff_now_ms();
-        if (now >= deadline) break;
-        if (client_cancelled(client_fd)) {
-            cancelled = 1;
-            break;
-        }
-
-        int rem_ms = (int)(deadline - now);
-        if (rem_ms > 100) rem_ms = 100;
-        if (rem_ms < 1) rem_ms = 1;
-
-        int pr = ff_cam_ring_pop(ring, fp, rem_ms);
-        if (pr == 0) continue;
-        if (pr < 0) break;
-        if (!fp->has_ir) continue;
-        seen_ir_frames++;
-        /* Skip unsettled initial auto-exposure frames during enrollment. */
-        if (seen_ir_frames <= 2 && fp->ir_luma < 35.0) continue;
-
-        int n_ir = ff_detect_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
-                                  FF_DET_SCORE_ENROLL, ir_dets, FF_MAX_DETS);
-        if (n_ir <= 0) continue;
-        if (ir_dets[0].w < FF_ENROLL_MIN_BOX || ir_dets[0].h < FF_ENROLL_MIN_BOX) continue;
-
-        ff_align_grey_112(fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
-                          ir_dets[0].kps, crop_bgr);
-        int dim = ff_rec_embed_112(d->pipe, crop_bgr, emb);
-        if (dim <= 0) continue;
-        resp->frames_used++;
-
-        /* Enforce pose/frame diversity unless waiting too long for a still user. */
-        if (tpl->n_ir > 0 && (now - last_accept_ms) < FF_ENROLL_FORCE_MS) {
-            float max_sim = ff_templates_best_sim(tpl, 1, emb, dim);
-            if (max_sim > FF_ENROLL_MAX_SIM) continue;
-        }
-
-        if (ff_templates_add(tpl, 1, emb, dim) == 0) {
-            last_accept_ms = now;
-        }
-
-        if (fp->has_rgb && fp->rgb_luma >= d->cfg.dark_thresh &&
-            tpl->n_rgb < FF_ENROLL_TARGET_FRAMES) {
-            int n_rgb = ff_detect_yuyv(d->pipe, fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
-                                       FF_DET_SCORE_ENROLL, rgb_dets, FF_MAX_DETS);
-            if (n_rgb > 0 && rgb_dets[0].w >= FF_ENROLL_MIN_BOX && rgb_dets[0].h >= FF_ENROLL_MIN_BOX) {
-                ff_align_yuyv_112(fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
-                                  rgb_dets[0].kps, crop_bgr);
-                int rdim = ff_rec_embed_112(d->pipe, crop_bgr, rgb_emb);
-                if (rdim > 0) {
-                    (void)ff_templates_add(tpl, 0, rgb_emb, rdim);
-                }
-            }
-        }
-    }
-
-    ff_cam_ring_stop(ring);
-    resp->latency_ms = (uint32_t)(ff_now_ms() - t_start);
-
-    if (cancelled || g_stop) {
-        resp->status = FF_RESP_CANCELLED;
-        copy_str(resp->message, sizeof(resp->message), "cancelled");
-    } else if (tpl->n_ir == 0) {
-        resp->status = FF_RESP_NO_FACE;
-        copy_str(resp->message, sizeof(resp->message), "no usable face frames captured");
-    } else {
-        if (mkdir_p(d->cfg.store_dir, 0700) != 0) {
-            resp->status = FF_RESP_ERROR;
-            copy_str(resp->message, sizeof(resp->message), "failed to create store dir");
-        } else if (ff_templates_save_sealed(d->cfg.store_dir, req->user, tpl, d->cfg.tpm_seal) != 0) {
-            resp->status = FF_RESP_ERROR;
-            copy_str(resp->message, sizeof(resp->message), "failed to save template");
-        } else {
-            resp->status = FF_RESP_OK;
-            resp->enrolled_ir = tpl->n_ir;
-            resp->enrolled_rgb = tpl->n_rgb;
-            clear_lockout(d, req->user);
-            copy_str(resp->message, sizeof(resp->message),
-                     (d->cfg.tpm_seal && ff_tpm_available()) ? "enrolled (tpm2)" : "enrolled");
-        }
-    }
-
-    log_msg("enroll user=%s status=%u (%s) latency=%ums ir=%u rgb=%u",
-            req->user[0] ? req->user : "-", resp->status, resp->message,
-            resp->latency_ms, resp->enrolled_ir, resp->enrolled_rgb);
     free(crop_bgr);
     free(fp);
     free(ring);
@@ -981,8 +939,7 @@ static void handle_enroll(struct ff_daemon *d, int client_fd,
 /*
  * Install a template set captured by `fastface setup` (run unprivileged, with live
  * preview). Only root may send this, i.e. fastface-enroll-helper after polkit has
- * re-authenticated the user, so it is equivalent to FF_REQ_ENROLL. Also reloads the
- * calibration file the helper has just written, and clears any lockout.
+ * re-authenticated the user. This is the only way to enroll. Also clears any lockout.
  */
 static void handle_install(struct ff_daemon *d, int client_fd, const struct ff_request *req,
                            struct ff_response *resp) {
@@ -998,10 +955,7 @@ static void handle_install(struct ff_daemon *d, int client_fd, const struct ff_r
         bad = st->magic != 0x4654504Cu || st->version != 1u ||
               st->emb_dim != (uint32_t)ff_face_pipe_emb_dim(d->pipe) ||
               st->n_ir < 2 || st->n_ir > FF_MAX_TEMPLATES || st->n_rgb > FF_MAX_TEMPLATES;
-        for (uint32_t i = 0; !bad && i < st->n_ir; i++)
-            for (uint32_t k = 0; !bad && k < st->emb_dim; k++) bad = !isfinite(st->ir[i][k]);
-        for (uint32_t i = 0; !bad && i < st->n_rgb; i++)
-            for (uint32_t k = 0; !bad && k < st->emb_dim; k++) bad = !isfinite(st->rgb[i][k]);
+        bad = bad || !ff_templates_valid(st) || !ff_templates_one_person(st);
     }
     if (bad) {
         resp->status = FF_RESP_DENIED;
@@ -1028,13 +982,9 @@ static void handle_install(struct ff_daemon *d, int client_fd, const struct ff_r
         resp->enrolled_ir = st->n_ir;
         resp->enrolled_rgb = st->n_rgb;
         clear_lockout(d, req->user);
-        if (d->cfg.cal_path && ff_parallax_load(d->cfg.cal_path, &d->cal) == 0) {
-            d->has_cal = 1;
-        }
         copy_str(resp->message, sizeof(resp->message), sealed ? "face set up (tpm2)" : "face set up");
     }
-    log_msg("install user=%s status=%u ir=%u rgb=%u calibration=%s", req->user, resp->status,
-            st->n_ir, st->n_rgb, d->has_cal ? "loaded" : "none");
+    log_msg("install user=%s status=%u ir=%u rgb=%u", req->user, resp->status, st->n_ir, st->n_rgb);
     explicit_bzero(st, sizeof(*st));
     free(st);
 }
@@ -1092,7 +1042,6 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
             }
         }
         break;
-    case FF_REQ_ENROLL:
     case FF_REQ_DELETE:
     case FF_REQ_RESET:
     case FF_REQ_INSTALL:
@@ -1147,9 +1096,6 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
                 }
             }
         }
-        break;
-    case FF_REQ_ENROLL:
-        handle_enroll(d, client_fd, &req, &resp);
         break;
     case FF_REQ_DELETE:
         handle_delete(d, &req, &resp);
@@ -1230,7 +1176,8 @@ static void print_usage(const char *prog) {
             "  --ir <path>            Override IR V4L2 device path\n"
             "  --dark-thresh <val>    RGB dark-scene luma threshold (default: 20.0)\n"
             "  --sim-thresh <val>     Lit cosine similarity threshold (default: 0.42)\n"
-            "  --sim-thresh-ir <val>  Dark IR-only cosine threshold (default: 0.40)\n"
+            "  --sim-thresh-ir <val>  Dark IR-only cosine threshold; never below\n"
+            "                         --sim-thresh (default: 0.42)\n"
             "  --rec-swap-rb          Swap R/B channels for recognizer (default: off)\n"
             "  -h, --help             Show this help message\n",
             prog, FF_DEFAULT_SOCKET, FF_DEFAULT_STORE_DIR, FF_DEFAULT_THREADS);
@@ -1244,16 +1191,19 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
     cfg->threads = FF_DEFAULT_THREADS;
     cfg->dark_thresh = 20.0;
     cfg->sim_thresh = 0.42f;
-    cfg->sim_thresh_ir = 0.40f;
+    cfg->sim_thresh_ir = 0.42f;
     cfg->rec_swap_rb = 0;
     cfg->tpm_seal = 0;
     cfg->cal_path = FF_DEFAULT_CAL_PATH;
+    cfg->devices_dir = FF_DEFAULT_DEVICES_DIR;
+    cfg->level_file = FF_DEFAULT_LEVEL_FILE;
 
     static const struct option opts[] = {
         { "socket",        required_argument, NULL, 's' },
         { "store-dir",     required_argument, NULL, 'd' },
         { "secrets-dir",   required_argument, NULL, 'S' },
         { "cal-file",      required_argument, NULL, 'C' },
+        { "devices-dir",   required_argument, NULL, 'V' },
         { "det-model",     required_argument, NULL, 'D' },
         { "rec-model",     required_argument, NULL, 'R' },
         { "palm-model",    required_argument, NULL, 'P' },
@@ -1276,6 +1226,7 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
         case 'd': cfg->store_dir = optarg; break;
         case 'S': cfg->secrets_dir = optarg; break;
         case 'C': cfg->cal_path = optarg; break;
+        case 'V': cfg->devices_dir = optarg; break;
         case 'T': cfg->tpm_seal = 1; break;
         case 'D': cfg->det_model = optarg; break;
         case 'R': cfg->rec_model = optarg; break;

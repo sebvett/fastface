@@ -585,6 +585,24 @@ Kirigami.ScrollablePage {
         }
 
         FormCard.FormCard {
+            FormCard.FormTextDelegate {
+                id: enhancedSwitch
+                text: i18n("Require head turn")
+                description: i18n("Slower; resists flat photos. Untested on real prints or masks.")
+                enabled: !kcm.calibrating && !kcm.pamBusy
+                onClicked: kcm.setEnhancedCheck(!kcm.enhancedCheck)
+                trailing: QQC2.Switch {
+                    checked: kcm.enhancedCheck
+                    enabled: enhancedSwitch.enabled
+                    onClicked: {
+                        checked = Qt.binding(() => kcm.enhancedCheck);
+                        kcm.setEnhancedCheck(!kcm.enhancedCheck);
+                    }
+                }
+            }
+
+            FormCard.FormDelegateSeparator { above: enhancedSwitch; below: darkIrSwitch }
+
             FormCard.FormSwitchDelegate {
                 id: darkIrSwitch
                 text: i18n("Dark IR fallback")

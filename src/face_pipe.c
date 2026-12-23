@@ -1578,6 +1578,35 @@ static int write_full(int fd, const void *buf, size_t n) {
     return 0;
 }
 
+static int unit_length(const float *v, uint32_t dim) {
+    double sum = 0.0;
+    for (uint32_t i = 0; i < dim; i++) sum += (double)v[i] * (double)v[i];
+    return sum >= 0.98 && sum <= 1.02; /* false for NaN and infinity */
+}
+
+int ff_templates_valid(const struct ff_template_store *st) {
+    if (!st || st->magic != FF_TPL_MAGIC || st->version != FF_TPL_VERSION ||
+        st->emb_dim == 0 || st->emb_dim > FF_EMB_DIM ||
+        st->n_ir > FF_MAX_TEMPLATES || st->n_rgb > FF_MAX_TEMPLATES) return 0;
+    for (uint32_t i = 0; i < st->n_ir; i++) if (!unit_length(st->ir[i], st->emb_dim)) return 0;
+    for (uint32_t i = 0; i < st->n_rgb; i++) if (!unit_length(st->rgb[i], st->emb_dim)) return 0;
+    return 1;
+}
+
+int ff_templates_one_person(const struct ff_template_store *st) {
+    if (!st || st->n_ir == 0 || st->n_ir > FF_MAX_TEMPLATES) return 0;
+    uint32_t linked = 1u; /* bit i: reachable from template 0 */
+    for (uint32_t pass = 0; pass < st->n_ir; pass++) {
+        for (uint32_t i = 0; i < st->n_ir; i++) {
+            if (!(linked & (1u << i))) continue;
+            for (uint32_t j = 0; j < st->n_ir; j++) {
+                if (ff_cosine_sim(st->ir[i], st->ir[j], (int)st->emb_dim) >= FF_SAME_PERSON_SIM) linked |= 1u << j;
+            }
+        }
+    }
+    return linked == (1u << st->n_ir) - 1u;
+}
+
 int ff_templates_load(const char *path, struct ff_template_store *st) {
     if (!path || !path[0] || !st) {
         return -1;
@@ -1600,10 +1629,7 @@ int ff_templates_load(const char *path, struct ff_template_store *st) {
     }
     close(fd);
 
-    if (tmp.magic != FF_TPL_MAGIC ||
-        tmp.version != FF_TPL_VERSION ||
-        tmp.emb_dim == 0 || tmp.emb_dim > FF_EMB_DIM ||
-        tmp.n_ir > FF_MAX_TEMPLATES || tmp.n_rgb > FF_MAX_TEMPLATES) {
+    if (!ff_templates_valid(&tmp)) {
         return -1;
     }
 

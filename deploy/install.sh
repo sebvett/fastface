@@ -106,6 +106,15 @@ sleep 0.8
 systemctl is-active --quiet fastfaced.service
 /usr/local/bin/fastface status --user "$TARGET_USER"
 
+# Faces set up by older versions have no record of their cameras: add it once, now.
+if [[ -f "$SYS_TPL" || -f "$SYS_TPL.cred" ]] && [[ ! -e "/var/lib/fastface/devices/${TARGET_USER}.cam" ]]; then
+    if /usr/local/libexec/fastface-enroll-helper pin-cameras --user "$TARGET_USER"; then
+        echo "  -> face unlock now uses only the cameras connected at this moment"
+    else
+        echo "  WARNING: could not remember the cameras; any suitable camera will be used" >&2
+    fi
+fi
+
 EXISTING_BACKUP="$(ls -1d /var/lib/fastface/pam-backup-* 2>/dev/null | sort | head -n 1 || true)"
 if [[ -n "$EXISTING_BACKUP" && -d "$EXISTING_BACKUP" ]]; then
     BACKUP_DIR="$EXISTING_BACKUP"

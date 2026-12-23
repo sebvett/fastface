@@ -15,6 +15,7 @@
 #define FF_RING_SLOTS       16
 #define FF_V4L2_BUFFERS     4
 #define FF_SYNC_TOL_MS      5.0
+#define FF_RGB_STALE_MS     500.0 /* cameras slow down in the dark; older than this is stalled */
 
 struct ff_frame_pair {
     uint64_t seq;
@@ -37,6 +38,7 @@ struct ff_frame_pair {
     double rgb_ktime_ms;
     double rgb_arrive_ms;
     double rgb_luma;
+    int rgb_dark;  /* no RGB frame because the camera is working and the scene is dark */
     uint8_t rgb[FF_RGB_BYTES];
 
     double dt_ms; /* rgb_ktime_ms - ir_ktime_ms when paired, else 0.0 */

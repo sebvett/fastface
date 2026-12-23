@@ -5,8 +5,8 @@ ORT_LD  := -ldl -lm -pthread
 PAM_LIB ?= $(shell test -f /usr/include/security/pam_modules.h && echo -lpam || echo /usr/lib64/libpam.so.0)
 BUILD   := build
 
-CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c
-CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h
+CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
+CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h
 
 .PHONY: all clean run bench test fuzz
 
@@ -27,10 +27,11 @@ $(BUILD)/fastface: src/ff_cli.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 $(BUILD)/fastfaced: src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/fastfaced.c $(CORE_SRC) $(ORT_LD)
 
-$(BUILD)/fastface-enroll-helper: src/ff_enroll_helper.c src/proto.h src/face_pipe.h src/liveness.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ src/ff_enroll_helper.c
+HELPER_SRC := src/ff_enroll_helper.c src/device_store.c src/v4l2_discover.c src/liveness.c
+$(BUILD)/fastface-enroll-helper: $(HELPER_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $(HELPER_SRC) -lm
 
-$(BUILD)/pam_fastface.so: src/pam_fastface.c src/proto.h third_party/pam_abi.h | $(BUILD)
+$(BUILD)/pam_fastface.so: src/pam_fastface.c src/proto.h src/enhanced.h src/face_pipe.h third_party/pam_abi.h | $(BUILD)
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ src/pam_fastface.c $(PAM_LIB) -pthread
 
 run: $(BUILD)/cam_bench
@@ -39,11 +40,25 @@ run: $(BUILD)/cam_bench
 bench: $(BUILD)/ort_bench
 	./$(BUILD)/ort_bench
 
-$(BUILD)/test_regression: tests/test_regression.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+$(BUILD)/test_regression: tests/test_regression.c tests/synth_frames.h $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_regression.c $(CORE_SRC) $(ORT_LD)
 
-test: $(BUILD)/test_regression
+# Drives the daemon's real verify code; cameras and models are replaced at link time.
+VERIFY_WRAP := ff_cam_ring_start ff_cam_ring_stop ff_cam_ring_pop ff_detect_grey ff_detect_yuyv \
+	ff_rec_embed_112 ff_face_pipe_emb_dim ff_face_pipe_rec_name ff_v4l2_discover
+
+$(BUILD)/test_verify: tests/test_verify.c tests/synth_frames.h src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_verify.c $(CORE_SRC) $(VERIFY_WRAP:%=-Wl,--wrap=%) $(ORT_LD)
+
+# Includes v4l2_discover.c itself to reach the camera choice.
+DEV_TEST_SRC := $(filter-out src/v4l2_discover.c,$(CORE_SRC))
+$(BUILD)/test_devices: tests/test_devices.c src/v4l2_discover.c $(DEV_TEST_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_devices.c $(DEV_TEST_SRC) $(ORT_LD)
+
+test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices
 	./$(BUILD)/test_regression
+	./$(BUILD)/test_verify
+	./$(BUILD)/test_devices
 
 $(BUILD)/fuzz_parsers: tests/fuzz_parsers.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/fuzz_parsers.c $(CORE_SRC) $(ORT_LD)

@@ -1,4 +1,5 @@
 #include "kcm_fastface.h"
+#include "../src/enhanced.h"
 
 #include <KLocalizedString>
 #include <KPluginFactory>
@@ -210,6 +211,11 @@ bool FastfaceKcm::pamEnabled() const
     return m_pamEnabled;
 }
 
+bool FastfaceKcm::enhancedCheck() const
+{
+    return m_enhancedCheck;
+}
+
 bool FastfaceKcm::lockEnabled() const
 {
     return m_lockEnabled;
@@ -280,6 +286,7 @@ void FastfaceKcm::readPamState()
 
     m_lockEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/kde-face"));
     m_loginEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/plasmalogin"));
+    m_enhancedCheck = ff_enhanced_enabled(FF_DEFAULT_LEVEL_FILE, 0);
     m_sudoEnabled = false;
     m_factors = QStringLiteral("face,enter");
 
@@ -341,6 +348,12 @@ void FastfaceKcm::setFactors(const QString &factors)
     }
     runPamCtl({ QStringLiteral("factors"), factors },
               i18n("sudo and admin prompts now require: %1.", factors));
+}
+
+/* No success message: the switch settling into place says it. */
+void FastfaceKcm::setEnhancedCheck(bool on)
+{
+    runPamCtl({ QStringLiteral("face-check"), on ? QStringLiteral("enhanced") : QStringLiteral("normal") }, QString());
 }
 
 /* PAM changes are root-only and go through pkexec + polkit (auth_admin). Afterwards
@@ -509,11 +522,6 @@ void FastfaceKcm::refreshStatus()
     sendRequest(FF_REQ_STATUS, m_activeFlags, 0, kQuickSocketTimeoutMs);
 }
 
-void FastfaceKcm::enroll()
-{
-    runPrivilegedHelper(FF_REQ_ENROLL);
-}
-
 void FastfaceKcm::startHudSession(const QString &factors, uint32_t timeoutMs)
 {
     closeHudSession(QString());
@@ -528,6 +536,9 @@ void FastfaceKcm::startHudSession(const QString &factors, uint32_t timeoutMs)
             return;
         }
         sendHudLine(QStringLiteral("START test %1 0 %2").arg(factors).arg(timeoutMs));
+        if (m_enhancedCheck && factors.contains(QLatin1String("face"))) {
+            sendHudLine(QStringLiteral("HINT turn"));
+        }
         sendHudLine(QStringLiteral("FROM systemsettings"));
         sendHudLine(QStringLiteral("CMD Test authentication"));
     });
@@ -788,7 +799,7 @@ void FastfaceKcm::deleteTemplates()
 }
 
 /*
- * fastfaced only accepts enroll/delete from root. Go through pkexec so polkit makes the
+ * fastfaced only accepts install/delete from root. Go through pkexec so polkit makes the
  * user re-authenticate (auth_self) before the set of faces that unlock the account changes.
  */
 void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type, const QString &arg)
@@ -819,7 +830,7 @@ void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type, const QString &arg)
             const auto status = static_cast<uint16_t>(m.captured(1).toUInt());
             const QString msg = m.captured(4);
             m_lastStatus = status;
-            m_hasResult = (type == FF_REQ_ENROLL);
+            m_hasResult = false;
             m_lastLatencyMs = 0;
             m_lastIdentityScore = 0.0;
             m_lastLiveScore = 0.0;
@@ -854,7 +865,7 @@ void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type, const QString &arg)
     if (type == FF_REQ_INSTALL) {
         args << QStringLiteral("install-setup") << arg;
     } else {
-        args << (type == FF_REQ_ENROLL ? QStringLiteral("enroll") : QStringLiteral("delete"));
+        args << QStringLiteral("delete");
     }
     proc->start(QStringLiteral("pkexec"), args);
 }
@@ -1120,7 +1131,6 @@ void FastfaceKcm::handleResponse(const struct ff_response &resp)
      * enrolled counts from requests/responses that actually carry them. */
     const bool hasEnrolledCounts =
         m_pendingType == FF_REQ_STATUS ||
-        m_pendingType == FF_REQ_ENROLL ||
         m_pendingType == FF_REQ_DELETE ||
         resp.status == FF_RESP_NOT_ENROLLED ||
         resp.enrolled_ir > 0 ||
@@ -1173,7 +1183,7 @@ void FastfaceKcm::handleResponse(const struct ff_response &resp)
     const QString daemonMsg = decodeFixedString(resp.message, sizeof(resp.message));
     m_lastStatus = static_cast<int>(resp.status);
 
-    if (m_pendingType == FF_REQ_VERIFY || m_pendingType == FF_REQ_ENROLL) {
+    if (m_pendingType == FF_REQ_VERIFY) {
         m_hasResult = true;
         m_lastLatencyMs = resp.latency_ms;
         m_lastIdentityScore = static_cast<double>(resp.identity_score);

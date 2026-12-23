@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "proto.h"
+#include "enhanced.h"
 
 #if defined(__has_include) && __has_include(<security/pam_modules.h>)
 #include <security/pam_modules.h>
@@ -614,6 +615,10 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         return PAM_IGNORE;
     }
 
+    /* Turning the head takes longer than a glance. */
+    int enhanced = opts.need_face && ff_enhanced_enabled(FF_DEFAULT_LEVEL_FILE, 0);
+    if (enhanced && opts.timeout_ms < FF_ENH_MIN_TIMEOUT_MS) opts.timeout_ms = FF_ENH_MIN_TIMEOUT_MS;
+
     const char *service = get_pam_service(pamh);
     char factors[48];
     factors_str(&opts, factors, sizeof(factors));
@@ -629,6 +634,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         sanitize_text(svc, sizeof(svc), service);
         for (char *c = svc; *c; c++) if (*c == ' ') *c = '_';
         hud_printf(hud_fd, "START %s %s 0 %d", svc, factors, opts.timeout_ms);
+        if (enhanced) hud_printf(hud_fd, "HINT turn");
         char parent[64];
         read_parent_comm(parent, sizeof(parent));
         if (parent[0]) hud_printf(hud_fd, "FROM %s", parent);

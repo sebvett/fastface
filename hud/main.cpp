@@ -28,6 +28,7 @@
  *   START <service> <factors> <race_fprintd> <timeout_ms>   factors e.g. face,hand
  *   FROM <process name>        display hint only (forgeable)
  *   CMD <command line>         shell-quoted, control bytes escaped as \xNN
+ *   HINT turn                  the face step also needs a head turn
  *   STEP face|finger|hand|enter
  *   LOST finger                the reader stopped listening
  *   DONE ok | DONE fail <reason> | DONE cancel
@@ -55,6 +56,7 @@ class HudController : public QObject
     Q_PROPERTY(QString source READ source NOTIFY changed)
     Q_PROPERTY(QString command READ command NOTIFY changed)
     Q_PROPERTY(QStringList warnings READ warnings NOTIFY changed)
+    Q_PROPERTY(bool turnHint READ turnHint NOTIFY changed)
     Q_PROPERTY(QString failReason READ failReason NOTIFY changed)
     Q_PROPERTY(int timeoutMs READ timeoutMs NOTIFY changed)
     Q_PROPERTY(int session READ session NOTIFY changed)
@@ -101,6 +103,7 @@ public:
     bool raceFprintd() const { return m_race; }
     bool fingerAvailable() const { return !m_fingerLost; }
     QString source() const { return m_source; }
+    bool turnHint() const { return m_turnHint; }
     QString command() const { return m_command; }
     QStringList warnings() const { return m_warnings; }
     QString failReason() const { return m_failReason; }
@@ -483,6 +486,7 @@ private:
             m_done.clear();
             m_fingerLost = false;
             m_source.clear();
+            m_turnHint = false;
             m_command.clear();
             m_warnings.clear();
             m_failReason.clear();
@@ -503,6 +507,9 @@ private:
             };
             const QString name = rest.left(64).trimmed();
             m_source = shells.contains(name) ? QString() : name;
+            Q_EMIT changed();
+        } else if (cmd == QStringLiteral("HINT")) {
+            m_turnHint = parts.value(0) == QStringLiteral("turn");
             Q_EMIT changed();
         } else if (cmd == QStringLiteral("CMD")) {
             if (m_service.startsWith(QStringLiteral("polkit"))) {
@@ -560,6 +567,7 @@ private:
     bool m_race = false;
     bool m_fingerLost = false;
     QString m_source;
+    bool m_turnHint = false;
     QString m_command;
     QStringList m_warnings;
     QString m_failReason;

@@ -40,7 +40,7 @@ Window {
     readonly property color stateColor: ok ? cOk : (cancelled ? cMuted : (failed ? cBad : cAccent))
 
     function stepLabel(s) {
-        if (s === "face") return qsTr("Look at the camera")
+        if (s === "face") return hud.turnHint ? qsTr("Turn your head slightly") : qsTr("Look at the camera")
         if (s === "finger") return qsTr("Touch the fingerprint sensor")
         if (s === "hand") return qsTr("Raise a hand beside your face")
         if (s === "enter") return qsTr("Press Enter to allow")
@@ -152,6 +152,7 @@ Window {
                         return n
                     }
                     function finalLabel(n) {
+                        if (n === "face" && n === next && hud.turnHint) return root.stepLabel(n)
                         if (n !== next || remaining !== 1) return ""
                         if (n === "enter") return qsTr("Press Enter to allow")
                         if (n === "hand") return qsTr("Raise hand to allow")

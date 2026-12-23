@@ -221,6 +221,7 @@ static void emit_slot(struct ff_cam_ring *r, const struct latest_ir *ir,
         slot->rgb_ktime_ms = rgb->ktime_ms;
         slot->rgb_arrive_ms = rgb->arrive_ms;
         slot->rgb_luma = rgb->luma;
+        slot->rgb_dark = 0;
         memcpy(slot->rgb, rgb->data, rgb->bytesused);
         slot->dt_ms = rgb->ktime_ms - ir->ktime_ms;
         r->paired_count++;
@@ -236,6 +237,9 @@ static void emit_slot(struct ff_cam_ring *r, const struct latest_ir *ir,
         slot->rgb_ktime_ms = 0.0;
         slot->rgb_arrive_ms = 0.0;
         slot->rgb_luma = rgb && rgb->valid ? rgb->luma : 0.0;
+        /* A camera that has not delivered yet, or has stalled, is not a dark room. */
+        slot->rgb_dark = rgb && rgb->valid && rgb->luma < r->dark_luma_thresh &&
+                         fabs(rgb->ktime_ms - ir->ktime_ms) <= FF_RGB_STALE_MS;
         slot->dt_ms = 0.0;
         r->ir_only_count++;
     }

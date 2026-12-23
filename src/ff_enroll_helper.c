@@ -1,22 +1,24 @@
 /*
- * fastface-enroll-helper: the only way for an unprivileged user to enroll or delete
+ * fastface-enroll-helper: the only way for an unprivileged user to install or delete
  * their own face templates.
  *
- * fastfaced accepts FF_REQ_ENROLL / FF_REQ_DELETE from root only. This helper is run
+ * fastfaced accepts FF_REQ_INSTALL / FF_REQ_DELETE from root only. This helper is run
  * through pkexec (polkit action uk.sebvett.fastface.enroll, auth_self), so the user
  * must re-authenticate before their templates can change. The target account is taken
  * from PKEXEC_UID, never from the command line, so the caller can only act on itself.
  *
- * Usage: pkexec fastface-enroll-helper enroll|delete
+ * Usage: pkexec fastface-enroll-helper delete
  *        pkexec fastface-enroll-helper install-setup DIR
- *        fastface-enroll-helper enroll|delete --user NAME   (only when invoked by real root)
+ *        fastface-enroll-helper delete --user NAME          (only when invoked by real root)
+ *        fastface-enroll-helper pin-cameras --user NAME     (only when invoked by real root)
  *
  * install-setup takes the result of an unprivileged `fastface setup --out-dir DIR`
  * (user.fftpl and optionally calibration.bin). Each file must be a regular file owned by
  * the calling user with exactly the expected size, so this can never be used to read
- * someone else's or root's files.
+ * someone else's or root's files. It also remembers the cameras used; pin-cameras does
+ * just that, for faces set up before cameras were remembered.
  *
- * Writing "cancel" or closing stdin aborts an in-progress enrollment.
+ * Writing "cancel" or closing stdin stops waiting for the daemon.
  * Prints one line: "status=<n> ir=<n> rgb=<n> message=<text>" and exits 0 on success.
  */
 #define _GNU_SOURCE
@@ -24,6 +26,8 @@
 #include "proto.h"
 #include "face_pipe.h"
 #include "liveness.h"
+#include "device_store.h"
+#include "v4l2_discover.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -39,7 +43,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define HELPER_ENROLL_TIMEOUT_MS 5000u
 #define HELPER_IO_DEADLINE_MS    20000
 
 static uid_t g_target_uid = (uid_t)-1;
@@ -98,45 +101,60 @@ static int read_user_file(const char *dir, const char *name, uid_t owner, void *
     return 0;
 }
 
-/* Atomically replace the system calibration (root-owned, world-readable, not secret). */
-static int write_calibration(const struct ff_parallax_cal *cal) {
-    char tmp[sizeof(FF_DEFAULT_CAL_PATH) + 16];
-    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", FF_DEFAULT_CAL_PATH);
-    int fd = mkstemp(tmp);
-    if (fd < 0) return -1;
-    const uint8_t *p = (const uint8_t *)cal;
-    size_t off = 0;
-    int ok = fchmod(fd, 0644) == 0;
-    while (ok && off < sizeof(*cal)) {
-        ssize_t w = write(fd, p + off, sizeof(*cal) - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) ok = 0; else off += (size_t)w;
-    }
-    ok = ok && fsync(fd) == 0;
-    close(fd);
-    if (!ok || rename(tmp, FF_DEFAULT_CAL_PATH) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
+static int device_file(const char *user, const char *ext, char *out, size_t sz) {
+    return ff_device_file(FF_DEFAULT_DEVICES_DIR, user, ext, out, sz);
+}
+
+static void forget_devices(const char *user) {
+    char path[512];
+    if (device_file(user, ".cam", path, sizeof(path)) == 0) (void)unlink(path);
+    if (device_file(user, ".cal", path, sizeof(path)) == 0) (void)unlink(path);
+}
+
+/* Remember the cameras in use now, and their calibration (NULL if none), for `user`. */
+static int remember_devices(const char *user, const struct ff_parallax_cal *cal) {
+    char rgb[FF_PATH_MAX], ir[FF_PATH_MAX], cam_file[512], cal_file[512];
+    if (mkdir(FF_DEFAULT_DEVICES_DIR, 0755) != 0 && errno != EEXIST) return -1;
+    if (chmod(FF_DEFAULT_DEVICES_DIR, 0755) != 0) return -1; /* whatever our umask; the daemon must read it */
+    if (device_file(user, ".cam", cam_file, sizeof(cam_file)) != 0 ||
+        device_file(user, ".cal", cal_file, sizeof(cal_file)) != 0) return -1;
+    if (ff_v4l2_discover(rgb, sizeof(rgb), ir, sizeof(ir)) != 0) return -1;
+    /* A calibration only makes sense for the cameras it was made with. */
+    if (cal ? ff_write_public_file(cal_file, cal, sizeof(*cal)) != 0
+            : (unlink(cal_file) != 0 && errno != ENOENT)) return -1;
+    return ff_campin_save(cam_file, rgb, ir);
 }
 
 int main(int argc, char **argv) {
+    /* Not through pkexec: it would let a user re-pin without setting up their face. */
+    int is_pin = argc >= 2 && strcmp(argv[1], "pin-cameras") == 0 && !getenv("PKEXEC_UID");
     int is_install = argc >= 3 && strcmp(argv[1], "install-setup") == 0;
-    if (argc < 2 || (!is_install && strcmp(argv[1], "enroll") != 0 && strcmp(argv[1], "delete") != 0)) {
-        fprintf(stderr, "usage: pkexec %s enroll|delete|install-setup DIR\n", argv[0]);
+    if (argc < 2 || (!is_install && !is_pin && strcmp(argv[1], "delete") != 0)) {
+        fprintf(stderr, "usage: pkexec %s delete|install-setup DIR\n", argv[0]);
         return 2;
     }
     if (geteuid() != 0) {
         fprintf(stderr, "must be run through pkexec\n");
         return 2;
     }
-    int is_enroll = strcmp(argv[1], "enroll") == 0;
 
     char user[FF_USER_MAX];
     if (resolve_target_user(argc, argv, user, sizeof(user)) != 0) {
         fprintf(stderr, "cannot determine target user\n");
         return 2;
+    }
+
+    if (is_pin) {
+        /* Keep the calibration already in use. */
+        struct ff_parallax_cal cal;
+        char own[512];
+        int has = (device_file(user, ".cal", own, sizeof(own)) == 0 && ff_parallax_load(own, &cal) == 0) ||
+                  ff_parallax_load(FF_DEFAULT_CAL_PATH, &cal) == 0;
+        if (remember_devices(user, has ? &cal : NULL) != 0) {
+            fprintf(stderr, "could not remember the cameras for %s\n", user);
+            return 1;
+        }
+        return 0;
     }
 
     struct sockaddr_un addr;
@@ -150,6 +168,8 @@ int main(int argc, char **argv) {
     }
 
     struct ff_template_store *tpl = NULL;
+    struct ff_parallax_cal cal;
+    int has_cal = 0;
     if (is_install) {
         tpl = calloc(1, sizeof(*tpl));
         if (!tpl || read_user_file(argv[2], "user.fftpl", g_target_uid, tpl, sizeof(*tpl)) != 0 ||
@@ -157,23 +177,15 @@ int main(int argc, char **argv) {
             printf("status=%u ir=0 rgb=0 message=no valid setup result to install\n", (unsigned)FF_RESP_DENIED);
             return 1;
         }
-        struct ff_parallax_cal cal;
-        if (read_user_file(argv[2], "calibration.bin", g_target_uid, &cal, sizeof(cal)) == 0 &&
-            cal.magic == FF_CAL_MAGIC && cal.version == FF_CAL_VERSION && cal.samples > 0 &&
-            isfinite(cal.ax) && isfinite(cal.bx) && isfinite(cal.ay) && isfinite(cal.by) &&
-            isfinite(cal.scale_ratio) && isfinite(cal.tol_x) && isfinite(cal.tol_y) && isfinite(cal.tol_scale)) {
-            if (write_calibration(&cal) != 0) {
-                fprintf(stderr, "warning: could not write %s\n", FF_DEFAULT_CAL_PATH);
-            }
-        }
+        has_cal = read_user_file(argv[2], "calibration.bin", g_target_uid, &cal, sizeof(cal)) == 0 &&
+                  ff_parallax_valid(&cal);
     }
 
     struct ff_request req;
     memset(&req, 0, sizeof(req));
     req.magic = FF_PROTO_MAGIC;
     req.version = FF_PROTO_VERSION;
-    req.type = is_install ? FF_REQ_INSTALL : (is_enroll ? FF_REQ_ENROLL : FF_REQ_DELETE);
-    req.timeout_ms = is_enroll ? HELPER_ENROLL_TIMEOUT_MS : 0;
+    req.type = is_install ? FF_REQ_INSTALL : FF_REQ_DELETE;
     memcpy(req.user, user, strlen(user) + 1);
 
     const uint8_t *wp = (const uint8_t *)&req;
@@ -246,6 +258,15 @@ int main(int argc, char **argv) {
     if (off != sizeof(resp) || resp.magic != FF_PROTO_MAGIC || resp.version != FF_PROTO_VERSION) {
         printf("status=%u ir=0 rgb=0 message=no valid response from fastfaced\n", (unsigned)FF_RESP_ERROR);
         return 1;
+    }
+    if (resp.status == FF_RESP_OK) {
+        if (!is_install) {
+            forget_devices(user);
+        } else if (remember_devices(user, has_cal ? &cal : NULL) != 0) {
+            /* Never leave the record of other cameras behind: fall back to searching. */
+            fprintf(stderr, "warning: could not remember the cameras for %s\n", user);
+            forget_devices(user);
+        }
     }
     resp.message[FF_MSG_MAX - 1] = '\0';
     for (char *p = resp.message; *p; p++) {

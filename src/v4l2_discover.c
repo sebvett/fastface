@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #define V4L2_BY_PATH_DIR "/dev/v4l/by-path"
@@ -21,6 +22,7 @@ struct v4l2_cand {
     char  prefix[MAX_PREFIX_LEN];
     dev_t rdev;
     int   is_usbv2;
+    int   is_external;  /* not known to be built in */
 };
 
 static int xioctl(int fd, unsigned long req, void *arg) {
@@ -77,6 +79,18 @@ static void extract_parent_prefix(const char *name, char *out, size_t out_sz) {
     out[len] = '\0';
 }
 
+/* The kernel marks a USB device "fixed" from what the firmware says about the port, not
+ * from anything the device claims, so a plugged-in camera cannot pretend to be built in. */
+static int is_external_camera(dev_t rdev) {
+    char path[128], val[16] = {0};
+    snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device/../removable", major(rdev), minor(rdev));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 1;
+    ssize_t n = read(fd, val, sizeof(val) - 1);
+    close(fd);
+    return !(n >= 5 && strncmp(val, "fixed", 5) == 0);
+}
+
 /* Probe a V4L2 node. Sets *has_grey / *has_yuyv and *rdev_out on success.
  * Always closes the opened fd before returning. */
 static int probe_node(const char *path, int *has_grey, int *has_yuyv, dev_t *rdev_out) {
@@ -125,6 +139,9 @@ static int probe_node(const char *path, int *has_grey, int *has_yuyv, dev_t *rde
 }
 
 static int cand_better(const struct v4l2_cand *a, const struct v4l2_cand *b) {
+    if (a->is_external != b->is_external) {
+        return a->is_external < b->is_external;
+    }
     if (a->is_usbv2 != b->is_usbv2) {
         return a->is_usbv2 < b->is_usbv2;
     }
@@ -139,7 +156,7 @@ static void pick_best(const struct v4l2_cand *ir_cands, size_t n_ir,
     *best_rgb = NULL;
 
     /* Pass 1: prefer distinct IR + RGB sharing the same USB parent prefix. */
-    int pair_usbv2 = 99;
+    int pair_score = 99;
     for (size_t i = 0; i < n_ir; i++) {
         if (ir_cands[i].prefix[0] == '\0') {
             continue;
@@ -154,13 +171,15 @@ static void pick_best(const struct v4l2_cand *ir_cands, size_t n_ir,
             if (strcmp(ir_cands[i].prefix, rgb_cands[j].prefix) != 0) {
                 continue;
             }
-            int score_usbv2 = ir_cands[i].is_usbv2 + rgb_cands[j].is_usbv2;
-            if (!*best_ir || score_usbv2 < pair_usbv2 ||
-                (score_usbv2 == pair_usbv2 &&
+            /* Built-in first, then the usual (non-usbv2) alias. */
+            int score = 4 * (ir_cands[i].is_external + rgb_cands[j].is_external) +
+                        ir_cands[i].is_usbv2 + rgb_cands[j].is_usbv2;
+            if (!*best_ir || score < pair_score ||
+                (score == pair_score &&
                  strcmp(ir_cands[i].path, (*best_ir)->path) < 0)) {
                 *best_ir = &ir_cands[i];
                 *best_rgb = &rgb_cands[j];
-                pair_usbv2 = score_usbv2;
+                pair_score = score;
             }
         }
     }
@@ -220,12 +239,14 @@ static int discover_by_path(char *rgb_out, size_t rgb_sz, char *ir_out, size_t i
         char prefix[MAX_PREFIX_LEN];
         extract_parent_prefix(de->d_name, prefix, sizeof(prefix));
         int is_usbv2 = (strstr(de->d_name, "usbv2-") != NULL) ? 1 : 0;
+        int is_external = is_external_camera(rdev);
 
         if (has_grey && n_ir < MAX_V4L2_CANDS) {
             copy_str(ir_cands[n_ir].path, sizeof(ir_cands[n_ir].path), full);
             copy_str(ir_cands[n_ir].prefix, sizeof(ir_cands[n_ir].prefix), prefix);
             ir_cands[n_ir].rdev = rdev;
             ir_cands[n_ir].is_usbv2 = is_usbv2;
+            ir_cands[n_ir].is_external = is_external;
             n_ir++;
         }
         if (has_yuyv && n_rgb < MAX_V4L2_CANDS) {
@@ -233,6 +254,7 @@ static int discover_by_path(char *rgb_out, size_t rgb_sz, char *ir_out, size_t i
             copy_str(rgb_cands[n_rgb].prefix, sizeof(rgb_cands[n_rgb].prefix), prefix);
             rgb_cands[n_rgb].rdev = rdev;
             rgb_cands[n_rgb].is_usbv2 = is_usbv2;
+            rgb_cands[n_rgb].is_external = is_external;
             n_rgb++;
         }
     }

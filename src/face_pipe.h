@@ -44,6 +44,16 @@ struct ff_template_store {
     float    rgb[FF_MAX_TEMPLATES][FF_EMB_DIM];
 };
 
+/* Stored faces must have length 1 (see ff_cosine_sim): longer ones would score high
+ * against anybody. Also checks the header and counts. */
+int ff_templates_valid(const struct ff_template_store *st);
+
+/* Every IR template must resemble another, in one unbroken chain. Not "all resemble all":
+ * the same person scores as low as 0.24 between head poses, but each pose is close to a
+ * neighbouring one. Strangers stay below about 0.25. */
+#define FF_SAME_PERSON_SIM 0.40f
+int ff_templates_one_person(const struct ff_template_store *st);
+
 struct ff_face_pipe;
 
 /* Open ONNX Runtime (via dlopen) and load detector + recognizer sessions.

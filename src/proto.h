@@ -17,7 +17,7 @@
 enum ff_req_type {
     FF_REQ_STATUS = 1,
     FF_REQ_VERIFY = 2,
-    FF_REQ_ENROLL = 3,
+    /* 3 was FF_REQ_ENROLL (capture inside the daemon), replaced by FF_REQ_INSTALL. Do not reuse. */
     FF_REQ_CANCEL = 4,
     FF_REQ_DELETE = 5,
     FF_REQ_CONFIG = 6,

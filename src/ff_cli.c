@@ -1054,7 +1054,10 @@ static int cmd_setup(const char *store_path, const char *cal_path, double second
         if (capture_now && st.n_ir < FF_MAX_TEMPLATES) {
             ff_align_grey_112(pair->ir, pair->ir_w, pair->ir_h, pair->ir_bytesperline, ir_dets[0].kps, crop);
             int edim = ff_rec_embed_112(pipe, crop, emb);
-            if (edim > 0 && ff_templates_add(&st, 1, emb, edim) == 0) {
+            /* Skip a sample that is not the person seen so far, e.g. someone leaning in. */
+            int same = edim > 0 && (st.n_ir == 0 ||
+                                    ff_templates_best_sim(&st, 1, emb, edim) >= FF_SAME_PERSON_SIM);
+            if (same && ff_templates_add(&st, 1, emb, edim) == 0) {
                 last_enroll_ms = now;
                 if (nr > 0 && st.n_rgb < FF_MAX_TEMPLATES) {
                     ff_align_yuyv_112(pair->rgb, pair->rgb_w, pair->rgb_h, pair->rgb_bytesperline, rgb_dets[0].kps, crop);
@@ -1154,7 +1157,9 @@ static int cmd_setup(const char *store_path, const char *cal_path, double second
         cal.scale_ratio = (float)sr_mean;
         cal.tol_scale = (float)sr_rel;
         ensure_parent_dir(cal_path);
-        (void)ff_parallax_save(cal_path, &cal);
+        if (ff_parallax_save(cal_path, &cal) != 0) {
+            fprintf(stderr, "warning: camera calibration was not usable and was not saved\n");
+        }
     }
     free(samples);
 

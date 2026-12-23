@@ -56,7 +56,8 @@
 - **Unix socket authentication:** `/run/fastface/fastfaced.sock` enforces peer identity strictly via kernel `SO_PEERCRED` (`getsockopt(..., SO_PEERCRED, ...)`).
   - `FF_REQ_CONFIG`: restricted to `uid == 0` or daemon `euid`.
   - `FF_REQ_STATUS`: root/daemon, or same UID as requested user.
-  - `FF_REQ_VERIFY` / `FF_REQ_ENROLL` / `FF_REQ_DELETE`: root or the matching target UID only.
+  - `FF_REQ_VERIFY`: root or the matching target UID only.
+  - `FF_REQ_INSTALL` / `FF_REQ_DELETE` / `FF_REQ_RESET`: root only; users go through `fastface-enroll-helper` under `pkexec`.
   - Usernames are validated to block path traversal (`/`, `\`, `..`, control characters).
 - **systemd sandboxing (`deploy/fastfaced.service`):**
   - `PrivateTmp=yes`

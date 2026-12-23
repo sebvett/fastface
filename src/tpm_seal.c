@@ -440,10 +440,7 @@ int ff_templates_load_any(const char *store_dir, const char *user,
             return -1;
         }
         if (got != sizeof(tmp) ||
-            tmp.magic != FF_TPL_MAGIC ||
-            tmp.version != FF_TPL_VERSION ||
-            tmp.emb_dim == 0 || tmp.emb_dim > FF_EMB_DIM ||
-            tmp.n_ir > FF_MAX_TEMPLATES || tmp.n_rgb > FF_MAX_TEMPLATES) {
+            !ff_templates_valid(&tmp)) {
             explicit_bzero(&tmp, sizeof(tmp));
             return -1;
         }

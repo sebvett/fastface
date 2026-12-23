@@ -55,6 +55,7 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(double depthProgress READ depthProgress NOTIFY calibrationChanged)
     Q_PROPERTY(bool pamEnabled READ pamEnabled NOTIFY pamChanged)
     Q_PROPERTY(bool lockEnabled READ lockEnabled NOTIFY pamChanged)
+    Q_PROPERTY(bool enhancedCheck READ enhancedCheck NOTIFY pamChanged)
     Q_PROPERTY(bool loginEnabled READ loginEnabled NOTIFY pamChanged)
     Q_PROPERTY(bool sudoEnabled READ sudoEnabled NOTIFY pamChanged)
     Q_PROPERTY(bool pamBusy READ pamBusy NOTIFY pamBusyChanged)
@@ -122,7 +123,6 @@ public:
     quint32 flagLockOnImpostor() const { return FF_FLAG_LOCK_ON_IMPOSTOR; }
 
     Q_INVOKABLE void refreshStatus();
-    Q_INVOKABLE void enroll();
     Q_INVOKABLE void testVerify();
     Q_INVOKABLE void deleteTemplates();
     Q_INVOKABLE void cancelOperation();
@@ -132,8 +132,10 @@ public:
     Q_INVOKABLE void setPamEnabled(bool enabled);
     Q_INVOKABLE void setTargetEnabled(const QString &target, bool enabled);
     Q_INVOKABLE void setFactors(const QString &factors);
+    Q_INVOKABLE void setEnhancedCheck(bool on);
     bool pamEnabled() const;
     bool lockEnabled() const;
+    bool enhancedCheck() const;
     bool loginEnabled() const;
     bool sudoEnabled() const;
     bool pamBusy() const;
@@ -205,6 +207,7 @@ private:
     QString m_calHint;
     bool m_pamEnabled = false;
     bool m_lockEnabled = false;
+    bool m_enhancedCheck = false;
     bool m_loginEnabled = false;
     bool m_sudoEnabled = false;
     bool m_pamBusy = false;
