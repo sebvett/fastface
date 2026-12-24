@@ -17,7 +17,7 @@ Time from the request reaching `fastfaced` to its answer, for a face check witho
 - The first frame that counts is captured after the request. Nothing seen while the cameras warm up is used to recognise anybody.
 - Three frames in a row must match and look live, five in the dark. At 30 fps the last two take 67 ms.
 - The two slowest cold checks were made while the user was still getting into view: `851 ms`, straight after a check that found nobody, and `1352 ms`, while sitting down.
-- Dim rooms are slower. Three lock screen checks in steadily dimmer light took `917`, `876` and `871 ms`, the last with the camera started just ahead of it. All three were accepted. One check in the dark, on infrared alone with five frames, took `621 ms`, also with the camera started just ahead of it.
+- Dim rooms are slower. Three lock screen checks in steadily dimmer light took `917`, `876` and `871 ms`, the last with the camera started just ahead of it. All three were accepted. In a dark room with the keyboard backlight off, one check took `563 ms`. With the screen at its lowest brightness as well, another took `621 ms` on infrared alone, with five frames and the camera started just ahead of it.
 - Earlier versions of the README said `412 ms` cold. Those runs followed each other so closely that the camera had not gone to sleep.
 
 Run it yourself with `python3 tools/bench_unlock.py 12` and `python3 tools/bench_unlock.py --warm 12`.
