@@ -782,6 +782,8 @@ Kirigami.ScrollablePage {
 
     Kirigami.PromptDialog {
         id: deleteDialog
+        /* System Settings has no applicationWindow(), so it would centre on the scrolled page. */
+        parent: root.QQC2.Overlay.overlay
         title: i18n("Delete Face Templates?")
         subtitle: i18n("Removes all enrolled templates for %1.", kcm.currentUser)
         standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
