@@ -1,49 +1,20 @@
 # fastface
 
-Sub-500 ms, continuous-video, dual-camera (850 nm IR + RGB) face authentication for Linux — written from scratch in C11 with a native Qt6/`LayerShellQt` HUD and KDE Plasma 6 System Settings module.
+**Unlocks in under 400ms.**
 
-> **Benchmark highlight (Intel i7-1370P, same laptop & camera, 3 warm daemon runs):**  
-> **`412 ms` mean cold-open unlock** (`390 ms` best, right above the `360 ms` camera hardware floor) — **9.2× faster**, **10.9× less RAM**, and **46× smaller models** than `irlume 0.16.0`.
+Face unlock for Linux laptops with an infrared camera. Look at your screen to unlock it, and raise a hand to approve `sudo`.
 
-## Head-to-Head Results
+- **Fast:** as little as 117 ms on the lock screen. [How it was measured](docs/METHODOLOGY.md)
+- **Light:** 10× less memory and 34× smaller models than `irlume`
+- **Deliberate:** `sudo` and admin prompts need your face and a raised hand, which no program can fake
+- **Private:** everything runs on your laptop, and no photos of you are stored
+- **Native:** built for KDE Plasma 6, with its own System Settings page
 
-| Metric | `fastface` | `irlume 0.16.0` | Difference |
-|---|---:|---:|---|
-| Cold-open mean latency | **`411.9 ms`** (`390.2 ms` best) | `3,772.2 ms` (`3,358.6 ms` best) | **`9.2× faster`** |
-| Daemon peak RSS | **`107.0 MiB`** | `1,171.4 MiB` | **`10.9× less RAM`** |
-| Total model disk size | **`13.2 MB`** | `604.1 MB` | **`46× smaller`** |
-| Reliability (3-run bench) | **`3/3` (100%)** | `2/3` (`run 1` exited `rc=1`) | `0` failures |
-| Human impostor rejection | **`177/177` frames rejected** | — | `max 0.231` vs `0.690–0.770` genuine |
-| Phone screen spoof | **`0` IR face detections** | ViT PAD | Blocked natively at Stage 1 |
+## Install
 
-## Key Features
-- **Continuous synchronized dual-camera streaming:** Parallel `pthread` V4L2 `MMAP` open (`134 ms` combined) on auto-discovered stable `/dev/v4l/by-path/*-video-index0` IR (`GREY`) + RGB (`YUYV`) pairs (`Δt ≈ 0.5 ms` @ `30 fps`). Cameras stay **OFF at 0 W** when idle.
-- **Fast lightweight ONNX pipeline (CPU):** YuNet 5-point detector (`~5 ms`), Umeyama `112×112` alignment, and MobileFaceNet `w600k_mbf.onnx` (`~8 ms`, `13 MB`, `~0.45 GFLOPs`) — zero iGPU wake overhead.
-- **Calibrated cross-spectral + temporal liveness (`0.03 ms/frame`):** Checks exposure-normalized 850 nm IR reflectance vs RGB Y-plane (blocks emissive screens), Laplacian texture and calibrated stereo-parallax glare handling (resilient to bright-room/window glare while preserving strict spoof rejection), OLS-calibrated 3D stereo parallax (`dx`, `dy` vs inverse depth `d_norm`), micro-motion/yaw parallax, and blink fast-confirm bonus (never a mandatory wait). Seamless dark IR-only fallback when RGB luminance `< 20`.
-- **Native KDE Plasma 6 integration:**
-  - **Plasma 6.8+ lockscreen (`kde-face`):** Uses `/etc/pam.d/kde-face` (`no_hud timeout=4000`, no `race_fprintd`) and `/etc/xdg/kscreenlockerrc` (`[Authenticators] Face=true`), leaving `/etc/pam.d/kde` (password) and `/etc/pam.d/kde-fingerprint` (`fprintd`) stock so face unlock goes straight to the desktop without `NoPasswordUnlock.qml` and fingerprint runs cleanly in parallel.
-  - `fastface-hud`: Qt6/QML + `LayerShellQt` top-center pill pinned to the built-in laptop display (`eDP-*`) right below the camera bezel, with top-edge light-bar animation, face + fingerprint icons, caller/command display (`/proc/<ppid>/comm` + `/proc/self/cmdline`), and **order-independent Enter confirmation** on `sudo` & `pkexec` (guards against accidental/rogue background prompts).
-  - `kcm_fastface`: Native Plasma 6 System Settings module (`KQuickConfigModule` + Kirigami `FormCard`) under **Security & Privacy → Face Authentication**.
-- **Linux auth & security:** `SO_PEERCRED`-authenticated Unix socket daemon (`fastfaced`), hardened systemd unit, automatic SSH/remote bypass (`PAM_IGNORE`), parallel `fprintd-verify` racing on `sudo`/`polkit-1`, TPM 2.0 sealing (`systemd-creds`) for templates and optional KWallet `PAM_AUTHTOK` unsealing.
+You need a laptop with an infrared and a colour camera, the kind sold for Windows Hello.
 
-## Default Settings
-
-| Setting | Default | Notes |
-|---|---|---|
-| Recognition model | `w600k_mbf.onnx` | 13 MB MobileFaceNet, 512-D L2-normalized embedding |
-| Detector model | `face_detection_yunet_2023mar.onnx` | 228 KB, fixed `640×640` input |
-| ONNX CPU threads | `4` | `inter_op=1`, `ORT_ENABLE_ALL` |
-| Lit / dark cosine threshold | `0.42` / `0.42` | Genuine: `0.69–0.77`, tested impostors: `0.02–0.23` |
-| Require head turn | Off | A step for `sudo` and admin prompts only: `fastface-pam-ctl factors face,turn`; works lit or dark. Simulated flat prints, moved, tilted or shaken: none passed. Not tested on real prints or masks |
-| Dark IR-only luma threshold | `20.0` | RGB Y-plane below `20` falls back to IR-only + temporal PAD (5 matching frames instead of 3); a missing or busy RGB camera is refused, not treated as dark |
-| Stereo sync tolerance | `5.0 ms` | Measured steady-state jitter is `0.4–0.6 ms` |
-| Scan timeout (`sudo`/`polkit-1`) | `30 s` | `Esc` cancels immediately to password; Enter wait is indefinite |
-| Scan timeout (`kde-face`/`plasmalogin`) | `4 s` | Hands-free; Plasma 6.8+ `kde-face` (`no_hud`) unlocks straight to desktop while stock `kde` (password) and `kde-fingerprint` run in parallel |
-| Cooldown | `1 s` after `3` consecutive fails | Per-user rate limiting |
-| SSH / remote bypass | **ON** | Returns `PAM_IGNORE` if `PAM_RHOST`/`SSH_*` is set |
-| TPM 2.0 sealing | Optional (`--tpm-seal`) | Uses `systemd-creds` with `/dev/tpmrm0` |
-
-## Install (Fedora / Aurora / Bazzite RPM Repo)
+### Fedora, Aurora and Bazzite
 
 ```sh
 sudo curl -fsSL https://sebvett.github.io/fastface/fastface.repo -o /etc/yum.repos.d/fastface.repo
@@ -55,13 +26,15 @@ sudo systemctl enable --now fastfaced.service
 systemctl --user enable --now fastface-hud.service
 ```
 
-Then open **System Settings → Security & Privacy → Face Authentication** and click **Set Up Face Authentication** (runs enrollment + 360°/far-to-near stereo parallax calibration in a single 10-second sweep), then flip **Enable for Login, Lock Screen & sudo**!
+Then open **System Settings → Security & Privacy → Face Authentication**:
 
-*(On GNOME/XFCE/Sway/Hyprland or from CLI, run `fastface setup --seconds 10`.)*
+1. Click **Set Up Face**. Follow the dot with your head, then lean back and in.
+2. Choose how to approve `sudo` and admin prompts. Face and raised hand is recommended.
+3. Under **Enabled For**, switch on **Lock screen**, **Login** and **sudo and admin prompts**.
 
-## Build from Source
+### From source
 
-Requires `gcc`, `make`, `libonnxruntime.so.1` (system or bundled), and `libpam.so.0`. For the Qt6 HUD and Plasma 6 KCM, build inside a container/toolbox with `cmake`, `extra-cmake-modules`, `qt6-qtbase-devel`, `qt6-qtdeclarative-devel`, `layer-shell-qt-devel`, `kf6-kcmutils-devel`, `kf6-ki18n-devel`, `kf6-kcoreaddons-devel`, and `kf6-kirigami-addons-devel` (see [kcm/README.md](kcm/README.md)).
+Requires `gcc`, `make`, `libonnxruntime.so.1` (system or bundled), and `libpam.so.0`. For the Qt6 HUD and Plasma 6 KCM, build inside a container/toolbox with `cmake`, `extra-cmake-modules`, `qt6-qtbase-devel`, `qt6-qtdeclarative-devel`, `layer-shell-qt-devel`, `wayland-devel`, `kf6-kcmutils-devel`, `kf6-ki18n-devel`, `kf6-kcoreaddons-devel`, and `kf6-kirigami-addons-devel` (see [kcm/README.md](kcm/README.md)).
 
 ```sh
 # Core C binaries + PAM module (zero warnings, -Wall -Wextra -Werror)
@@ -75,31 +48,66 @@ cmake -S hud -B build/hud -DCMAKE_BUILD_TYPE=Release
 cmake --build build/hud -j$(nproc)
 cp build/hud/fastface-hud build/fastface-hud
 
-# Place ONNX models in models/
-# - face_detection_yunet_2023mar.onnx
-# - w600k_mbf.onnx (InsightFace buffalo_sc)
+# Download the ONNX models into models/ (face detector, recognition, palm detector)
+FASTFACE_MODEL_DIR=models ./deploy/fastface-fetch-models
 ```
 
-## Onboarding (First-Time Setup)
+Then run `./build/fastface discover` to check that both cameras are found, install, and set up your face in System Settings as above:
 
-1. **Verify camera discovery:** `./build/fastface discover` (resolves stable `/dev/v4l/by-path/*-video-index0` IR + RGB pair).
-2. **One-shot setup (enroll + parallax calibration):** `./build/fastface setup --seconds 10` (look Center → Up → Right → Down → Left → Far → Near; captures 6 settled IR + up to 6 RGB templates and fits `calibration.bin`, both mode `0600`). *(Or run `enroll` and `calibrate` separately.)*
-3. **Verify standalone:** `./build/fastface verify` (confirm sub-500 ms match in lit and dark rooms).
-4. **Install daemon, HUD, and PAM configs:** `sudo ./deploy/install.sh` (automatically backs up `/etc/pam.d/{sudo,polkit-1,kde,kde-face,plasmalogin}` and `/etc/xdg/kscreenlockerrc` once under `/var/lib/fastface/pam-backup-*`, configures `/etc/pam.d/kde-face` + `[Authenticators] Face=true` while keeping `/etc/pam.d/kde` stock, and relabels SELinux contexts), then enable the user HUD:
-   ```sh
-   systemctl --user daemon-reload
-   systemctl --user enable --now fastface-hud.service
-   ```
-5. **Optional TPM 2.0 sealing:** `sudo fastface seal-templates` / `sudo fastface seal-wallet`.
-6. **Rollback anytime:** `sudo ./deploy/uninstall.sh`.
+```sh
+sudo ./deploy/install.sh
+systemctl --user daemon-reload
+systemctl --user enable --now fastface-hud.service
+```
 
-## Documentation & Tooling
-- [SPEC.md](SPEC.md) — Architecture, hardware measurements, GPU/power/FLOPs analysis, and phased plan.
-- [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) — Candid comparison vs `irlume` and `howdy`, threat model, and residual risks.
-- [deploy/pam-snippets.md](deploy/pam-snippets.md) — Safe PAM cutover guide.
-- [kcm/README.md](kcm/README.md) — KDE Plasma 6 System Settings module build/install guide.
-- [tools/train_liveness.py](tools/train_liveness.py) — Compact (`< 500 KB` ONNX) PyTorch temporal + cross-spectral PAD trainer.
-- [tools/make_parallax_demo.py](tools/make_parallax_demo.py) & [tools/make_comparison_video.py](tools/make_comparison_video.py) — Demo/benchmark video generators.
+`sudo ./deploy/uninstall.sh` puts everything back.
+
+## Configure
+
+Everything is in **System Settings → Security & Privacy → Face Authentication**.
+
+| Setting | Default |
+|---|---|
+| Steps for `sudo` and admin prompts, on top of your face | Raised hand. Head turn, fingerprint and Enter key can be added or used instead |
+| Dark IR fallback: unlock in the dark with infrared alone | On |
+| Skip on SSH: remote sessions go straight to the password | On |
+| Lock on spoof, lock on unknown face | Off |
+| Lock when away | Off |
+
+From a terminal, set the steps with `sudo /usr/libexec/fastface-pam-ctl factors face,hand` (`/usr/local/libexec` if built from source), using any of `hand`, `turn`, `finger` and `enter`.
+
+To seal your face data with the TPM, run `sudo fastface seal-templates`.
+
+## FAQ
+
+**What if it doesn't recognise me?**
+Your password always works. Press `Esc` to go straight to it.
+
+**Why raise a hand for `sudo`?**
+So a prompt isn't approved just because you happened to be looking at the screen. Other programs can fake a key press, but not your hand.
+
+**Does it work in the dark?**
+Yes, with the infrared camera.
+
+**What about glasses or a new look?**
+Click **Set Up Face** again whenever you like. It replaces the old scan.
+
+**Does it store pictures of me?**
+No. It stores numbers calculated from your face, readable only by the system service.
+
+**How hard is it to fool?**
+It checks infrared against colour, depth and movement. The [security audit](docs/SECURITY_AUDIT.md) covers what has been tested and what hasn't.
+
+**Can I keep using my fingerprint?**
+Yes. On the lock screen it works alongside your face, and you can require it for `sudo`.
+
+**How do I turn it off?**
+Switch it off under **Enabled For**. Your original login settings are restored.
+
+## More
+
+[Methodology](docs/METHODOLOGY.md) · [Security audit](docs/SECURITY_AUDIT.md) · [Technical spec](SPEC.md) · [PAM guide](deploy/pam-snippets.md) · [Settings page](kcm/README.md)
 
 ## License
+
 [MIT](LICENSE)

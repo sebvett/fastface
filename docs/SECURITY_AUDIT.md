@@ -12,7 +12,7 @@
 
 - **Measured identity separation:** `177/177` live impostor frames rejected (`0.231` max impostor peak cosine vs. `0.690–0.770` genuine user range — a `>0.46` gap from genuine mean).
 - **Stage-1 replay/screen resistance:** Phone screen spoof produced **`0` IR face detections**, failing natively before embedding or liveness scoring runs.
-- **Unique UX/security win over `irlume` and `howdy`:** Order-independent `Enter` confirmation via `fastface-hud` with caller command-line display mitigates accidental or unattended rogue-app `sudo`/`pkexec` prompts.
+- **Unique UX/security win over `irlume` and `howdy`:** A raised hand, checked by the daemon from the camera and required by default since 0.2.0, plus caller command-line display in `fastface-hud` mitigates accidental or unattended rogue-app `sudo`/`pkexec` prompts.
 - **Key remaining gap:** `fastface` uses physics-based cross-spectral + temporal liveness heuristics rather than a large learned ViT PAD (`irlume`'s `liveness_vit.onnx`, 343 MB), and high-resolution matte printed photos and 3D silicone masks have **not** yet been live-tested.
 
 ---
@@ -27,9 +27,9 @@
 | **Detector** | YuNet 5-pt (`face_detection_yunet_2023mar.onnx`, ~233 KB) | YuNet / BlazeFace / landmark stack | dlib HOG/CNN |
 | **Recognizer** | `w600k_mbf.onnx` (MobileFaceNet, **13 MB**, ~0.45 GFLOPs) | `glintr100.onnx` (ResNet-100, **260 MB**, ~24.2 GFLOPs) | dlib ResNet-29 (~22 MB) |
 | **Liveness / PAD** | Cross-spectral RGB + 850 nm IR, OLS-calibrated stereo parallax, temporal micro-motion + blink fast-confirm bonus (`0.03 ms/frame`) | `liveness_vit.onnx` (**343 MB**) + `flir.onnx`, 5-sample voting | Minimal / disabled on default configs (IR-only or RGB-only) |
-| **Typical cold unlock** | **~490–570 ms** (parallel V4L2 open + continuous ~30 fps ring buffer) | **3.365 s** (1st smoke run hit ~35 s `deadline-expired`) | ~1–3 s (camera-dependent) |
-| **On-disk model footprint** | **~13.8 MB** total | **>600 MB** total | ~100+ MB (+ Python stack) |
-| **Idle camera power** | 0 W (closed between auth requests) | Closed between requests | Closed between requests |
+| **Typical cold unlock** | **406–1352 ms**, median 474 ms, 17 of 19 under 500 ms (normal light); 117–144 ms with the camera already running | **3.365 s** (1st smoke run hit ~35 s `deadline-expired`) | ~1–3 s (camera-dependent) |
+| **On-disk model footprint** | **~17.8 MB** total | **>600 MB** total | ~100+ MB (+ Python stack) |
+| **Idle camera power** | 0 W (closed between uses; on ahead of an unlock for up to 60 s while a face is in view) | Closed between requests | Closed between requests |
 
 ### Measured `fastface` Live Verification & Spoof Results
 
@@ -45,7 +45,7 @@
 ### Comparative Analysis
 
 - **`howdy`:** Relies on a large Python runtime and typically single-spectrum IR (or RGB) matching with minimal or no presentation attack detection. Default deployments are vulnerable to printed photographs and screen replay attacks, and the privileged Python surface is significantly larger than a small C daemon.
-- **`irlume`:** Memory-safe Rust codebase with stronger heavyweights — `glintr100.onnx` (ResNet-100) has higher theoretical identity discrimination on huge populations and twins, and `liveness_vit.onnx` (343 MB) provides stronger learned PAD against flat photos and replays. The trade-off is ~6× higher cold-open latency (`3.365 s` vs. ~`490–570 ms`), higher memory/disk footprint, and observed timeout risk (`deadline-expired` in smoke testing).
+- **`irlume`:** Memory-safe Rust codebase with stronger heavyweights — `glintr100.onnx` (ResNet-100) has higher theoretical identity discrimination on huge populations and twins, and `liveness_vit.onnx` (343 MB) provides stronger learned PAD against flat photos and replays. The trade-off is higher cold-open latency (`3.365 s`; not re-compared since `fastface`'s face check became stricter), higher memory/disk footprint, and observed timeout risk (`deadline-expired` in smoke testing).
 - **`fastface`:** Eliminates the Python interpreter and runs minimal C11 compiled with `-Wall -Wextra -Werror`. Paired hardware-synced (`0.0–0.1 ms` skew) RGB + 850 nm IR frames natively kill emissive screen attacks at Stage 1 because standard LCD/OLED screens emit negligible structured 850 nm facial reflection. OLS-calibrated stereo parallax and temporal micro-motion further penalize rigid planar targets, and blinks act purely as a fast-confirm bonus (never a mandatory blocking wait).
 
 ---
@@ -81,7 +81,7 @@ A classic weakness of silent background face authentication (present in both **`
 
 `fastface` mitigates this directly:
 1. `pam_fastface.c` captures the caller command line from `/proc/self/cmdline` and displays it in `fastface-hud`.
-2. Authorization supports **order-independent `Enter` confirmation** (`CONFIRMED` over `$XDG_RUNTIME_DIR/fastface-hud.sock`, mode `0600`) plus `Esc`/`Ctrl+C` cancellation.
+2. By default approval needs a **raised hand** beside the matched face, checked by `fastfaced` from the camera. `Enter` in the HUD (`CONFIRMED` over `$XDG_RUNTIME_DIR/fastface-hud.sock`, mode `0600`) is an optional step that same-user programs can fake. Both come with `Esc`/`Ctrl+C` cancellation.
 3. Even after a genuine face match completes, privileged elevation waits for explicit user confirmation instead of silently granting access to an unexpected prompt.
 
 ---
@@ -105,12 +105,12 @@ A classic weakness of silent background face authentication (present in both **`
 | Security Dimension | `fastface` | `irlume` (`0.16.0`) | `howdy` |
 |---|---|---|---|
 | **Memory-safety / language risk** | Manual C11 (strict warnings, small LOC) + C++ ORT | Rust (safe core) + C++ ORT | Python + C/C++ dlib |
-| **Attack surface size** | Smallest (`~13.8 MB` models, zero interpreter) | Large (`>600 MB` models, full Rust runtime) | Large (Python + OpenCV + dlib) |
+| **Attack surface size** | Smallest (`~17.8 MB` models, zero interpreter) | Large (`>600 MB` models, full Rust runtime) | Large (Python + OpenCV + dlib) |
 | **Phone screen / replay resistance** | Strong (0 IR detections in test; Stage-1 native reject) | Strong (`liveness_vit` + FLIR) | Weak (often bypassable) |
 | **Printed photo / 3D mask PAD** | Moderate / **untested live** (physics heuristics) | Stronger (`liveness_vit` learned ViT) | Weak |
 | **Twin / huge-population FAR** | Moderate (`w600k_mbf` MobileFaceNet) | Stronger (`glintr100` ResNet-100) | Moderate–Weak (dlib) |
 | **Single-owner live impostor rejection** | Verified `177/177` rejected (`0.231` max vs `0.69+`) | Good (not measured with same test set) | Lower / variable |
-| **Rogue-app `sudo`/`pkexec` defense** | **Yes** (`Enter` confirm + caller cmdline HUD) | No | No |
+| **Rogue-app `sudo`/`pkexec` defense** | **Yes** (raised hand by default + caller cmdline HUD) | No | No |
 | **Remote / SSH bypass** | Yes (`PAM_IGNORE` by default) | Depends on PAM config | Depends on PAM config |
 | **Daemon privilege isolation** | `SO_PEERCRED` + systemd hardening + SELinux | Daemon + systemd | Often runs directly inside PAM / root |
 | **Template encryption at rest** | Mode `0600` + TPM 2.0 `systemd-creds` | Check host store config | Typically plaintext `.dat` |
@@ -127,7 +127,7 @@ A classic weakness of silent background face authentication (present in both **`
    MobileFaceNet (`13 MB`) is well-suited for single-owner laptop authentication (confirmed by `0.231` max impostor vs. `0.690–0.770` genuine), but has lower theoretical separation margin than ResNet-100 (`260 MB`) across identical twins, close relatives, or large multi-user populations.
 
 3. **Same-UID local malware can forge `fastface-hud` confirmation.**  
-   `$XDG_RUNTIME_DIR/fastface-hud.sock` is protected at mode `0600`, which blocks other users but **not** malicious processes executing as the same UID. Such malware could send `CONFIRMED` directly to bypass the `Enter` prompt. It still cannot forge a biometric match in `fastfaced`, so the confirmation layer defends against accidental/unattended rogue prompts rather than full user-account compromise.
+   `$XDG_RUNTIME_DIR/fastface-hud.sock` is protected at mode `0600`, which blocks other users but **not** malicious processes executing as the same UID. Such malware could send `CONFIRMED` directly to bypass the `Enter` prompt, which is why `Enter` is no longer the default step. It still cannot forge a biometric match in `fastfaced`, so the confirmation layer defends against accidental/unattended rogue prompts rather than full user-account compromise.
 
 4. **`auth_token` traverses a Unix domain socket in plaintext memory.**  
    When `kwallet_hook` is enabled, the unsealed wallet secret crosses `/run/fastface/fastfaced.sock` (restricted to `cred.uid == 0`). `fastfaced` wipes its copy with `explicit_bzero()` immediately after `write_full()`, but the secret still exists transiently in root process memory, kernel socket buffers, and PAM item storage (`pam_set_item(PAM_AUTHTOK)`).
