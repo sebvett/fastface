@@ -58,10 +58,15 @@ $(BUILD)/test_devices: tests/test_devices.c src/v4l2_discover.c $(DEV_TEST_SRC) 
 $(BUILD)/test_pam_factors: tests/test_pam_factors.c src/pam_fastface.c src/proto.h src/enhanced.h src/face_pipe.h third_party/pam_abi.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_pam_factors.c $(PAM_LIB) -pthread
 
-test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_pam_factors
+# Includes cam_ring.c itself to reach the frame pairing.
+$(BUILD)/test_cam_ring: tests/test_cam_ring.c src/cam_ring.c src/cam_ring.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_cam_ring.c -lm -pthread
+
+test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_cam_ring $(BUILD)/test_pam_factors
 	./$(BUILD)/test_regression
 	./$(BUILD)/test_verify
 	./$(BUILD)/test_devices
+	./$(BUILD)/test_cam_ring
 	./$(BUILD)/test_pam_factors
 
 $(BUILD)/fuzz_parsers: tests/fuzz_parsers.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)

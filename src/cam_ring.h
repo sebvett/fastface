@@ -19,6 +19,7 @@
 
 struct ff_frame_pair {
     uint64_t seq;
+    int ir_repeat;  /* same infrared image as the previous frame, now with its colour image */
 
     int has_ir;
     uint32_t ir_w;
@@ -38,7 +39,8 @@ struct ff_frame_pair {
     double rgb_ktime_ms;
     double rgb_arrive_ms;
     double rgb_luma;
-    int rgb_dark;  /* no RGB frame because the camera is working and the scene is dark */
+    int rgb_dark;  /* no RGB frame because the camera is working and the scene is dark;
+                    * rgb_ktime_ms is then the time of the image that showed it */
     uint8_t rgb[FF_RGB_BYTES];
 
     double dt_ms; /* rgb_ktime_ms - ir_ktime_ms when paired, else 0.0 */
@@ -69,6 +71,11 @@ struct ff_cam_dev {
 };
 
 struct ff_cam_ring {
+    /* Set before ff_cam_ring_start (which clears everything else). An infrared image is
+     * handed out alone while the colour camera has shown nothing usable. With this set, its
+     * colour image, if it still arrives, gives a second frame with ir_repeat = 1. */
+    int late_pairs;
+
     struct ff_cam_dev rgb;
     struct ff_cam_dev ir;
     double dark_luma_thresh;
@@ -99,6 +106,7 @@ struct ff_cam_ring {
 
 double ff_now_ms(void);
 
+/* `r` must be zeroed (calloc) apart from late_pairs. */
 int ff_cam_ring_start(struct ff_cam_ring *r, const char *rgb_path, const char *ir_path,
                       double dark_luma_thresh);
 

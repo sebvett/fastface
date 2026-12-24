@@ -5,6 +5,7 @@
 #include <linux/videodev2.h>
 #include <math.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,7 +71,7 @@ static void *cam_open_thread(void *arg) {
     c->nbufs = 0;
     c->t_open_start = ff_now_ms();
 
-    c->fd = open(c->path, O_RDWR | O_NONBLOCK);
+    c->fd = open(c->path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (c->fd < 0) {
         fprintf(stderr, "[%s] open(%s) failed: %s\n", c->name, c->path, strerror(errno));
         return NULL;
@@ -174,6 +175,7 @@ static void *cam_open_thread(void *arg) {
 struct latest_ir {
     int valid;
     int emitted;
+    int paired;    /* handed out together with a colour image */
     uint32_t w;
     uint32_t h;
     uint32_t bpl;
@@ -202,6 +204,7 @@ static void emit_slot(struct ff_cam_ring *r, const struct latest_ir *ir,
     struct ff_frame_pair *slot = &r->slots[r->head % FF_RING_SLOTS];
 
     slot->seq = ++r->seq;
+    slot->ir_repeat = ir->emitted;
     slot->has_ir = 1;
     slot->ir_w = ir->w;
     slot->ir_h = ir->h;
@@ -240,6 +243,7 @@ static void emit_slot(struct ff_cam_ring *r, const struct latest_ir *ir,
         /* A camera that has not delivered yet, or has stalled, is not a dark room. */
         slot->rgb_dark = rgb && rgb->valid && rgb->luma < r->dark_luma_thresh &&
                          fabs(rgb->ktime_ms - ir->ktime_ms) <= FF_RGB_STALE_MS;
+        if (slot->rgb_dark) slot->rgb_ktime_ms = rgb->ktime_ms;
         slot->dt_ms = 0.0;
         r->ir_only_count++;
     }
@@ -251,6 +255,32 @@ static void emit_slot(struct ff_cam_ring *r, const struct latest_ir *ir,
     }
     pthread_cond_signal(&r->cv);
     pthread_mutex_unlock(&r->mu);
+}
+
+static int same_instant(const struct ff_cam_ring *r, const struct latest_ir *ir,
+                        const struct latest_rgb *rgb) {
+    return ir->valid && rgb->valid && rgb->luma >= r->dark_luma_thresh &&
+           fabs(rgb->ktime_ms - ir->ktime_ms) <= FF_SYNC_TOL_MS;
+}
+
+static void on_ir_frame(struct ff_cam_ring *r, struct latest_ir *ir, const struct latest_rgb *rgb) {
+    if (r->rgb.fd >= 0 && same_instant(r, ir, rgb)) {
+        emit_slot(r, ir, rgb, 1);
+        ir->emitted = 1;
+        ir->paired = 1;
+    } else if (r->rgb.fd < 0 || !rgb->valid || rgb->luma < r->dark_luma_thresh) {
+        emit_slot(r, ir, rgb, 0);
+        ir->emitted = 1;
+    }
+}
+
+static void on_rgb_frame(struct ff_cam_ring *r, struct latest_ir *ir, const struct latest_rgb *rgb) {
+    /* Colour images take longer to arrive than infrared ones of the same instant, so the
+     * first one often finds its partner already handed out alone. */
+    if (ir->paired || (ir->emitted && !r->late_pairs) || !same_instant(r, ir, rgb)) return;
+    emit_slot(r, ir, rgb, 1);
+    ir->emitted = 1;
+    ir->paired = 1;
 }
 
 static void *capture_thread_fn(void *arg) {
@@ -293,7 +323,11 @@ static void *capture_thread_fn(void *arg) {
         if (pr <= 0) continue;
 
         for (nfds_t p = 0; p < nfds; p++) {
-            if (!(pfds[p].revents & POLLIN)) continue;
+            if (!(pfds[p].revents & POLLIN)) {
+                /* Unplugged: poll no longer waits, so do not spin until we are stopped. */
+                if (pfds[p].revents) (void)poll(NULL, 0, 10);
+                continue;
+            }
             struct ff_cam_dev *c = is_ir[p] ? &r->ir : &r->rgb;
 
             struct v4l2_buffer buf;
@@ -338,6 +372,7 @@ static void *capture_thread_fn(void *arg) {
             if (is_ir[p]) {
                 ir->valid = 1;
                 ir->emitted = 0;
+                ir->paired = 0;
                 ir->w = c->width;
                 ir->h = c->height;
                 ir->bpl = c->bytesperline;
@@ -363,27 +398,8 @@ static void *capture_thread_fn(void *arg) {
                 fprintf(stderr, "[%s] VIDIOC_QBUF failed: %s\n", c->name, strerror(errno));
             }
 
-            if (is_ir[p]) {
-                int paired = 0;
-                if (r->rgb.fd >= 0 && rgb->valid && rgb->luma >= r->dark_luma_thresh) {
-                    if (fabs(rgb->ktime_ms - ir->ktime_ms) <= FF_SYNC_TOL_MS) {
-                        paired = 1;
-                    }
-                }
-                if (paired) {
-                    emit_slot(r, ir, rgb, 1);
-                    ir->emitted = 1;
-                } else if (r->rgb.fd < 0 || !rgb->valid || rgb->luma < r->dark_luma_thresh) {
-                    emit_slot(r, ir, rgb, 0);
-                    ir->emitted = 1;
-                }
-            } else {
-                if (ir->valid && !ir->emitted && rgb->luma >= r->dark_luma_thresh &&
-                    fabs(rgb->ktime_ms - ir->ktime_ms) <= FF_SYNC_TOL_MS) {
-                    emit_slot(r, ir, rgb, 1);
-                    ir->emitted = 1;
-                }
-            }
+            if (is_ir[p]) on_ir_frame(r, ir, rgb);
+            else on_rgb_frame(r, ir, rgb);
         }
     }
 
@@ -394,7 +410,12 @@ static void *capture_thread_fn(void *arg) {
 
 int ff_cam_ring_start(struct ff_cam_ring *r, const char *rgb_path, const char *ir_path,
                       double dark_luma_thresh) {
-    memset(r, 0, sizeof(*r));
+    /* The slots are 13 MB: touching them all here would hold up opening the cameras.
+     * emit_slot sets every field of a slot, and nothing reads one before that. */
+    int late_pairs = r->late_pairs;
+    memset(r, 0, offsetof(struct ff_cam_ring, slots));
+    r->head = r->tail = r->seq = r->dropped = r->paired_count = r->ir_only_count = 0;
+    r->late_pairs = late_pairs;
     r->rgb.fd = -1;
     r->ir.fd = -1;
     r->dark_luma_thresh = dark_luma_thresh;

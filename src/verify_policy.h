@@ -43,6 +43,10 @@ struct ff_verify_policy {
     double             face_ms;
     int                unmatched;     /* the previous frame did not match the owner */
     int                new_face;      /* this frame is not the face tracked so far */
+    int                repeat;        /* set by the caller before ff_vp_begin_frame: the same
+                                       * infrared image again, now with colour. It may complete
+                                       * the evidence but is not tallied twice below. */
+    int                spoof;         /* the previous frame showed a spoof sign */
 
     int               streak;
     enum ff_vp_colour streak_colour;

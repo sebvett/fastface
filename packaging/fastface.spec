@@ -2,7 +2,7 @@ Name:           fastface
 Version:        0.2.0
 # CI passes its run number, so every push to main is an update dnf will offer.
 Release:        1%{?build_number:.%{build_number}}%{?dist}
-Summary:        Sub-500 ms dual-camera (850 nm IR + RGB) face authentication for Linux
+Summary:        Dual-camera (850 nm IR + RGB) face authentication for Linux
 License:        MIT
 URL:            https://github.com/sebvett/fastface
 Source0:        %{name}-%{version}.tar.gz
@@ -18,6 +18,7 @@ BuildRequires:  qt6-qtbase-devel
 BuildRequires:  qt6-qtdeclarative-devel
 BuildRequires:  layer-shell-qt-devel
 BuildRequires:  kf6-kglobalaccel-devel
+BuildRequires:  wayland-devel
 BuildRequires:  kf6-kcmutils-devel
 BuildRequires:  kf6-ki18n-devel
 BuildRequires:  kf6-kcoreaddons-devel
@@ -36,14 +37,14 @@ stereo parallax liveness, TPM 2.0 template/KWallet sealing via systemd-creds,
 and automatic SSH/remote bypass.
 
 %package hud
-Summary:        Native Qt6/LayerShellQt HUD & sudo confirmation pill for fastface
+Summary:        Native Qt6/LayerShellQt HUD showing sudo steps for fastface
 Requires:       %{name} = %{version}-%{release}
 Requires:       layer-shell-qt
 
 %description hud
 Minimal top-center Wayland overlay anchored under the laptop camera bezel with
-animated scanning bar, face/fingerprint icons, caller/command display, and
-order-independent Enter confirmation for sudo and pkexec.
+animated scanning bar, caller/command display, and the steps still needed for
+sudo and pkexec (face and raised hand by default).
 
 %package kcm
 Summary:        KDE Plasma 6 System Settings module for fastface
@@ -123,7 +124,7 @@ make test
 
 %files
 %license LICENSE
-%doc README.md SPEC.md docs/SECURITY_AUDIT.md
+%doc README.md SPEC.md docs/SECURITY_AUDIT.md docs/METHODOLOGY.md
 %{_bindir}/fastface
 %{_bindir}/fastfaced
 %{_bindir}/fastface-fetch-models
@@ -150,6 +151,8 @@ make test
 - Security: changing the enrolled face now needs authentication; the daemon no longer runs as root
 - Security: every accepted frame must match the owner, look live and be seen by both cameras
 - Security: face unlock uses only the cameras it was set up with; lockout after 5 failed matches
+- Changed: sudo and admin prompts ask for face and raised hand by default, not the Enter key
+- New: first face setup ends by asking how sudo and admin prompts should be approved
 - New: raised hand, head turn and fingerprint steps for sudo and admin prompts, always on top of the face
 - New: Esc cancels at every step
 - New: guided face setup with live preview

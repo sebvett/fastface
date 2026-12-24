@@ -18,6 +18,7 @@
 #include <getopt.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -25,11 +26,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define FF_DEFAULT_THREADS      4
@@ -49,6 +52,19 @@
 #define FF_LOCK_SPOOF_FRAMES    10u
 #define FF_LOCK_IMPOSTOR_FRAMES 15u
 #define FF_LOCK_IMPOSTOR_FAILS  2u
+/* FF_REQ_WARM */
+#define FF_WARM_NO_FACE_MS      4000    /* cameras go off after this long without any face in view */
+#define FF_WARM_CAP_MS          60000   /* ... and after this long in any case */
+#define FF_WARM_LOOK_MS         250     /* between looks for a face */
+/* For all users together: a few starts in a row are fine, but over time the cameras may be
+ * on for a quarter of the time at most. A start costs FF_WARM_EVERY_MS, or 4 times as long
+ * as they were on if that is more. */
+#define FF_WARM_EVERY_MS        30000
+#define FF_WARM_BURST           3
+#define FF_WARM_AFTER_VERIFY_MS 3000.0  /* a request this soon after a verify was meant for that one */
+#define FF_WARM_FIRST_MS        400.0   /* no new picture by then: open the cameras afresh */
+#define FF_WARM_STARTUP_MS      1000.0  /* ... or by this long after they were opened */
+#define FF_WARM_SLEPT_MS        100.0   /* suspended this long: the stream cannot be trusted */
 
 /* Shown to the user in System Settings. */
 #define FF_MSG_NO_IR        "Could not access the infrared camera. Check that it is connected and not in use."
@@ -77,6 +93,9 @@ struct ff_daemon_cfg {
     double      dark_thresh;
     float       sim_thresh;
     float       sim_thresh_ir;
+    int         warm_no_face_ms;
+    int         warm_cap_ms;
+    int         warm_every_ms;
 };
 
 struct ff_cooldown_entry {
@@ -86,6 +105,31 @@ struct ff_cooldown_entry {
     int      locked_out;
     double   cooldown_until_ms;
     double   last_touch_ms;
+};
+
+/* Cameras running ahead of an expected verify, while there is a face in view and for as long
+ * as the client that asked stays connected. A thread of its own opens them, looks for a face
+ * now and then, and switches them off, so nothing else the daemon does can prolong it. The
+ * face only keeps them on: whose it is is not checked, and the verify never hears of it. */
+struct ff_warm {
+    pthread_t           thread;
+    pthread_mutex_t     mu;
+    int                 started;     /* main thread only: there is a thread to join */
+    enum { FF_WARM_HOLD = 0, FF_WARM_TAKE, FF_WARM_STOP } want;
+    int                 done;        /* cameras off, or kept for whoever asked to take them */
+    int                 client_fd;
+    int                 wake_fd;     /* `want` has changed */
+    struct ff_face_pipe *pipe;       /* the main thread uses it only after joining this one */
+    struct ff_cam_ring *ring;
+    char                user[FF_USER_MAX];
+    char                rgb[FF_PATH_MAX];
+    char                ir[FF_PATH_MAX];
+    double              dark_thresh;
+    int                 no_face_ms;
+    int                 cap_ms;
+    double              start_ms;
+    double              end_ms;
+    double              slept_ms;
 };
 
 struct ff_daemon {
@@ -98,6 +142,11 @@ struct ff_daemon {
     int                      has_cal;
     struct ff_parallax_cal   cal;
     struct ff_cooldown_entry cooldown[FF_COOLDOWN_SLOTS];
+    pthread_t                cam_off_thread;
+    struct ff_cam_ring      *cam_off_ring;   /* being switched off by that thread */
+    struct ff_warm           warm;
+    double                   warm_paid_ms;   /* starts so far are used up by then; counts time asleep */
+    double                   verify_end_ms;  /* last verify; 0 = none yet */
 };
 
 static void on_signal(int sig) {
@@ -317,6 +366,150 @@ static int start_cameras_with_heal(struct ff_daemon *d, struct ff_cam_ring *ring
     return ff_cam_ring_start(ring, rgb, d->ir_path, d->cfg.dark_thresh);
 }
 
+static void *cam_off_main(void *arg) {
+    ff_cam_ring_stop(arg);
+    return NULL;
+}
+
+/* Wait until cameras switched off by cameras_off_async really are off. */
+static void cameras_off_wait(struct ff_daemon *d) {
+    if (!d->cam_off_ring) return;
+    pthread_join(d->cam_off_thread, NULL);
+    free(d->cam_off_ring);
+    d->cam_off_ring = NULL;
+}
+
+/* Switch the cameras off now, without making the caller wait the 25-40 ms that takes.
+ * Takes over `ring`. handle_client waits before serving anybody else. */
+static void cameras_off_async(struct ff_daemon *d, struct ff_cam_ring *ring) {
+    cameras_off_wait(d);
+    if (pthread_create(&d->cam_off_thread, NULL, cam_off_main, ring) == 0) {
+        d->cam_off_ring = ring;
+        return;
+    }
+    ff_cam_ring_stop(ring);
+    free(ring);
+}
+
+/* Time the computer has spent suspended since it was started. */
+static double suspended_ms(void) {
+    struct timespec up, awake;
+    clock_gettime(CLOCK_BOOTTIME, &up);
+    clock_gettime(CLOCK_MONOTONIC, &awake);
+    return (double)(up.tv_sec - awake.tv_sec) * 1000.0 + (double)(up.tv_nsec - awake.tv_nsec) / 1e6;
+}
+
+/* Is anybody's face in the newest infrared image? */
+static int warm_face_in_view(struct ff_warm *w, struct ff_frame_pair *fp) {
+    struct ff_face_det dets[FF_MAX_DETS];
+    return ff_cam_ring_pop(w->ring, fp, 0) > 0 && fp->has_ir &&
+           ff_detect_grey(w->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
+                          FF_DET_SCORE_VERIFY, dets, FF_MAX_DETS) > 0;
+}
+
+static void *warm_main(void *arg) {
+    struct ff_warm *w = arg;
+    const char *why = "cameras unavailable";
+    struct ff_frame_pair *fp = calloc(1, sizeof(*fp));
+    int good = fp && ff_cam_ring_start(w->ring, w->rgb, w->ir, w->dark_thresh) == 0;
+    if (good && w->ring->rgb.fd < 0) {
+        ff_cam_ring_stop(w->ring);
+        good = 0;
+    }
+
+    int keep = 0, seen = 0;
+    double last_face = ff_now_ms(), next_look = last_face;
+    while (good) {
+        pthread_mutex_lock(&w->mu);
+        int want = w->want;
+        pthread_mutex_unlock(&w->mu);
+        double now = ff_now_ms();
+        if (suspended_ms() - w->slept_ms > FF_WARM_SLEPT_MS) { why = "suspended"; break; }
+        if (want == FF_WARM_TAKE) { keep = 1; break; }
+        if (want == FF_WARM_STOP) { why = "needed otherwise"; break; }
+        if (now - w->start_ms >= w->cap_ms) { why = "time is up"; break; }
+        if (now - last_face >= w->no_face_ms) { why = "no face in view"; break; }
+
+        struct pollfd pfd[2] = { { .fd = w->wake_fd, .events = POLLIN },
+                                 { .fd = w->client_fd, .events = POLLIN | POLLRDHUP } };
+        int wait = next_look > now ? (int)(next_look - now) + 1 : 0;
+        if (poll(pfd, 2, wait) > 0) {
+            if (pfd[0].revents) continue;
+            why = "no longer wanted"; /* the client has gone away */
+            break;
+        }
+        if (ff_now_ms() < next_look) continue;
+        if (warm_face_in_view(w, fp)) {
+            last_face = ff_now_ms();
+            seen = 1;
+        }
+        next_look = ff_now_ms() + FF_WARM_LOOK_MS;
+    }
+    explicit_bzero(fp, fp ? sizeof(*fp) : 0);
+    free(fp);
+
+    if (!keep) {
+        if (good) ff_cam_ring_stop(w->ring);
+        free(w->ring);
+    }
+    close(w->client_fd); /* tells the client that it is over */
+    pthread_mutex_lock(&w->mu);
+    if (!keep) w->ring = NULL;
+    w->end_ms = ff_now_ms();
+    w->done = 1;
+    pthread_mutex_unlock(&w->mu);
+    log_msg("warm user=%s %s after %.1f s, face in view: %s", w->user, keep ? "taken over" : why,
+            (w->end_ms - w->start_ms) / 1000.0, seen ? "yes" : "no");
+    return NULL;
+}
+
+/* End the warm period. Returns the running cameras if `take` and they are still good;
+ * otherwise they are off on return. Waits for a look in progress, about 10-25 ms. */
+static struct ff_cam_ring *warm_end(struct ff_daemon *d, int take) {
+    struct ff_warm *w = &d->warm;
+    if (!w->started) return NULL;
+    pthread_mutex_lock(&w->mu);
+    w->want = take ? FF_WARM_TAKE : FF_WARM_STOP;
+    pthread_mutex_unlock(&w->mu);
+    (void)eventfd_write(w->wake_fd, 1);
+    pthread_join(w->thread, NULL);
+    pthread_mutex_destroy(&w->mu);
+    close(w->wake_fd);
+    double cost = 4.0 * (w->end_ms - w->start_ms);
+    if (cost > d->cfg.warm_every_ms) d->warm_paid_ms += cost - d->cfg.warm_every_ms;
+    struct ff_cam_ring *ring = w->ring;
+    memset(w, 0, sizeof(*w));
+    return ring;
+}
+
+/* The user's own cameras, if they are running already. Switches off any others. */
+static struct ff_cam_ring *warm_take(struct ff_daemon *d, const char *user, const struct ff_user_devices *dev) {
+    const struct ff_warm *w = &d->warm;
+    return warm_end(d, w->started && dev->pin == FF_CAMPIN_OK && strcmp(w->user, user) == 0 &&
+                       strcmp(w->rgb, dev->rgb) == 0 && strcmp(w->ir, dev->ir) == 0);
+}
+
+/* 1 if everything this frame says was captured at or after `t`, going by the kernel's time
+ * stamps (monotonic, like `t`). A stamp from another clock lies in the future and fails. */
+static int frame_since(const struct ff_frame_pair *fp, double t) {
+    if (!(fp->ir_ktime_ms >= t && fp->ir_ktime_ms <= fp->ir_arrive_ms + 5.0)) return 0;
+    return !(fp->has_rgb || fp->rgb_dark) || fp->rgb_ktime_ms >= t;
+}
+
+/* Wait for the first usable frame captured after `t` from cameras that were already running.
+ * Returns 0 if it does not come: stalled, unplugged or broken. */
+static int warm_first_frame(struct ff_cam_ring *ring, struct ff_frame_pair *fp, double t) {
+    double left, limit = ff_now_ms() + FF_WARM_FIRST_MS;
+    /* Taken over while still starting up: allow for that. */
+    if (limit < ring->t_open_done + FF_WARM_STARTUP_MS) limit = ring->t_open_done + FF_WARM_STARTUP_MS;
+    while (!g_stop && (left = limit - ff_now_ms()) > 0.0) {
+        int pr = ff_cam_ring_pop(ring, fp, left < 50.0 ? (int)left + 1 : 50);
+        if (pr < 0) return 0;
+        if (pr > 0 && fp->has_ir && (fp->has_rgb || fp->rgb_dark) && frame_since(fp, t)) return 1;
+    }
+    return 0;
+}
+
 static int lookup_user_uid(const char *user, uid_t *uid_out) {
     struct passwd pwd;
     struct passwd *res = NULL;
@@ -473,6 +666,94 @@ static void handle_delete(const struct ff_daemon *d, const struct ff_request *re
     }
 }
 
+/* Start the cameras this user's face was set up with, ahead of a verify. They run until the
+ * client disconnects at the latest. */
+static void handle_warm(struct ff_daemon *d, int client_fd, const struct ff_request *req, struct ff_response *resp) {
+    char tpl[FF_PATH_MAX], sealed[FF_PATH_MAX + 8];
+    if (build_tpl_path(d, req->user, tpl, sizeof(tpl)) != 0) {
+        resp->status = FF_RESP_DENIED;
+        copy_str(resp->message, sizeof(resp->message), "invalid username");
+        return;
+    }
+    (void)snprintf(sealed, sizeof(sealed), "%s.cred", tpl);
+    struct stat sb;
+    struct ff_user_devices dev;
+    load_user_devices(d, req->user, &dev);
+    if (dev.pin != FF_CAMPIN_OK || (lstat(tpl, &sb) != 0 && lstat(sealed, &sb) != 0)) {
+        resp->status = FF_RESP_NOT_ENROLLED;
+        copy_str(resp->message, sizeof(resp->message), "no enrolled face with its own cameras");
+        return;
+    }
+    const struct ff_cooldown_entry *cd = find_cooldown_entry(d, req->user);
+    if (cd && cd->locked_out) {
+        resp->status = FF_RESP_LOCKED_OUT;
+        copy_str(resp->message, sizeof(resp->message), "locked out: password required");
+        return;
+    }
+
+    struct ff_warm *w = &d->warm;
+    double slept = suspended_ms();
+    if (w->started) {
+        pthread_mutex_lock(&w->mu);
+        int running = !w->done && slept - w->slept_ms <= FF_WARM_SLEPT_MS;
+        pthread_mutex_unlock(&w->mu);
+        if (running) {
+            resp->status = FF_RESP_BUSY;
+            copy_str(resp->message, sizeof(resp->message), "cameras already on");
+            return;
+        }
+        (void)warm_end(d, 0);
+    }
+    double now = ff_now_ms();
+    if (d->verify_end_ms > 0.0 && now - d->verify_end_ms < FF_WARM_AFTER_VERIFY_MS) {
+        /* It waited in the queue behind the verify it was sent for. */
+        resp->status = FF_RESP_BUSY;
+        copy_str(resp->message, sizeof(resp->message), "face check just finished");
+        return;
+    }
+    if (client_cancelled(client_fd)) {
+        resp->status = FF_RESP_CANCELLED;
+        return;
+    }
+    double paid = d->warm_paid_ms > now + slept ? d->warm_paid_ms : now + slept;
+    if (paid - (now + slept) > (FF_WARM_BURST - 1) * (double)d->cfg.warm_every_ms) {
+        resp->status = FF_RESP_BUSY;
+        copy_str(resp->message, sizeof(resp->message), "too soon after the last time");
+        return;
+    }
+
+    resp->status = FF_RESP_ERROR;
+    copy_str(resp->message, sizeof(resp->message), "could not start the cameras");
+    w->ring = calloc(1, sizeof(*w->ring));
+    if (!w->ring) return;
+    copy_str(w->user, sizeof(w->user), req->user);
+    copy_str(w->rgb, sizeof(w->rgb), dev.rgb);
+    copy_str(w->ir, sizeof(w->ir), dev.ir);
+    w->ring->late_pairs = 1; /* handle_verify leaves them out where they are not wanted */
+    w->dark_thresh = d->cfg.dark_thresh;
+    w->pipe = d->pipe;
+    w->no_face_ms = d->cfg.warm_no_face_ms;
+    w->cap_ms = d->cfg.warm_cap_ms;
+    w->start_ms = now;
+    w->slept_ms = slept;
+    w->client_fd = fcntl(client_fd, F_DUPFD_CLOEXEC, 3);
+    w->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    pthread_mutex_init(&w->mu, NULL);
+    if (w->client_fd < 0 || w->wake_fd < 0 || pthread_create(&w->thread, NULL, warm_main, w) != 0) {
+        pthread_mutex_destroy(&w->mu);
+        if (w->client_fd >= 0) close(w->client_fd);
+        if (w->wake_fd >= 0) close(w->wake_fd);
+        free(w->ring);
+        memset(w, 0, sizeof(*w));
+        return;
+    }
+    w->started = 1;
+    d->warm_paid_ms = paid + d->cfg.warm_every_ms;
+    log_msg("warm user=%s cameras on", req->user);
+    resp->status = FF_RESP_OK;
+    copy_str(resp->message, sizeof(resp->message), "cameras starting");
+}
+
 static void handle_verify(struct ff_daemon *d, int client_fd,
                           const struct ff_request *req, struct ff_response *resp) {
     double t_start = ff_now_ms();
@@ -539,8 +820,21 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         }
     }
 
-    ring = calloc(1, sizeof(*ring));
     fp = calloc(1, sizeof(*fp));
+    struct ff_user_devices dev;
+    load_user_devices(d, req->user, &dev);
+
+    /* Cameras already running? Use them, but only what they see from now on. */
+    ring = fp && !dry_run ? warm_take(d, req->user, &dev) : warm_end(d, 0);
+    int warm = ring != NULL;
+    if (warm && !warm_first_frame(ring, fp, t_start)) {
+        log_msg("verify user=%s: no new picture from the running cameras; opening them again", req->user);
+        ff_cam_ring_stop(ring);
+        free(ring);
+        ring = NULL;
+        warm = 0;
+    }
+    if (!warm) ring = calloc(1, sizeof(*ring));
     if (!ring || !fp) {
         resp->status = FF_RESP_ERROR;
         copy_str(resp->message, sizeof(resp->message), "out of memory");
@@ -550,10 +844,13 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         return;
     }
 
-    struct ff_user_devices dev;
-    load_user_devices(d, req->user, &dev);
-    int cam_rc;
-    if (dev.pin == FF_CAMPIN_OK) {
+    int cam_rc = 0;
+    /* Only for a plain face check, where one frame more or less is noticeable. */
+    int late_ok = !dry_run && !want_gesture && !enhanced;
+    if (!warm) ring->late_pairs = late_ok;
+    if (warm) {
+        /* running, and the first frame is in fp */
+    } else if (dev.pin == FF_CAMPIN_OK) {
         /* Only the cameras this face was set up with. No searching for others. */
         cam_rc = ff_cam_ring_start(ring, dev.rgb, dev.ir, d->cfg.dark_thresh);
     } else if (dev.pin == FF_CAMPIN_BAD) {
@@ -564,6 +861,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         copy_str(dev.ir, sizeof(dev.ir), d->ir_path);
         copy_str(dev.rgb, sizeof(dev.rgb), d->rgb_path);
     }
+    double t_cams = ff_now_ms();
     if (cam_rc != 0) {
         resp->status = FF_RESP_ERROR;
         copy_str(resp->message, sizeof(resp->message),
@@ -631,6 +929,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     struct ff_palm_det palms[FF_MAX_PALMS];
     float emb[FF_EMB_DIM];
     float rgb_emb[FF_EMB_DIM];
+    int n_ir = 0, dim = 0;        /* faces and embedding found in frame number ir_seq */
+    uint64_t ir_seq = 0;
+    double first_ir_ms = -1.0, first_pair_ms = -1.0, last_frame_ms = -1.0;
+    unsigned late_pairs = 0;
+    int have_frame = warm;
     int face_verified = 0;
     int hand_held = 0;            /* raise seen; kept so a slower head turn need not wait for it */
     struct ff_gesture_hold hold;
@@ -656,13 +959,28 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         if (rem_ms > 100) rem_ms = 100;
         if (rem_ms < 1) rem_ms = 1;
 
-        int pr = ff_cam_ring_pop(ring, fp, rem_ms);
+        int pr = have_frame ? 1 : ff_cam_ring_pop(ring, fp, rem_ms);
+        have_frame = 0;
         if (pr == 0) continue;
         if (pr < 0) break;
         if (!fp->has_ir) continue;
+        if (warm && !frame_since(fp, t_start)) continue;
 
-        int n_ir = ff_detect_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
+        if (first_ir_ms < 0.0) first_ir_ms = fp->ir_arrive_ms - t_start;
+        if (first_pair_ms < 0.0 && fp->has_rgb) first_pair_ms = fp->rgb_arrive_ms - t_start;
+        last_frame_ms = (fp->has_rgb && fp->rgb_arrive_ms > fp->ir_arrive_ms ? fp->rgb_arrive_ms
+                                                                             : fp->ir_arrive_ms) - t_start;
+
+        /* The colour image of an infrared image already looked at: keep what was found in it. */
+        int repeat = fp->ir_repeat && ir_seq != 0 && fp->seq == ir_seq + 1;
+        if (repeat && !late_ok) continue;
+        if (repeat) late_pairs++;
+        ir_seq = fp->seq;
+        if (!repeat) {
+            dim = 0;
+            n_ir = ff_detect_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
                                   FF_DET_SCORE_VERIFY, ir_dets, FF_MAX_DETS);
+        }
         if (n_ir <= 0 && want_gesture) {
             int prev = hold.frames;
             (void)ff_gesture_hold_update(&hold, fp->ir_ktime_ms, 0);
@@ -674,13 +992,15 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
         const struct ff_face_det *ir_face =
             &ir_dets[ff_vp_pick_face(&vp, ir_dets, n_ir, fp->ir_ktime_ms)];
-        ff_align_grey_112(fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
-                          ir_face->kps, crop_bgr);
-        int dim = ff_rec_embed_112(d->pipe, crop_bgr, emb);
+        if (!repeat) {
+            ff_align_grey_112(fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
+                              ir_face->kps, crop_bgr);
+            dim = ff_rec_embed_112(d->pipe, crop_bgr, emb);
+        }
         if (dim <= 0) continue;
 
         saw_face = 1;
-        resp->frames_used++;
+        if (!repeat) resp->frames_used++;
 
         int use_rgb = (fp->has_rgb && fp->rgb_luma >= d->cfg.dark_thresh);
         int n_rgb = 0;
@@ -709,6 +1029,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             }
         }
 
+        vp.repeat = repeat;
         int restarted = ff_vp_begin_frame(&vp, fp->ir_ktime_ms, ir_face, sim, colour);
         if (restarted) {
             /* Possibly another face: nothing seen so far may vouch for this one. */
@@ -770,7 +1091,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
         /* Track sustained unknown face strictly inside dead-zone (< 0.25). */
         if (sim >= -0.99f && sim < FF_IMPOSTOR_LOCK_SIM) {
-            consec_impostor++;
+            if (!repeat) consec_impostor++;
         } else {
             consec_impostor = 0;
         }
@@ -869,8 +1190,14 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         }
     }
 
-    /* Always power off cameras immediately upon leaving capture loop. */
-    ff_cam_ring_stop(ring);
+    /* Always power off cameras immediately upon leaving capture loop. Once accepted, the
+     * answer need not wait for it; otherwise the caller may want the cameras next. */
+    if (matched && !dry_run) {
+        cameras_off_async(d, ring);
+        ring = NULL;
+    } else {
+        ff_cam_ring_stop(ring);
+    }
 
     resp->latency_ms = (uint32_t)(ff_now_ms() - t_start);
     resp->live_score = best_live;
@@ -928,6 +1255,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             req->user[0] ? req->user : "-", resp->status, resp->message,
             resp->latency_ms, resp->frames_used, resp->identity_score,
             resp->live_score, resp->blink_seen, resp->used_ir_only);
+    if (saw_face && !dry_run) {
+        log_msg("verify timing user=%s cameras=%.0fms first_ir=%+.0fms first_pair=%+.0fms last_frame=%+.0fms "
+                "answer=%ums late_pairs=%u warm=%d",
+                req->user, t_cams - t_start, first_ir_ms, first_pair_ms, last_frame_ms, resp->latency_ms, late_pairs, warm);
+    }
     if (enhanced) {
         log_msg("verify enhanced user=%s turned=%d (best %.2f) wiped=%d face_ok=%d",
                 req->user, enh.turned, enh.best_turn, enh.wiped, basic_ok);
@@ -1198,6 +1530,7 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
             }
         }
         break;
+    case FF_REQ_WARM:
     case FF_REQ_VERIFY:
     case FF_REQ_PRESENCE:
         if (sanitize_user(req.user)) {
@@ -1239,6 +1572,21 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
     }
 
     switch ((enum ff_req_type)req.type) {
+    case FF_REQ_WARM:
+    case FF_REQ_VERIFY: /* takes the running cameras over */
+    case FF_REQ_STATUS:
+    case FF_REQ_CONFIG:
+    case FF_REQ_CANCEL:
+        break;
+    default:            /* may need the cameras, or change what they were started for */
+        (void)warm_end(d, 0);
+        break;
+    }
+
+    switch ((enum ff_req_type)req.type) {
+    case FF_REQ_WARM:
+        handle_warm(d, client_fd, &req, &resp);
+        break;
     case FF_REQ_STATUS:
         handle_status(d, &req, &resp);
         break;
@@ -1247,6 +1595,7 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
         break;
     case FF_REQ_VERIFY:
         handle_verify(d, client_fd, &req, &resp);
+        d->verify_end_ms = ff_now_ms();
         /* Only root PAM callers requesting FF_FLAG_REQUEST_TOKEN may receive unsealed KWallet token. */
         if (resp.status == FF_RESP_OK && (req.flags & FF_FLAG_REQUEST_TOKEN) &&
             cred.uid == 0 && sanitize_user(req.user) && d->cfg.secrets_dir) {
@@ -1286,6 +1635,7 @@ static void handle_client(struct ff_daemon *d, int client_fd) {
 
     (void)write_full(client_fd, &resp, sizeof(resp));
     explicit_bzero(resp.auth_token, sizeof(resp.auth_token));
+    cameras_off_wait(d);
 }
 
 static int open_listen_socket(const char *path) {
@@ -1364,6 +1714,9 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
     cfg->tpm_seal = 0;
     cfg->cal_path = FF_DEFAULT_CAL_PATH;
     cfg->devices_dir = FF_DEFAULT_DEVICES_DIR;
+    cfg->warm_no_face_ms = FF_WARM_NO_FACE_MS;
+    cfg->warm_cap_ms = FF_WARM_CAP_MS;
+    cfg->warm_every_ms = FF_WARM_EVERY_MS;
 
     static const struct option opts[] = {
         { "socket",        required_argument, NULL, 's' },
@@ -1488,6 +1841,7 @@ int main(int argc, char **argv) {
         close(client_fd);
     }
 
+    (void)warm_end(&daemon, 0);
     close(listen_fd);
     (void)unlink(daemon.cfg.socket_path);
     ff_face_pipe_close(daemon.pipe);

@@ -84,9 +84,11 @@ int ff_vp_begin_frame(struct ff_verify_policy *p, double ts_ms, const struct ff_
     p->sim = sim;
     p->colour = colour;
 
-    p->judged++;
-    if (match) p->matched++;
-    if (!(sim >= FF_VP_STRANGER_SIM)) p->strangers++;
+    if (!p->repeat) {
+        p->judged++;
+        if (match) p->matched++;
+        if (!(sim >= FF_VP_STRANGER_SIM)) p->strangers++;
+    }
     if (colour == FF_VP_LIT_NO_FACE) p->no_rgb_face++;
     if (sim > p->best_sim) p->best_sim = sim;
     return restart;
@@ -94,7 +96,8 @@ int ff_vp_begin_frame(struct ff_verify_policy *p, double ts_ms, const struct ff_
 
 int ff_vp_end_frame(struct ff_verify_policy *p, const struct ff_liveness_result *lr) {
     int spoof = ff_vp_is_spoof(lr->reason);
-    if (spoof) p->spoofs++;
+    if (spoof && !(p->repeat && p->spoof)) p->spoofs++;
+    p->spoof = spoof;
     if (p->unmatched || spoof) {
         p->streak = 0;
         return 0;

@@ -17,6 +17,9 @@
 enum ff_req_type {
     FF_REQ_STATUS = 1,
     FF_REQ_VERIFY = 2,
+    FF_REQ_WARM   = 10, /* a verify is likely soon: have the cameras running. Answered at once; they
+                         * stay on while the client stays connected and a face is in view. That
+                         * face counts for nothing in the verify. Rate-limited. */
     /* 3 was FF_REQ_ENROLL (capture inside the daemon), replaced by FF_REQ_INSTALL. Do not reuse. */
     FF_REQ_CANCEL = 4,
     FF_REQ_DELETE = 5,

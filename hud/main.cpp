@@ -21,6 +21,8 @@
 #include <QTimer>
 #include <QUrl>
 
+#include "wake_watch.h"
+
 #include <csignal>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -639,6 +641,8 @@ int main(int argc, char *argv[])
     if (!controller.startServer()) {
         return 1;
     }
+
+    WakeWatch wake;
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("hud"), &controller);

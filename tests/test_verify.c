@@ -2,6 +2,15 @@
  * End-to-end tests of the accept / reject decision: the daemon's real handle_verify and
  * liveness code, fed scripted frames. Only cameras and neural networks are replaced.
  */
+#define _GNU_SOURCE
+#include <time.h>
+static volatile double g_slept_ms;    /* pretend the computer was suspended this long */
+static int test_clock(clockid_t id, struct timespec *ts) {
+    int rc = clock_gettime(id, ts);
+    if (id == CLOCK_BOOTTIME) ts->tv_sec += (time_t)(g_slept_ms / 1000.0);
+    return rc;
+}
+#define clock_gettime test_clock
 #define main fastfaced_main
 #include "../src/fastfaced.c"
 #undef main
@@ -20,6 +29,10 @@ struct step {
     float turn;          /* nose out of place for a flat picture, in eye distances */
     int   posed;         /* hold still apart from `turn` */
     int   hand;          /* an open hand raised beside the face */
+    int   late;          /* the colour image of the frame before, arriving on its own */
+    double rgb_early_ms; /* the colour image (or the darkness it showed) is this much older */
+    int   other_clock;   /* time stamps from some other clock */
+    int   skipped;       /* the frame before was never handed to the daemon */
 };
 
 static struct step g_steps[160];
@@ -27,6 +40,15 @@ static int g_company, g_embeds;
 static int g_n, g_pos, g_rgb_fd = 5, g_pass, g_fail, g_searches;
 static char g_used_ir[FF_PATH_MAX], g_used_rgb[FF_PATH_MAX];
 static double g_t;
+static int g_i;                       /* step the current infrared image came from */
+static uint64_t g_seq;
+static int g_ir_looks, g_rgb_looks, g_late_wanted, g_stop_ms;
+static volatile int g_cams_on;
+static volatile int g_starts;         /* times cameras were opened */
+static double g_first_t;              /* time stamp before the first frame; 0 = arbitrary */
+static pthread_t g_main;              /* plays the script; the warm thread sees g_in_view */
+static volatile int g_in_view, g_warm_looks, g_look_ms;
+static int g_start_ms, g_dead, g_next_dead, g_next_fails, g_next_no_rgb;
 static struct ff_face_det g_ir, g_rgb;
 static struct ff_daemon g_d;
 
@@ -46,12 +68,26 @@ int __wrap_ff_cam_ring_start(struct ff_cam_ring *r, const char *a, const char *b
     (void)d;
     snprintf(g_used_rgb, sizeof(g_used_rgb), "%s", a ? a : "");
     snprintf(g_used_ir, sizeof(g_used_ir), "%s", b ? b : "");
-    r->rgb.fd = g_rgb_fd;
+    g_starts++;
+    if (g_start_ms) (void)poll(NULL, 0, g_start_ms);
+    g_dead = g_next_dead;
+    g_next_dead = 0;
+    if (g_next_fails) { g_next_fails = 0; return -1; }
+    r->rgb.fd = g_next_no_rgb ? -1 : g_rgb_fd;
+    g_next_no_rgb = 0;
     g_pos = 0;
     g_t = 1000.0;
+    g_seq = 0;
+    g_ir_looks = g_rgb_looks = 0;
+    g_late_wanted = r->late_pairs;
+    g_cams_on = 1;
     return 0;
 }
-void __wrap_ff_cam_ring_stop(struct ff_cam_ring *r) { (void)r; }
+void __wrap_ff_cam_ring_stop(struct ff_cam_ring *r) {
+    (void)r;
+    if (g_stop_ms) (void)poll(NULL, 0, g_stop_ms);
+    g_cams_on = 0;
+}
 int __wrap_ff_v4l2_discover(char *a, size_t an, char *b, size_t bn) {
     g_searches++;
     snprintf(a, an, "rgb");
@@ -60,12 +96,23 @@ int __wrap_ff_v4l2_discover(char *a, size_t an, char *b, size_t bn) {
 }
 
 int __wrap_ff_cam_ring_pop(struct ff_cam_ring *r, struct ff_frame_pair *o, int t) {
-    (void)r; (void)t;
+    (void)r;
+    if (!pthread_equal(pthread_self(), g_main)) {
+        o->has_ir = 1;
+        return !g_dead;
+    }
+    if (g_dead) { (void)poll(NULL, 0, t < 5 ? t : 5); return 0; }
     if (g_pos >= g_n) return -1;
-    int i = g_pos++;
-    const struct step *s = &g_steps[i];
+    if (g_pos == 0 && g_first_t > 0.0) g_t = g_first_t;
+    const struct step *s = &g_steps[g_pos];
+    if (!s->late) g_i = g_pos;
+    int i = g_i;
+    g_pos++;
     memset(o, 0, sizeof(*o));
-    g_t += 33.3 + s->pause_ms;
+    g_seq += s->skipped ? 2 : 1;
+    o->seq = g_seq;
+    o->ir_repeat = s->late;
+    if (!s->late) g_t += 33.3 + s->pause_ms;
     g_ir = make_ir_det((float)i * 1.5f + (float)s->shift, (float)i * 0.6f, (float)(i % 8) * 1.2f, (float)(i % 8));
     if (s->posed) {
         g_ir = make_ir_det((float)(i % 3) * 0.5f + (float)s->shift, 0.0f, 0.0f, 0.0f);
@@ -74,7 +121,9 @@ int __wrap_ff_cam_ring_pop(struct ff_cam_ring *r, struct ff_frame_pair *o, int t
     g_rgb = make_rgb_det_for_offset(&g_ir, 0.0f, 0.0f, 1.0f);
     o->has_ir = 1;
     o->ir_w = IR_W; o->ir_h = IR_H; o->ir_bytesperline = IR_W;
-    o->ir_ktime_ms = g_t;
+    o->ir_ktime_ms = o->ir_arrive_ms = g_t;
+    o->rgb_ktime_ms = o->rgb_arrive_ms = g_t - s->rgb_early_ms;
+    if (s->other_clock) { o->ir_ktime_ms += 1e9; o->rgb_ktime_ms += 1e9; }
     o->ir_luma = 100.0;
     fill_realistic_ir(o->ir, &g_ir, (float)(i % 8) * 0.8f, (float)i * 0.4f, 0);
     if (s->glare) {
@@ -107,13 +156,20 @@ static int put_dets(const struct ff_face_det *main_det, struct ff_face_det *o, i
 int __wrap_ff_detect_grey(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
                           float t, struct ff_face_det *o, int m) {
     (void)p; (void)g; (void)w; (void)h; (void)b; (void)t; (void)m;
+    if (!pthread_equal(pthread_self(), g_main)) {
+        g_warm_looks++;
+        if (g_look_ms) (void)poll(NULL, 0, g_look_ms);
+        return g_in_view;
+    }
     const struct step *s = &g_steps[g_pos - 1];
+    g_ir_looks++;
     return s->sim <= ABSENT ? 0 : put_dets(&g_ir, o, s->bystander);
 }
 int __wrap_ff_detect_yuyv(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
                           float t, struct ff_face_det *o, int m) {
     (void)p; (void)g; (void)w; (void)h; (void)b; (void)t; (void)m;
     const struct step *s = &g_steps[g_pos - 1];
+    g_rgb_looks++;
     return s->colour != FF_VP_LIT ? 0 : put_dets(&g_rgb, o, s->bystander);
 }
 int __wrap_ff_rec_embed_112(struct ff_face_pipe *p, const uint8_t *c, float *e) {
@@ -157,6 +213,7 @@ int __wrap_ff_detect_palm_yuyv(struct ff_face_pipe *p, const uint8_t *g, uint32_
 }
 
 /* ---- scripting ---- */
+static int g_cams_on_at_answer;
 static int g_hand_told; /* times the caller was told of a raised hand before the end */
 static void script(void) { g_n = 0; }
 static void add(int count, struct step s) {
@@ -174,6 +231,8 @@ static void add_turn(float peak, struct step s) {
 }
 #define TURN(peak, ...) add_turn((peak), (struct step){ __VA_ARGS__ })
 
+static double g_before_ms;  /* >0: cameras were running; the script starts this long before the request */
+static const char *g_who = "alice";
 static struct ff_response verify(uint32_t flags) {
     int sv[2];
     struct ff_request q;
@@ -185,9 +244,12 @@ static struct ff_response verify(uint32_t flags) {
     q.type = FF_REQ_VERIFY;
     q.flags = flags;
     q.timeout_ms = 20000;
-    memcpy(q.user, "alice", 6);
+    snprintf(q.user, sizeof(q.user), "%s", g_who);
     init_response(&g_d, &r);
+    g_first_t = g_before_ms > 0.0 ? ff_now_ms() - g_before_ms : 0.0;
     handle_verify(&g_d, sv[0], &q, &r);
+    g_cams_on_at_answer = g_cams_on;
+    cameras_off_wait(&g_d);
     struct ff_response prog;
     g_hand_told = 0;
     while (recv(sv[1], &prog, sizeof(prog), MSG_DONTWAIT) == (ssize_t)sizeof(prog)) {
@@ -258,6 +320,313 @@ static void test_rules(void) {
     (void)ff_vp_begin_frame(&p, 66, &f, 0.1f, FF_VP_LIT);
     check("rule_swap_in_place_starts_fresh", ff_vp_begin_frame(&p, 99, &f, 0.9f, FF_VP_LIT) == 1);
     check("rule_other_place_starts_fresh", ff_vp_begin_frame(&p, 132, &far_away, 0.9f, FF_VP_LIT) == 1);
+
+    struct ff_liveness_result bad = { .reason = FF_SPOOF_FLAT_TEXTURE };
+    ff_vp_init(&p, 0.42f, 0.42f, 1);
+    for (int i = 0; i < 2; i++) {
+        p.repeat = i;
+        (void)ff_vp_begin_frame(&p, 33, &f, 0.1f, i ? FF_VP_LIT : FF_VP_NO_COLOUR);
+        (void)ff_vp_end_frame(&p, &bad);
+    }
+    check("rule_one_image_is_tallied_once", p.judged == 1 && p.strangers == 1 && p.spoofs == 1);
+}
+
+static int g_warm_client = -1;
+static void hang_up(void) {
+    if (g_warm_client >= 0) close(g_warm_client);
+    g_warm_client = -1;
+}
+
+/* Has the daemon hung up on the client that asked for warm cameras? */
+static int hung_up(void) {
+    struct pollfd p = { .fd = g_warm_client, .events = POLLRDHUP };
+    return poll(&p, 1, 0) > 0;
+}
+
+/* The client stays connected until hang_up. */
+static int warm_as(const char *user) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) abort();
+    struct ff_request q;
+    struct ff_response r;
+    memset(&q, 0, sizeof(q));
+    snprintf(q.user, sizeof(q.user), "%s", user);
+    init_response(&g_d, &r);
+    handle_warm(&g_d, sv[0], &q, &r);
+    close(sv[0]);
+    if (r.status == FF_RESP_OK) {
+        hang_up();
+        g_warm_client = sv[1];
+    } else {
+        close(sv[1]);
+    }
+    return r.status;
+}
+
+/* A request as it comes in over the socket, from a process of this user. */
+static int ask(int type, const char *user, double *took_ms) {
+    int sv[2];
+    struct ff_request q;
+    struct ff_response r;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) abort();
+    memset(&q, 0, sizeof(q));
+    q.magic = FF_PROTO_MAGIC;
+    q.version = FF_PROTO_VERSION;
+    q.type = (uint16_t)type;
+    snprintf(q.user, sizeof(q.user), "%s", user);
+    if (write(sv[1], &q, sizeof(q)) != (ssize_t)sizeof(q)) abort();
+    double t = ff_now_ms();
+    handle_client(&g_d, sv[0]);
+    if (took_ms) *took_ms = ff_now_ms() - t;
+    int st = recv(sv[1], &r, sizeof(r), MSG_DONTWAIT) == (ssize_t)sizeof(r) ? r.status : -1;
+    close(sv[0]);
+    if (type == FF_REQ_WARM && st == FF_RESP_OK) {
+        hang_up();
+        g_warm_client = sv[1];
+    } else {
+        close(sv[1]);
+    }
+    return st;
+}
+
+/* A fresh warm period with the cameras surely open. */
+static void rewarm(void) {
+    (void)warm_end(&g_d, 0);
+    clear_lockout(&g_d, "alice");
+    g_in_view = 1;
+    g_d.warm_paid_ms = 0.0;
+    g_d.verify_end_ms = 0.0;
+    g_starts = 0;
+    int st = warm_as("alice");
+    if (st != FF_RESP_OK) { printf("rewarm: status %d\n", st); fflush(stdout); abort(); }
+    for (int i = 0; i < 400 && !(g_starts && g_cams_on); i++) (void)poll(NULL, 0, 5);
+}
+
+/* `before` frames the running cameras delivered before the request; the last one 10 ms before.
+ * The next frame needs .pause_ms = LATER to be safely after it. */
+#define LATER 200.0
+static void expect_warm(const char *name, int before, uint32_t flags, int status, int max_frame, int opened) {
+    rewarm();
+    g_before_ms = 33.3 * before + 10.0;
+    expect(name, flags, status, max_frame);
+    g_before_ms = 0.0;
+    if (g_starts != opened) {
+        printf("[FAIL] %s: cameras opened %d times, want %d\n", name, g_starts, opened);
+        g_fail++;
+    }
+    if (g_cams_on || g_d.warm.started) {
+        printf("[FAIL] %s: cameras left on\n", name);
+        g_fail++;
+    }
+}
+
+static void test_warm(const char *dir) {
+    char cam[128], me[FF_USER_MAX], path[256];
+    const char *IR_P = "/dev/v4l/by-path/pci-0-usb-0:8:1.2-video-index0";
+    const char *RGB_P = "/dev/v4l/by-path/pci-0-usb-0:8:1.0-video-index0";
+    snprintf(cam, sizeof(cam), "%s/alice.cam", dir);
+
+    printf("=== Cameras started ahead of the request ===\n");
+    check("warm_needs_remembered_cameras", warm_as("alice") == FF_RESP_NOT_ENROLLED && g_d.warm.started == 0);
+    (void)ff_campin_save(cam, RGB_P, IR_P);
+
+    script(); FRAMES(10, .sim = .87f); FRAMES(1, .sim = .87f, .pause_ms = LATER); FRAMES(6, .sim = .87f);
+    expect_warm("warm_owner", 10, 0, FF_RESP_OK, 13, 1);
+    check("warm_accepts_on_third_new_frame", g_pos == 13 && g_ir_looks == 3);
+    script(); FRAMES(30, .sim = .87f); FRAMES(1, .sim = .87f, .pause_ms = LATER); FRAMES(1, .sim = .87f);
+    expect_warm("warm_earlier_frames_do_not_count", 30, 0, FF_RESP_TIMEOUT, 0, 1);
+    check("warm_earlier_frames_not_looked_at", g_ir_looks == 2);
+    script(); FRAMES(30, .sim = .87f); FRAMES(1, .sim = .05f, .pause_ms = LATER); FRAMES(20, .sim = .05f);
+    expect_warm("warm_owner_leaves_stranger_asks", 30, 0, FF_RESP_NO_MATCH, 0, 1);
+    script(); FRAMES(30, .sim = .87f, .glare = 1); FRAMES(1, .sim = .87f, .pause_ms = LATER); FRAMES(6, .sim = .87f);
+    expect_warm("warm_earlier_spoof_signs_do_not_count", 30, 0, FF_RESP_OK, 33, 1);
+    script(); FRAMES(5, .sim = .87f); FRAMES(1, .sim = .87f, .pause_ms = LATER, .rgb_early_ms = 230.0); FRAMES(2, .sim = .87f);
+    expect_warm("warm_pair_across_the_request", 5, 0, FF_RESP_TIMEOUT, 0, 1);
+    script(); FRAMES(5, .sim = .87f); FRAMES(1, .sim = .87f, .pause_ms = LATER, .rgb_early_ms = 230.0); FRAMES(3, .sim = .87f);
+    expect_warm("warm_pair_across_then_three", 5, 0, FF_RESP_OK, 9, 1);
+    script(); FRAMES(5, .sim = .62f, .colour = FF_VP_DARK); FRAMES(1, .sim = .62f, .colour = FF_VP_DARK, .pause_ms = LATER, .rgb_early_ms = 230.0);
+    FRAMES(4, .sim = .62f, .colour = FF_VP_DARK);
+    expect_warm("warm_darkness_seen_before_the_request", 5, 0, FF_RESP_TIMEOUT, 0, 1);
+    script(); FRAMES(5, .sim = .62f, .colour = FF_VP_DARK); FRAMES(1, .sim = .62f, .colour = FF_VP_DARK, .pause_ms = LATER); FRAMES(4, .sim = .62f, .colour = FF_VP_DARK);
+    expect_warm("warm_dark_needs_five_new_frames", 5, 0, FF_RESP_OK, 10, 1);
+    check("warm_dark_accepts_on_fifth", g_pos == 10);
+    script(); FRAMES(1, .sim = .87f, .pause_ms = LATER); FRAMES(30, .sim = .87f, .hand = 1);
+    expect_warm("warm_with_a_raised_hand", 0, FF_FLAG_GESTURE_CONFIRM, FF_RESP_OK, 0, 1);
+    script(); FRAMES(1, .sim = .87f, .colour = FF_VP_DARK, .pause_ms = LATER); FRAMES(1, .sim = .87f, .late = 1); FRAMES(30, .sim = .87f, .hand = 1);
+    expect_warm("warm_late_image_with_a_raised_hand", 0, FF_FLAG_GESTURE_CONFIRM, FF_RESP_OK, 0, 1);
+    check("warm_late_image_left_out", g_hand_told + g_rgb_looks == g_hand_told + g_pos - 2);
+
+    printf("=== Falling back to opening the cameras ===\n");
+    script(); FRAMES(8, .sim = .87f);
+    g_next_dead = 1;
+    expect_warm("warm_stream_has_stalled", 0, 0, FF_RESP_OK, 3, 2);
+    g_next_fails = 1;
+    expect_warm("warm_cameras_did_not_open", 0, 0, FF_RESP_OK, 3, 2);
+    g_next_no_rgb = 1;
+    expect_warm("warm_colour_camera_was_busy", 0, 0, FF_RESP_OK, 3, 2);
+    /* The same script is played again once the cameras are reopened, where stamps do not matter. */
+    script(); FRAMES(8, .sim = .87f, .other_clock = 1);
+    expect_warm("warm_stamps_from_another_clock", 0, 0, FF_RESP_OK, 3, 2);
+    script(); FRAMES(8, .sim = .87f);
+    rewarm();
+    g_slept_ms += 60000.0;
+    expect("warm_suspended_since", 0, FF_RESP_OK, 3);
+    check("warm_reopened_after_suspend", g_starts == 2);
+    rewarm();
+    g_slept_ms += 60000.0;
+    (void)poll(NULL, 0, 400);
+    check("warm_off_after_suspend_by_itself", !g_cams_on);
+    check("warm_again_after_suspend", warm_as("alice") == FF_RESP_OK);
+    rewarm();
+    expect("warm_then_dry_run", FF_FLAG_DRY_RUN, FF_RESP_OK, 1);
+    check("warm_dry_run_opens_its_own", g_starts == 2);
+    rewarm();
+    (void)ff_campin_save(cam, RGB_P, "/dev/v4l/by-path/pci-0-usb-0:9:1.2-video-index0");
+    expect("warm_other_cameras_remembered_since", 0, FF_RESP_OK, 3);
+    check("warm_only_the_remembered_cameras", g_starts == 2 && strstr(g_used_ir, "0:9:1.2") != NULL);
+    (void)ff_campin_save(cam, RGB_P, IR_P);
+
+    printf("=== How long they stay on ===\n");
+    g_d.cfg.warm_no_face_ms = 600;
+    rewarm();
+    (void)poll(NULL, 0, 1500);
+    check("warm_stays_on_with_a_face", g_cams_on && !hung_up() && g_warm_looks > 0);
+    g_in_view = 0;
+    (void)poll(NULL, 0, 300);
+    check("warm_face_gone_for_a_moment", g_cams_on);
+    g_in_view = 1;
+    (void)poll(NULL, 0, 600);
+    check("warm_face_back_in_time", g_cams_on);
+    g_in_view = 0;
+    (void)poll(NULL, 0, 1100);
+    check("warm_off_after_the_face_leaves", !g_cams_on && hung_up());
+    rewarm();
+    g_in_view = 0;
+    int looks = g_warm_looks;
+    (void)poll(NULL, 0, 1100);
+    check("warm_off_without_a_face", !g_cams_on && hung_up());
+    check("warm_looks_a_few_times_a_second", g_warm_looks - looks <= 4);
+    script(); FRAMES(8, .sim = .87f);
+    expect("warm_off_then_verify", 0, FF_RESP_OK, 3);
+    check("warm_off_opens_again", g_starts == 2);
+    rewarm();
+    hang_up(); /* display off, unlocked, lid closed, or the client crashed */
+    (void)poll(NULL, 0, 150);
+    check("warm_off_when_the_client_goes", !g_cams_on);
+    g_d.cfg.warm_cap_ms = 700;
+    rewarm();
+    (void)poll(NULL, 0, 400);
+    int before = g_cams_on, again = warm_as("alice");
+    (void)poll(NULL, 0, 600);
+    check("warm_cap_despite_a_face", before && !g_cams_on && hung_up());
+    check("warm_second_request_changes_nothing", again == FF_RESP_BUSY && g_starts == 1);
+    g_d.cfg.warm_cap_ms = FF_WARM_CAP_MS;
+
+    printf("=== A face in view is not an approval ===\n");
+    script(); FRAMES(1, .sim = .05f, .pause_ms = LATER); FRAMES(30, .sim = .05f);
+    expect_warm("warm_face_then_stranger", 0, 0, FF_RESP_NO_MATCH, 0, 1);
+    script(); FRAMES(1, .sim = ABSENT, .pause_ms = LATER); FRAMES(30, .sim = ABSENT);
+    expect_warm("warm_face_then_nobody", 0, 0, FF_RESP_NO_FACE, 0, 1);
+
+    printf("=== Limits ===\n");
+    rewarm();
+    g_look_ms = 25;
+    int n = g_warm_looks;
+    while (g_warm_looks == n) (void)poll(NULL, 0, 1);
+    double t0 = ff_now_ms();
+    struct ff_user_devices dev;
+    load_user_devices(&g_d, "alice", &dev);
+    struct ff_cam_ring *got = warm_take(&g_d, "alice", &dev);
+    double waited = ff_now_ms() - t0;
+    printf("       takeover during a 25 ms look: %.0f ms\n", waited);
+    check("warm_takeover_waits_for_one_look_at_most", got && g_cams_on && waited < 60.0);
+    if (got) { ff_cam_ring_stop(got); free(got); }
+    g_look_ms = 0;
+
+    rewarm();
+    (void)warm_end(&g_d, 0);
+    int second = warm_as("alice");
+    (void)warm_end(&g_d, 0);
+    int third = warm_as("alice");
+    (void)warm_end(&g_d, 0);
+    check("warm_nudge_pause_nudge", second == FF_RESP_OK && third == FF_RESP_OK);
+    check("warm_rate_limited", warm_as("alice") == FF_RESP_BUSY && !g_cams_on);
+    g_slept_ms += 25000.0;
+    check("warm_rate_limit_before_time", warm_as("alice") == FF_RESP_BUSY);
+    g_slept_ms += 10000.0;
+    check("warm_allowed_again_later", warm_as("alice") == FF_RESP_OK);
+    (void)warm_end(&g_d, 0);
+    check("warm_only_once_more", warm_as("alice") == FF_RESP_BUSY);
+    /* A program that wants the cameras on all the time, with a face in view. */
+    double on = 0.0, clock = 0.0;
+    while (clock < 3600e3) {
+        if (warm_as("alice") == FF_RESP_OK) {
+            g_d.warm.start_ms -= FF_WARM_CAP_MS; /* as if on until the cap */
+            on += FF_WARM_CAP_MS;
+            clock += FF_WARM_CAP_MS;
+            g_slept_ms += FF_WARM_CAP_MS;
+            (void)warm_end(&g_d, 0);
+        }
+        clock += 5000.0;
+        g_slept_ms += 5000.0;
+    }
+    printf("       on for %.0f s of an hour\n", on / 1000.0);
+    check("warm_on_a_quarter_of_the_time_at_most", on <= 0.25 * clock + FF_WARM_BURST * FF_WARM_CAP_MS);
+    g_d.cfg.warm_no_face_ms = FF_WARM_NO_FACE_MS;
+    g_d.warm_paid_ms = 0.0;
+    g_starts = 0;
+    get_cooldown_entry(&g_d, "alice", 0.0)->locked_out = 1;
+    check("warm_ignored_when_locked_out", warm_as("alice") == FF_RESP_LOCKED_OUT && g_starts == 0);
+    clear_lockout(&g_d, "alice");
+    check("warm_unknown_user", warm_as("nobody-here") == FF_RESP_NOT_ENROLLED && warm_as("../x") == FF_RESP_DENIED);
+
+    printf("=== Other requests meanwhile ===\n");
+    const struct passwd *pw = getpwuid(getuid());
+    snprintf(me, sizeof(me), "%s", pw ? pw->pw_name : "root");
+    snprintf(path, sizeof(path), "%s/%s.cam", dir, me);
+    (void)ff_campin_save(path, RGB_P, IR_P);
+    struct ff_template_store t;
+    char from[160], to[256];
+    snprintf(from, sizeof(from), "%s/alice.fftpl", dir);
+    snprintf(to, sizeof(to), "%s/%s.fftpl", dir, me);
+    if (ff_templates_load(from, &t) != 0 || ff_templates_save(to, &t) != 0) abort();
+    if (getuid() != 0) check("warm_only_for_oneself", ask(FF_REQ_WARM, "root", NULL) == FF_RESP_DENIED && !g_d.warm.started);
+    double took = 0.0;
+    g_start_ms = 400;
+    check("warm_answered_at_once", ask(FF_REQ_WARM, me, &took) == FF_RESP_OK && took < 200.0);
+    check("status_does_not_wait", ask(FF_REQ_STATUS, me, &took) == FF_RESP_OK && took < 200.0);
+    check("cancel_does_not_wait", ask(FF_REQ_CANCEL, me, &took) == FF_RESP_CANCELLED && took < 200.0);
+    script(); FRAMES(1, .sim = .87f, .pause_ms = LATER); FRAMES(8, .sim = .87f);
+    g_first_t = ff_now_ms() + 1000.0;
+    check("verify_while_still_opening", ask(FF_REQ_VERIFY, me, &took) == FF_RESP_OK && g_starts == 1 && took < 3000.0);
+    check("cameras_off_after_verify", !g_cams_on && !g_d.warm.started);
+    int starts = g_starts;
+    check("warm_right_behind_its_verify_is_dropped", ask(FF_REQ_WARM, me, NULL) == FF_RESP_BUSY && g_starts == starts && !g_cams_on);
+    g_d.verify_end_ms = 0.0;
+    g_first_t = 0.0;
+    double cold_ms = 0.0, both_ms = 0.0;
+    script(); FRAMES(8, .sim = .87f);
+    int cold = ask(FF_REQ_VERIFY, me, &cold_ms);
+    g_d.verify_end_ms = 0.0;
+    g_d.warm_paid_ms = 0.0;
+    g_starts = 0;
+    (void)ask(FF_REQ_WARM, me, NULL);
+    script(); FRAMES(1, .sim = .87f, .pause_ms = LATER); FRAMES(8, .sim = .87f);
+    g_first_t = ff_now_ms() + 1000.0;
+    int both = ask(FF_REQ_VERIFY, me, &both_ms);
+    printf("       cold %.0f ms, warm request just before %.0f ms\n", cold_ms, both_ms);
+    check("key_press_first_is_no_slower_than_cold", cold == FF_RESP_OK && both == FF_RESP_OK && g_starts == 1 &&
+          both_ms < cold_ms + 50.0);
+    g_start_ms = 0;
+    g_first_t = 0.0;
+    rewarm();
+    script(); FRAMES(8, .sim = .87f);
+    check("verify_for_somebody_else", ask(FF_REQ_VERIFY, me, NULL) == FF_RESP_OK && g_starts == 2 && !g_cams_on);
+
+    hang_up();
+    (void)unlink(path);
+    (void)unlink(to);
+    (void)unlink(cam);
 }
 
 static void presence_is(const char *name, int want) {
@@ -363,6 +732,7 @@ static void test_presence(void) {
 }
 
 int main(void) {
+    g_main = pthread_self();
     char dir[] = "/tmp/fastface-verify-XXXXXX";
     if (!mkdtemp(dir)) return 1;
     if (!freopen("/dev/null", "w", stderr)) return 1; /* daemon log */
@@ -406,6 +776,32 @@ int main(void) {
     script(); FRAMES(8, .sim = .87f, .bystander = 1);
     expect("owner_with_someone_behind", 0, FF_RESP_OK, 3);
 
+    printf("=== Colour image arriving after its infrared image ===\n");
+    script(); FRAMES(1, .sim = .87f, .colour = FF_VP_NO_COLOUR); FRAMES(1, .sim = .87f, .late = 1); FRAMES(6, .sim = .87f);
+    expect("late_colour_image_counts", 0, FF_RESP_OK, 4);
+    check("infrared_image_checked_once", g_late_wanted && g_ir_looks == 3);
+    script(); FRAMES(1, .sim = .87f, .colour = FF_VP_NO_COLOUR); FRAMES(1, .sim = .87f, .late = 1); FRAMES(1, .sim = .87f);
+    expect("still_three_different_images", 0, FF_RESP_TIMEOUT, 0);
+    script(); FRAMES(4, .sim = .62f, .colour = FF_VP_DARK); FRAMES(1, .sim = .62f, .late = 1);
+    expect("late_image_does_not_finish_a_dark_check", 0, FF_RESP_TIMEOUT, 0);
+    script(); FRAMES(1, .sim = .05f, .colour = FF_VP_NO_COLOUR); FRAMES(1, .sim = .87f, .late = 1); FRAMES(2, .sim = .87f);
+    expect("late_image_keeps_the_first_verdict", 0, FF_RESP_TIMEOUT, 0);
+    script(); FRAMES(1, .sim = .05f, .colour = FF_VP_NO_COLOUR); FRAMES(1, .sim = .87f, .late = 1, .skipped = 1); FRAMES(2, .sim = .87f);
+    expect("unseen_infrared_image_is_checked", 0, FF_RESP_OK, 4);
+    check("nothing_reused_after_a_skip", g_ir_looks == 4);
+    script(); FRAMES(1, .sim = .87f, .colour = FF_VP_NO_COLOUR); FRAMES(1, .sim = .87f, .colour = FF_VP_LIT_NO_FACE, .late = 1); FRAMES(2, .sim = .87f);
+    expect("late_image_without_a_face_does_not_count", 0, FF_RESP_TIMEOUT, 0);
+
+    printf("=== Cameras go off, but the answer does not wait ===\n");
+    g_stop_ms = 300;
+    script(); FRAMES(8, .sim = .87f);
+    expect("accepted", 0, FF_RESP_OK, 3);
+    check("answer_before_cameras_are_off", g_cams_on_at_answer && !g_cams_on);
+    script(); FRAMES(12, .sim = .05f);
+    expect("refused", 0, FF_RESP_NO_MATCH, 0);
+    check("refusal_waits_for_cameras", !g_cams_on_at_answer);
+    g_stop_ms = 0;
+
     printf("=== Nobody else does ===\n");
     script(); FRAMES(20, .sim = .05f);
     expect("stranger", 0, FF_RESP_NO_MATCH, 0);
@@ -436,6 +832,8 @@ int main(void) {
     expect("dark_switched_off", 0, FF_RESP_TIMEOUT, 0);
     expect("dark_switched_off_client_asks", FF_FLAG_ALLOW_DARK_IR, FF_RESP_TIMEOUT, 0);
     g_d.config_flags = defaults;
+
+    test_warm(dir);
 
     printf("=== Lockout ===\n");
     script(); FRAMES(12, .sim = .05f);
@@ -487,6 +885,7 @@ int main(void) {
     expect("not_asked_for", 0, FF_RESP_OK, 3);
     script(); FRAMES(60, .sim = .87f);
     expect("looking_is_not_enough", FF_FLAG_HEAD_TURN, FF_RESP_TIMEOUT, 0);
+    check("no_late_images_with_extra_steps", !g_late_wanted);
     script(); FRAMES(4, .sim = .87f, .posed = 1); TURN(.35f, .sim = .87f);
     expect("turn", FF_FLAG_HEAD_TURN, FF_RESP_OK, 14);
     script(); TURN(-.35f, .sim = .87f);
