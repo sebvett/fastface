@@ -69,6 +69,8 @@ struct ff_liveness_result {
     float    ir_glare;        /* fraction of saturated IR pixels (>=250) */
     float    ir_spec_peak;    /* fraction of localized IR specular peaks */
     float    cross_spec;      /* RGB vs IR reflectance consistency [0..1] */
+    float    contrast_score;  /* parts of the score, for the log: contrast and texture [0..1] */
+    float    texture_score;
     float    motion_score;    /* temporal micro-motion / parallax [0..1] */
     float    eye_delta;       /* max eye-region intensity dip (blink cue) */
     int      blink_seen;      /* 1 if natural blink fast-confirm observed */

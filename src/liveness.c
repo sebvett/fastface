@@ -692,6 +692,8 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
     out->ir_glare = ir_glare;
     out->ir_spec_peak = ir_spec_peak;
     out->cross_spec = rgb_valid ? cross_spec : 0.0f;
+    out->contrast_score = contrast_s;
+    out->texture_score = texture_s;
     out->motion_score = motion_score;
     out->eye_delta = clampf(eye_max_dip, 0.0f, 1.0f);
     out->blink_seen = ctx->blink_seen;

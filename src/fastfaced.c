@@ -391,6 +391,46 @@ static void cameras_off_async(struct ff_daemon *d, struct ff_cam_ring *ring) {
     free(ring);
 }
 
+/* Averages over the frames of one verify, for the log: why was the liveness score what it was? */
+struct live_log {
+    unsigned n, lit;
+    double px, side, ir, room_ir, room_rgb, contrast, texture, cross, motion;
+};
+
+/* How unevenly the face is lit: -1 (all light on the left of the image) to 1 (right). */
+static float side_light(const struct ff_frame_pair *fp, const struct ff_face_det *f) {
+    if (!isfinite(f->x) || !isfinite(f->y) || !isfinite(f->w) || !isfinite(f->h)) return 0.0f;
+    int x0 = (int)fmaxf(f->x, 0.0f), x1 = (int)fminf(f->x + f->w, (float)fp->ir_w);
+    int y0 = (int)fmaxf(f->y, 0.0f), y1 = (int)fminf(f->y + f->h, (float)fp->ir_h);
+    int half = (x1 - x0) / 2;
+    double left = 0.0, right = 0.0;
+    for (int y = y0; y < y1; y += 2) {
+        const uint8_t *row = fp->ir + (size_t)y * fp->ir_bytesperline;
+        for (int i = 0; i < half; i += 2) {
+            left += row[x0 + i];
+            right += row[x1 - 1 - i];
+        }
+    }
+    return left + right > 0.0 ? (float)((right - left) / (left + right)) : 0.0f;
+}
+
+static void live_log_add(struct live_log *g, const struct ff_frame_pair *fp, const struct ff_face_det *f,
+                         const struct ff_liveness_result *lr, int lit) {
+    g->n++;
+    g->px += f->w;
+    g->side += side_light(fp, f);
+    g->ir += lr->ir_mean;
+    g->room_ir += fp->ir_luma;
+    g->contrast += lr->contrast_score;
+    g->texture += lr->texture_score;
+    g->motion += lr->motion_score;
+    if (lit) {
+        g->lit++;
+        g->room_rgb += fp->rgb_luma;
+        g->cross += lr->cross_spec;
+    }
+}
+
 /* Time the computer has spent suspended since it was started. */
 static double suspended_ms(void) {
     struct timespec up, awake;
@@ -922,6 +962,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     enum ff_spoof_reason last_spoof = FF_SPOOF_NONE;
     struct ff_liveness_result last_lr;
     memset(&last_lr, 0, sizeof(last_lr));
+    struct live_log live = {0};
     uint32_t reason_counts[8] = {0};
 
     struct ff_face_det ir_dets[FF_MAX_DETS];
@@ -1065,6 +1106,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         last_reason = lr.reason;
         if (ff_vp_is_spoof(lr.reason)) last_spoof = lr.reason;
         last_lr = lr;
+        if (!repeat && lr.reason != FF_SPOOF_NO_RGB_FACE) live_log_add(&live, fp, ir_face, &lr, use_rgb);
         if ((unsigned)lr.reason < 8u) reason_counts[(unsigned)lr.reason]++;
         last_used_ir_only = use_rgb ? 0u : 1u;
 
@@ -1271,6 +1313,14 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                 req->user[0] ? req->user : "-", gd.face_ok_ms, gd.first_raised_ms, gd.last_hold_start_ms,
                 resp->latency_ms, gd.restarts, gd.frames, gd.raised, gd.no_face, gd.sim_low, gd.no_palm,
                 gd.rule_no, gd.src_rgb, gd.src_ir, gd.ir_fallback_hit, gd.ir_fallback);
+    }
+    if (live.n > 0 && !dry_run) {
+        double n = live.n, lit = live.lit ? live.lit : 1;
+        log_msg("verify live user=%s status=%u face=%.0fpx side=%+.2f face_ir=%.0f room_ir=%.0f room_rgb=%.0f "
+                "contrast=%.2f texture=%.2f cross=%.2f motion=%.2f best=%.3f last=%.3f blink=%d n=%u lit=%u",
+                req->user, resp->status, live.px / n, live.side / n, live.ir / n, live.room_ir / n,
+                live.room_rgb / lit, live.contrast / n, live.texture / n, live.cross / lit, live.motion / n,
+                best_live, last_lr.live_score, blink_seen, live.n, live.lit);
     }
     if (saw_face && (resp->status != FF_RESP_OK || resp->frames_used > 10u || resp->latency_ms > 1500u)) {
         log_msg("verify diag user=%s last_reason=%s ir_mean=%.1f ir_std=%.1f ir_lap=%.2f glare=%.2f spec=%.2f xspec=%.2f "
