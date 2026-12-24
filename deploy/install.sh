@@ -57,6 +57,10 @@ else
     exit 1
 fi
 
+for page in "$REPO_DIR"/man/*.1 "$REPO_DIR"/man/*.8; do
+    install -D -m 0644 "$page" "/usr/local/share/man/man${page##*.}/${page##*/}"
+done
+
 # Palm detector for the raised hand, a default step for sudo (checked against the pinned hash).
 if [[ -f "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" ]]; then
     if echo "78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c  $REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" | sha256sum -c --status; then

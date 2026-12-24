@@ -1,0 +1,43 @@
+.TH FASTFACE\-HUD 1 "2026-12-24" "fastface 0.2.0" "fastface Manual"
+.SH NAME
+fastface\-hud \- on\-screen overlay for fastface, and "Lock when away"
+.SH SYNOPSIS
+.B fastface\-hud
+.SH DESCRIPTION
+Runs in a Wayland session and shows the progress of a face authentication
+request, with the program and command asking for it.
+Enter confirms when that step is required; Esc cancels.
+The program name shown is a hint only, as any process can rename itself.
+.PP
+Normally started as a user service:
+.PP
+.RS
+.B systemctl \-\-user enable \-\-now fastface\-hud.service
+.RE
+.SS Lock when away
+When switched on in System Settings, the HUD asks
+.BR fastfaced (8)
+from time to time whether you are still there, using the IR camera only.
+It locks the session after finding nobody 3 times in a row, or on seeing clearly
+only someone else.
+A face that is turned away or unclear does not lock, and neither does a busy
+camera or a stopped daemon.
+.SH FILES
+.TP
+.I $XDG_RUNTIME_DIR/fastface\-hud.sock
+Socket used by
+.BR pam_fastface (8).
+.TP
+.I ~/.config/fastface/settings.ini
+.B lockWhenAway
+(default false),
+.B awayCheckSeconds
+between checks (default 60, 5 to 3600) and
+.B awayNobodySeconds
+before checking again after finding nobody (default 10, 1 to 3600).
+Changes apply at once.
+.SH SEE ALSO
+.BR pam_fastface (8),
+.BR fastfaced (8)
+.SH AUTHOR
+Sebastian Vetterlein <dev@sebvett.uk>.

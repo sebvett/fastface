@@ -1,0 +1,168 @@
+.TH FASTFACE 1 "2026-12-24" "fastface 0.2.0" "fastface Manual"
+.SH NAME
+fastface \- set up, test and inspect fastface face authentication
+.SH SYNOPSIS
+.B fastface
+.I command
+.RI [ options ]
+.SH DESCRIPTION
+.B fastface
+is the command line tool for face authentication with an infrared (IR) and a
+colour (RGB) camera.
+Apart from
+.BR status ,
+its commands open the cameras and files directly, without the daemon.
+.PP
+.B setup
+and
+.B enroll
+write to your home directory.
+They do not change the face that unlocks the system; see
+.BR "INSTALLING A SETUP" .
+System Settings does both steps for you.
+.SH COMMANDS
+.TP
+.B discover
+Print the IR and RGB camera devices that would be used.
+.TP
+.BR status " [" \-\-user " \fIUSER\fR] [" \-\-socket " \fIPATH\fR]"
+Ask
+.BR fastfaced (8)
+for its model, cameras, flags and the number of enrolled templates.
+.I USER
+defaults to
+.BR $USER .
+Only root may ask about another user.
+.TP
+.BR setup " [\fIoptions\fR]"
+Guided setup: look at the centre, follow a circle with your head, lean back,
+lean in.
+Saves templates and camera calibration.
+.RS
+.TP
+.BI \-\-seconds " N"
+Length of the circle, 6 to 20.
+Other values give 8.
+.TP
+.BI \-\-store " FILE"
+Where to save the templates.
+.TP
+.BI \-\-cal\-file " FILE"
+Where to save the calibration.
+.TP
+.BI \-\-preview " FILE"
+Keep writing a preview image (PPM) to
+.IR FILE ,
+as System Settings does.
+.TP
+.BR \-\-save\-video ", " \-\-out\-dir " \fIDIR\fR"
+Also save the aligned face crops under
+.I DIR
+(default
+.IR data ).
+.TP
+.BR \-\-det\-model " \fIPATH\fR, " \-\-rec\-model " \fIPATH\fR"
+Use other detector or recognition models.
+.RE
+.TP
+.BR enroll " [\fIoptions\fR]"
+Capture templates only.
+Options:
+.BR \-\-store ,
+.BR \-\-det\-model ,
+.BR \-\-rec\-model ,
+.BI \-\-threads " N"
+(default 4),
+.BI \-\-dark\-thresh " V"
+(default 20).
+.TP
+.BR calibrate " [\fIoptions\fR]"
+Fit the camera calibration only.
+Needs both cameras.
+Options:
+.BI \-\-seconds " N"
+(default 10, also used below 3),
+.BR \-\-cal\-file ,
+.BR \-\-save\-video ,
+.BR \-\-out\-dir ,
+.BR \-\-det\-model .
+.TP
+.BR verify " [\fIoptions\fR]"
+Match the camera against the templates and print the timing and scores of each
+frame.
+.RS
+.TP
+.B \-\-dry\-run
+Check detection and liveness only, without templates.
+.TP
+.BI \-\-timeout " MS"
+Give up after
+.I MS
+milliseconds (default 2500).
+.TP
+.BI \-\-sim\-thresh " V"
+Similarity needed for a match (default 0.42).
+.TP
+.BR \-\-store ", " \-\-cal\-file ", " \-\-det\-model ", " \-\-rec\-model ", " \-\-threads ", " \-\-dark\-thresh
+As above.
+.RE
+.TP
+.BR record " \fIlabel seconds\fR [" \-\-note " \fITEXT\fR] [" \-\-out\-dir " \fIDIR\fR] [" \-\-det\-model " \fIPATH\fR]"
+Record a test clip of aligned face crops and liveness results to
+.IR DIR/label/ .
+.TP
+.BR seal\-templates " [" \-\-in " \fIFILE\fR] [" \-\-out " \fIFILE\fR]"
+Encrypt a template file with the TPM 2.0 through
+.BR systemd\-creds (1).
+The default output is the input name with
+.I .cred
+added.
+.TP
+.BR seal\-wallet " [" \-\-out " \fIFILE\fR]"
+Read a KWallet passphrase and seal it with the TPM, for the
+.B kwallet_hook
+option of
+.BR pam_fastface (8).
+The default output is
+.IR /var/lib/fastface/secrets/USER.kwallet.cred .
+.SH INSTALLING A SETUP
+After
+.BR "fastface setup" ,
+this installs the result for your user, after asking for your password:
+.PP
+.RS
+.nf
+pkexec /usr/libexec/fastface\-enroll\-helper install\-setup \\
+    "$HOME/.local/share/fastface"
+.fi
+.RE
+.SH EXIT STATUS
+0 on success (for
+.BR verify ,
+a match), 1 otherwise.
+.SH FILES
+.TP
+.I ~/.local/share/fastface/user.fftpl
+Templates written by
+.B setup
+and
+.BR enroll .
+.TP
+.I ~/.local/share/fastface/calibration.bin
+Calibration written by
+.B setup
+and
+.BR calibrate .
+.TP
+.I /var/lib/fastface/models/
+Models fetched by
+.BR fastface\-fetch\-models (8).
+.SH SEE ALSO
+.BR fastfaced (8),
+.BR pam_fastface (8),
+.BR fastface\-pam\-ctl (8),
+.BR fastface\-enroll\-helper (8),
+.BR fastface\-fetch\-models (8),
+.BR fastface\-hud (1)
+.SH AUTHOR
+Sebastian Vetterlein <dev@sebvett.uk>.

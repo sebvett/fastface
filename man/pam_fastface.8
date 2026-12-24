@@ -1,0 +1,138 @@
+.TH "PAM_FASTFACE" "8" "2026\-12\-24" "fastface 0.2.0" "fastface Manual"
+.\" Laid out like the Linux-PAM module pages.
+.nh
+.ad l
+.SH "NAME"
+pam_fastface \- PAM module for face authentication
+.SH "SYNOPSIS"
+.HP \w'\fBpam_fastface\&.so\fR\ 'u
+\fBpam_fastface\&.so\fR [factors=\fIlist\fR] [timeout=\fIms\fR] [socket=\fIpath\fR] [no_hud] [kwallet_hook] [no_ssh_bypass] [debug]
+.SH "DESCRIPTION"
+.PP
+The pam_fastface module authenticates the user by face, using an infrared and a
+colour camera through the
+\fBfastfaced\fR(8)
+daemon\&. Further steps, such as a fingerprint or a raised hand, can be required
+in addition to the face\&.
+.PP
+The module never denies access by itself\&. If a step fails, times out or is
+cancelled, or the daemon is not running, it returns \fBPAM_IGNORE\fR and the
+rest of the stack (normally the password) decides\&. Remote and SSH sessions are
+ignored unless \fBno_ssh_bypass\fR is given\&.
+.PP
+\fBfastface\-pam\-ctl\fR(8)
+writes the PAM configuration for this module\&. Keep a root shell open while
+changing PAM files by hand\&.
+.SH "OPTIONS"
+.PP
+factors=\fIlist\fR
+.RS 4
+Comma separated steps, all required, in any order:
+\fBface\fR (always required),
+\fBfinger\fR (checked with \fBfprintd\-verify\fR(1)),
+\fBhand\fR (an open hand raised beside the face),
+\fBturn\fR (a turn of the head) and
+\fBenter\fR (the Enter key in \fBfastface\-hud\fR(1))\&.
+\fBenter\fR only shows that someone is present: software running as the user can
+fake it\&. The default is \fBface\fR\&. A list with no known step disables the
+module\&.
+.RE
+.PP
+timeout=\fIms\fR
+.RS 4
+Time allowed in milliseconds, 100 to 60000; the default is 2500\&. At least 8000
+is used with \fBturn\fR\&. Waiting for Enter alone has no time limit\&.
+.RE
+.PP
+socket=\fIpath\fR
+.RS 4
+The daemon socket\&. The default is
+/run/fastface/fastfaced\&.sock\&.
+.RE
+.PP
+no_hud
+.RS 4
+Do not contact \fBfastface\-hud\fR(1), for example on the lock screen\&.
+.RE
+.PP
+kwallet_hook
+.RS 4
+Set \fBPAM_AUTHTOK\fR to the TPM sealed KWallet passphrase\&.
+.RE
+.PP
+no_ssh_bypass
+.RS 4
+Also run for remote and SSH sessions (not recommended)\&.
+.RE
+.PP
+debug
+.RS 4
+Turns on debugging via \fBsyslog\fR(3)\&.
+.RE
+.PP
+confirm, gesture_confirm
+.RS 4
+Old forms of \fBfactors=face,enter\fR and \fBfactors=face,hand\fR\&.
+\fBfactors=\fR overrides them\&.
+.RE
+.PP
+race_fprintd
+.RS 4
+Retired and ignored\&.
+.RE
+.SH "MODULE TYPES PROVIDED"
+.PP
+Only the \fBauth\fR module type is provided\&. When the user's credentials are set
+after a login that did not use this module, it also clears the user's lockout\&.
+.SH "RETURN VALUES"
+.PP
+PAM_SUCCESS
+.RS 4
+Every required step passed\&. \fBpam_setcred\fR(3) always returns this\&.
+.RE
+.PP
+PAM_IGNORE
+.RS 4
+Anything else; the module has no say in the result of the stack\&.
+.RE
+.SH "FILES"
+.PP
+/run/fastface/fastfaced\&.sock
+.RS 4
+Socket of the daemon\&.
+.RE
+.PP
+/run/user/\fIuid\fR/fastface\-hud\&.sock
+.RS 4
+Socket of the on\-screen display\&.
+.RE
+.SH "EXAMPLES"
+.PP
+In /etc/pam\&.d/sudo:
+.PP
+.RS 4
+.nf
+auth  sufficient  pam_fastface\&.so factors=face,enter timeout=30000
+auth  include     password\-auth
+.fi
+.RE
+.PP
+In /etc/pam\&.d/kde\-face:
+.PP
+.RS 4
+.nf
+auth  [success=done default=bad]  pam_fastface\&.so no_hud timeout=4000
+auth  required                    pam_deny\&.so
+.fi
+.RE
+.SH "SEE ALSO"
+.PP
+\fBpam\&.conf\fR(5),
+\fBpam\&.d\fR(5),
+\fBpam\fR(8),
+\fBfastfaced\fR(8),
+\fBfastface\-pam\-ctl\fR(8),
+\fBfastface\fR(1)
+.SH "AUTHOR"
+.PP
+pam_fastface was written by Sebastian Vetterlein <dev@sebvett\&.uk>\&.

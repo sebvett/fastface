@@ -82,6 +82,11 @@ install -D -m 0644 deploy/fastface.sysusers %{buildroot}%{_sysusersdir}/fastface
 install -D -m 0755 build/pam_fastface.so %{buildroot}%{_libdir}/security/pam_fastface.so
 install -D -m 0644 deploy/uk.sebvett.fastface.policy %{buildroot}%{_datadir}/polkit-1/actions/uk.sebvett.fastface.policy
 
+# Manual pages (rpm compresses them, hence the wildcards in %files)
+for page in man/*.1 man/*.8; do
+    install -D -m 0644 "$page" "%{buildroot}%{_mandir}/man${page##*.}/${page##*/}"
+done
+
 # Runtime / state directories
 install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface
 install -d -m 0755 %{buildroot}%{_sharedstatedir}/fastface/models
@@ -137,10 +142,17 @@ make test
 %dir %{_sharedstatedir}/fastface
 %dir %{_sharedstatedir}/fastface/models
 %dir %{_sharedstatedir}/fastface/devices
+%{_mandir}/man1/fastface.1*
+%{_mandir}/man8/fastfaced.8*
+%{_mandir}/man8/pam_fastface.8*
+%{_mandir}/man8/fastface-pam-ctl.8*
+%{_mandir}/man8/fastface-enroll-helper.8*
+%{_mandir}/man8/fastface-fetch-models.8*
 
 %files hud
 %{_bindir}/fastface-hud
 %{_userunitdir}/fastface-hud.service
+%{_mandir}/man1/fastface-hud.1*
 
 %files kcm
 %{_libdir}/qt6/plugins/plasma/kcms/systemsettings/kcm_fastface.so

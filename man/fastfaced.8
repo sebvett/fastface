@@ -1,0 +1,105 @@
+.TH FASTFACED 8 "2026-12-24" "fastface 0.2.0" "fastface Manual"
+.SH NAME
+fastfaced \- fastface face authentication daemon
+.SH SYNOPSIS
+.B fastfaced
+.RI [ options ]
+.SH DESCRIPTION
+.B fastfaced
+keeps the face models loaded and answers requests on a Unix socket.
+The cameras are on only while a request is being handled.
+It runs as the unprivileged user
+.BR fastface ,
+normally as
+.BR fastfaced.service :
+.PP
+.RS
+.B systemctl enable \-\-now fastfaced.service
+.RE
+.PP
+Callers are identified by their socket credentials.
+A user may verify and check only themselves; only root may install or delete a
+face or clear a lockout.
+.PP
+After 3 failures in a row further attempts wait 1 second.
+After 5 rejected faces (no match or spoof) face authentication is locked for
+that user until they authenticate another way through a PAM service that uses
+.BR pam_fastface (8),
+or set up their face again.
+.SH OPTIONS
+.TP
+.BI \-\-socket " PATH"
+Socket to listen on (default
+.IR /run/fastface/fastfaced.sock ).
+.TP
+.BI \-\-store\-dir " DIR"
+Template directory (default
+.IR /var/lib/fastface/templates ).
+.TP
+.BI \-\-secrets\-dir " DIR"
+Sealed KWallet secrets (default
+.IR /var/lib/fastface/secrets ).
+.TP
+.BI \-\-devices\-dir " DIR"
+Record of the cameras each face was set up with (default
+.IR /var/lib/fastface/devices ).
+.TP
+.BI \-\-cal\-file " FILE"
+Camera calibration used when a user has none of their own (default
+.IR /var/lib/fastface/calibration.bin ).
+.TP
+.BI \-\-det\-model " PATH" "\fR, \fP" \-\-rec\-model " PATH" "\fR, \fP" \-\-palm\-model " PATH"
+Face detector, face recognition and palm detector models (ONNX).
+Without a palm model, requests needing a raised hand are refused.
+.TP
+.BI \-\-threads " N"
+Inference threads (default 4).
+.TP
+.BI \-\-ir " PATH" "\fR, \fP" \-\-rgb " PATH"
+Use these camera devices instead of finding them.
+.TP
+.BI \-\-dark\-thresh " V"
+RGB brightness below which only the IR camera is used (default 20).
+.TP
+.BI \-\-sim\-thresh " V"
+Similarity needed for a match (default 0.42).
+.TP
+.BI \-\-sim\-thresh\-ir " V"
+The same when only IR is used; never lower than
+.B \-\-sim\-thresh
+(default 0.42).
+.TP
+.B \-\-rec\-swap\-rb
+Swap red and blue for the recognition model.
+.TP
+.B \-\-tpm\-seal
+Seal newly saved templates with the TPM 2.0.
+Templates already sealed stay sealed without it.
+.TP
+.BR \-h ", " \-\-help
+Show help and exit.
+.SH EXIT STATUS
+0 after a clean shutdown, 1 if the models or socket cannot be opened, 2 for a
+bad option.
+.SH FILES
+.TP
+.I /var/lib/fastface/templates/USER.fftpl\fR[\fI.cred\fR]
+Enrolled templates, plain or TPM sealed.
+.TP
+.I /var/lib/fastface/devices/USER.cam\fR, \fIUSER.cal
+Cameras and calibration recorded at setup.
+.TP
+.I /var/lib/fastface/models/
+ONNX models.
+.TP
+.I /run/fastface/fastfaced.sock
+Request socket.
+.SH DIAGNOSTICS
+.B journalctl \-u fastfaced.service
+.SH SEE ALSO
+.BR fastface (1),
+.BR pam_fastface (8),
+.BR fastface\-enroll\-helper (8),
+.BR fastface\-fetch\-models (8)
+.SH AUTHOR
+Sebastian Vetterlein <dev@sebvett.uk>.

@@ -1,0 +1,79 @@
+.TH FASTFACE\-PAM\-CTL 8 "2026-12-24" "fastface 0.2.0" "fastface Manual"
+.SH NAME
+fastface\-pam\-ctl \- turn fastface on or off in the system's PAM configuration
+.SH SYNOPSIS
+.B /usr/libexec/fastface\-pam\-ctl
+.IR command " [" argument ]
+.SH DESCRIPTION
+Writes the PAM files for sudo and polkit, the KDE lock screen and Plasma Login.
+The original files are backed up the first time, and restored by
+.BR disable .
+Commands that change anything need root
+.RB ( sudo " or " pkexec ).
+.SH COMMANDS
+A
+.I target
+is
+.B sudo
+(sudo and polkit),
+.B lock
+(lock screen),
+.B login
+(Plasma Login) or
+.BR all ,
+the default.
+.TP
+.BR status " [\fItarget\fR]"
+Print
+.B enabled
+(exit 0) or
+.B disabled
+(exit 1).
+.TP
+.BR enable " [\fItarget\fR]"
+Configure fastface for the target, start
+.B fastfaced.service
+and disable the units of irlume, if present.
+.TP
+.BR disable " [\fItarget\fR]"
+Restore the backed up configuration.
+.TP
+.BI factors " list"
+Set the steps for sudo and polkit: a comma separated list of
+.BR face ", " finger ", " hand ", " turn " and " enter ,
+described in
+.BR pam_fastface (8).
+The face is always required.
+.TP
+.B factors\-status
+Print the current steps (default
+.BR face,enter ).
+.TP
+.BI normalize " list"
+Print the canonical form of a list, or fail.
+.TP
+.B forget\-face
+Reset
+.B Face
+as the saved unlock method of users' KDE lock screens.
+.SH EXAMPLES
+.nf
+sudo /usr/libexec/fastface\-pam\-ctl enable sudo
+sudo /usr/libexec/fastface\-pam\-ctl factors face,hand
+.fi
+.SH FILES
+.TP
+.I /etc/pam.d/{sudo,polkit\-1,kde,kde\-face,plasmalogin}
+.TP
+.I /etc/xdg/kscreenlockerrc
+.TP
+.I /var/lib/fastface/factors
+The chosen steps.
+.TP
+.I /var/lib/fastface/pam\-backup\-*
+The original configuration.
+.SH SEE ALSO
+.BR pam_fastface (8),
+.BR fastface (1)
+.SH AUTHOR
+Sebastian Vetterlein <dev@sebvett.uk>.
