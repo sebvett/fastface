@@ -147,12 +147,16 @@ make test
 %{_datadir}/applications/kcm_fastface.desktop
 
 %changelog
-* Wed Dec 23 2026 Sebastian Vetterlein <dev@sebvett.uk> - 0.2.0-1
+* Thu Dec 24 2026 Sebastian Vetterlein <dev@sebvett.uk> - 0.2.0-1
 - Security: changing the enrolled face now needs authentication; the daemon no longer runs as root
 - Security: every accepted frame must match the owner, look live and be seen by both cameras
 - Security: face unlock uses only the cameras it was set up with; lockout after 5 failed matches
 - Changed: sudo and admin prompts ask for face and raised hand by default, not the Enter key
 - New: first face setup ends by asking how sudo and admin prompts should be approved
+- New: the camera starts as the display of a locked laptop wakes, so most of the wait is over before you unlock
+- New: faster face check from cold
+- New: "Lock when away", off by default (experimental)
+- Fixed: the Delete confirmation in System Settings opened out of view
 - New: raised hand, head turn and fingerprint steps for sudo and admin prompts, always on top of the face
 - New: Esc cancels at every step
 - New: guided face setup with live preview
