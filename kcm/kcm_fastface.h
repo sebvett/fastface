@@ -63,6 +63,8 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(bool sudoEnabled READ sudoEnabled NOTIFY pamChanged)
     Q_PROPERTY(bool pamBusy READ pamBusy NOTIFY pamBusyChanged)
     Q_PROPERTY(QString factors READ factors NOTIFY factorsChanged)
+    /* Last step of a first face setup: choose the steps for sudo and admin prompts. */
+    Q_PROPERTY(bool setupChoice READ setupChoice NOTIFY setupChoiceChanged)
 
     Q_PROPERTY(quint32 flagAllowDarkIr READ flagAllowDarkIr CONSTANT)
     Q_PROPERTY(quint32 flagRaceFprintd READ flagRaceFprintd CONSTANT)
@@ -139,6 +141,8 @@ public:
     Q_INVOKABLE void setPamEnabled(bool enabled);
     Q_INVOKABLE void setTargetEnabled(const QString &target, bool enabled);
     Q_INVOKABLE void setFactors(const QString &factors);
+    Q_INVOKABLE void finishSetupChoice(const QString &factors);
+    bool setupChoice() const { return m_setupChoice; }
     bool pamEnabled() const;
     bool lockEnabled() const;
     bool loginEnabled() const;
@@ -158,6 +162,7 @@ Q_SIGNALS:
     void pamChanged();
     void pamBusyChanged();
     void factorsChanged();
+    void setupChoiceChanged();
 
 private Q_SLOTS:
     void onSocketConnected();
@@ -217,7 +222,9 @@ private:
     bool m_loginEnabled = false;
     bool m_sudoEnabled = false;
     bool m_pamBusy = false;
-    QString m_factors = QStringLiteral("face,enter");
+    bool m_setupChoice = false;
+    void setSetupChoice(bool value);
+    QString m_factors = QStringLiteral("face,hand");
     static bool pamFileUsesFastface(const QString &path);
     void readPamState();
     void runPamCtl(const QStringList &args, const QString &okMessage);

@@ -10,6 +10,8 @@ FACTORS_FILE="/var/lib/fastface/factors"
 # Retired system-wide head turn setting; the turn is now a step in FACTORS_FILE.
 FACE_CHECK_FILE="/var/lib/fastface/face-check"
 PALM_MODEL="/var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx"
+# Not enter: any program running as the user can fake that key press.
+DEFAULT_FACTORS="face,hand"
 
 if [[ -f /usr/lib64/security/pam_fastface.so ]]; then
     PAM_SO="/usr/lib64/security/pam_fastface.so"
@@ -59,6 +61,13 @@ ensure_backup() {
         if [[ ! -f "$BACKUP_DIR/kscreenlockerrc" && -f /etc/xdg/kscreenlockerrc ]] && ! grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
             cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"
         fi
+    fi
+}
+
+require_palm_model() {
+    if [[ "$1" == *hand* && ! -s "$PALM_MODEL" ]]; then
+        echo "ERROR: palm model missing ($PALM_MODEL); run fastface-fetch-models first" >&2
+        exit 1
     fi
 }
 
@@ -303,7 +312,7 @@ current_factors() {
     local f=""
     [[ -f "$FACTORS_FILE" ]] && f="$(normalize_factors "$(tr -d '[:space:]' < "$FACTORS_FILE")" 2>/dev/null || true)"
     if [[ -z "$f" ]]; then
-        if [[ -f "$GESTURE_FLAG" ]]; then f="face,hand"; else f="face,enter"; fi
+        f="$DEFAULT_FACTORS"
     fi
     echo "$f"
 }
@@ -345,6 +354,8 @@ enable)
         all|lock|login|sudo) ;;
         *) echo "Usage: $0 enable [lock|login|sudo]" >&2; exit 2 ;;
     esac
+    # Before anything changes: without the model every prompt would fall back to the password.
+    if [[ "$TARGET" == all || "$TARGET" == sudo ]]; then require_palm_model "$(current_factors)"; fi
     ensure_backup
     for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
         systemctl disable --now "$u" 2>/dev/null || true
@@ -410,10 +421,7 @@ factors)
         echo "       (comma-separated); the face is always required." >&2
         exit 2
     fi
-    if [[ "$F" == *hand* && ! -s "$PALM_MODEL" ]]; then
-        echo "ERROR: palm model missing ($PALM_MODEL); run fastface-fetch-models first" >&2
-        exit 1
-    fi
+    require_palm_model "$F"
     if [[ "$F" == *finger* && ! -x /usr/bin/fprintd-verify ]]; then
         echo "ERROR: fprintd-verify not installed; fingerprint step unavailable" >&2
         exit 1

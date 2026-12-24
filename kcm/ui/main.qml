@@ -68,7 +68,12 @@ Kirigami.ScrollablePage {
     }
 
     /* Steps for sudo and admin prompts on top of the face, which is always required. */
-    readonly property var steps: (kcm.factors || "face,enter").split(",")
+    readonly property var steps: (kcm.factors || "face,hand").split(",")
+
+    readonly property bool idle: !kcm.calibrating && !kcm.pamBusy && !kcm.setupChoice
+
+    /* Picked in the last step of a first face setup, not saved yet. */
+    property string setupFactors: kcm.factors
 
     function hasStep(name) {
         return steps.indexOf(name) >= 0;
@@ -157,11 +162,38 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /* Not a FormRadioDelegate: it puts the description under the button, not the text. */
+    component ChoiceRow: FormCard.FormTextDelegate {
+        id: choiceRow
+        required property string value
+        visible: kcm.setupChoice
+        enabled: !kcm.pamBusy
+        Accessible.role: Accessible.RadioButton
+        Accessible.checkable: true
+        Accessible.checked: root.setupFactors === value
+        leading: QQC2.RadioButton {
+            checked: root.setupFactors === choiceRow.value
+            focusPolicy: Qt.NoFocus
+            Accessible.ignored: true
+            onClicked: {
+                checked = Qt.binding(() => root.setupFactors === choiceRow.value);
+                choiceRow.clicked();
+            }
+        }
+        leadingPadding: Kirigami.Units.largeSpacing
+        onClicked: root.setupFactors = value
+    }
+
     component StepDelegate: SwitchRow {
         required property string step
         on: root.hasStep(step)
-        enabled: kcm.sudoEnabled && !kcm.calibrating && !kcm.pamBusy
+        enabled: kcm.sudoEnabled && root.idle
         onSwitched: root.toggleStep(step)
+    }
+
+    Connections {
+        target: kcm
+        function onSetupChoiceChanged() { root.setupFactors = kcm.factors; }
     }
 
     ColumnLayout {
@@ -195,7 +227,8 @@ Kirigami.ScrollablePage {
             Layout.topMargin: Kirigami.Units.largeSpacing
             Layout.leftMargin: Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
-            visible: kcm.connected && kcm.lastMessage.length > 0
+            /* "Ready to use" waits for the last step of setup; errors do not. */
+            visible: kcm.connected && kcm.lastMessage.length > 0 && !(kcm.setupChoice && kcm.lastStatus === 0)
             type: root.resultMessageType(kcm.lastStatus)
             text: root.formattedStatusMessage()
         }
@@ -384,8 +417,38 @@ Kirigami.ScrollablePage {
                 }
             }
 
+            /* First setup only: how much sudo and admin prompts should ask for. */
+            FormCard.FormDelegateSeparator { above: templateRow; below: choiceTitle; visible: kcm.setupChoice }
+
+            FormCard.FormTextDelegate {
+                id: choiceTitle
+                visible: kcm.setupChoice
+                textItem.font.bold: true
+                text: i18n("Approve sudo and admin prompts with")
+                description: kcm.sudoEnabled ? "" : i18n("Applies once you turn them on below")
+            }
+
+            ChoiceRow {
+                value: "face"
+                text: i18n("Face only")
+                description: i18n("Approves any prompt while you look at the screen")
+            }
+
+            ChoiceRow {
+                value: "face,hand"
+                text: i18n("Face and raised hand (recommended)")
+                description: i18n("Requires an open hand beside your face, which programs can't fake")
+            }
+
+            ChoiceRow {
+                id: strictChoice
+                value: "face,hand,turn"
+                text: i18n("Face, raised hand and head turn")
+                description: i18n("Adds a head turn against flat photos (untested on real prints or masks)")
+            }
+
             FormCard.FormDelegateSeparator {
-                above: kcm.calibrating ? calGuideDelegate : templateRow
+                above: kcm.calibrating ? calGuideDelegate : kcm.setupChoice ? strictChoice : templateRow
                 below: faceActionsRow
             }
 
@@ -400,14 +463,14 @@ Kirigami.ScrollablePage {
                     QQC2.Button {
                         text: i18n("Test")
                         icon.name: "checkmark"
-                        enabled: kcm.connected && !kcm.busy && !kcm.calibrating && (kcm.enrolledIr > 0 || kcm.enrolledRgb > 0)
+                        enabled: kcm.connected && !kcm.busy && !kcm.calibrating && !kcm.setupChoice && (kcm.enrolledIr > 0 || kcm.enrolledRgb > 0)
                         onClicked: kcm.testVerify()
                     }
 
                     QQC2.Button {
                         text: i18n("Delete")
                         icon.name: "edit-delete"
-                        enabled: kcm.connected && !kcm.busy && !kcm.calibrating && (kcm.enrolledIr > 0 || kcm.enrolledRgb > 0)
+                        enabled: kcm.connected && !kcm.busy && !kcm.calibrating && !kcm.setupChoice && (kcm.enrolledIr > 0 || kcm.enrolledRgb > 0)
                         onClicked: deleteDialog.open()
                     }
 
@@ -423,6 +486,17 @@ Kirigami.ScrollablePage {
                     }
 
                     QQC2.Button {
+                        readonly property bool changed: root.setupFactors !== kcm.factors
+                        visible: kcm.setupChoice
+                        highlighted: true
+                        text: changed ? i18n("Apply") : i18n("Done")
+                        icon.name: changed ? "dialog-password" : "dialog-ok"
+                        enabled: !kcm.busy && !kcm.pamBusy
+                        onClicked: kcm.finishSetupChoice(root.setupFactors)
+                    }
+
+                    QQC2.Button {
+                        visible: !kcm.setupChoice
                         text: kcm.calibrating ? i18n("Stop") : i18n("Set Up Face")
                         icon.name: kcm.calibrating ? "process-stop" : "camera-web"
                         enabled: kcm.connected && !kcm.busy
@@ -441,7 +515,7 @@ Kirigami.ScrollablePage {
             FormCard.FormTextDelegate {
                 id: lockSwitch
                 text: i18n("Lock screen")
-                enabled: !kcm.calibrating && !kcm.pamBusy
+                enabled: root.idle
                 onClicked: kcm.setTargetEnabled("lock", !kcm.lockEnabled)
                 trailing: QQC2.Switch {
                     checked: kcm.lockEnabled
@@ -458,7 +532,7 @@ Kirigami.ScrollablePage {
             FormCard.FormTextDelegate {
                 id: loginSwitch
                 text: i18n("Login")
-                enabled: !kcm.calibrating && !kcm.pamBusy
+                enabled: root.idle
                 onClicked: kcm.setTargetEnabled("login", !kcm.loginEnabled)
                 trailing: QQC2.Switch {
                     checked: kcm.loginEnabled
@@ -476,7 +550,7 @@ Kirigami.ScrollablePage {
                 id: sudoSwitch
                 text: i18n("sudo and admin prompts")
                 description: i18n("sudo, PolicyKit")
-                enabled: !kcm.calibrating && !kcm.pamBusy
+                enabled: root.idle
                 onClicked: kcm.setTargetEnabled("sudo", !kcm.sudoEnabled)
                 trailing: QQC2.Switch {
                     checked: kcm.sudoEnabled

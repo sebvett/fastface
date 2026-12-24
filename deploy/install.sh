@@ -57,7 +57,7 @@ else
     exit 1
 fi
 
-# Optional: palm detector for raised-hand confirmation (checked against the pinned hash).
+# Palm detector for the raised hand, a default step for sudo (checked against the pinned hash).
 if [[ -f "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" ]]; then
     if echo "78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c  $REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" | sha256sum -c --status; then
         install -m 0644 "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" /var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx
@@ -65,6 +65,10 @@ if [[ -f "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" ]]; then
         echo "ERROR: SHA-256 mismatch for models/palm_detection_mediapipe_2023feb.onnx" >&2
         exit 1
     fi
+else
+    echo "ERROR: $REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx missing" >&2
+    echo "       Run: FASTFACE_MODEL_DIR=models ./deploy/fastface-fetch-models" >&2
+    exit 1
 fi
 
 echo "[2/7] Checking enrolled face data for user '$TARGET_USER'..."
@@ -140,15 +144,8 @@ else
 fi
 
 echo "[6/7] Installing fastface PAM configs..."
-# Keep the chosen steps (fastface-pam-ctl factors ...) across reinstalls.
-FACTORS="face,enter"
-if [[ -f /var/lib/fastface/factors ]]; then
-    if NORM="$(bash "$REPO_DIR/deploy/fastface-pam-ctl" normalize "$(tr -d '[:space:]' < /var/lib/fastface/factors)" 2>/dev/null)"; then
-        FACTORS="$NORM"
-    fi
-elif [[ -f /var/lib/fastface/gesture-confirm ]]; then
-    FACTORS="face,hand"
-fi
+# The chosen steps (fastface-pam-ctl factors ...), or the default: face and raised hand.
+FACTORS="$(bash "$REPO_DIR/deploy/fastface-pam-ctl" factors-status)"
 PAM_SUDO="/usr/local/lib64/security/pam_fastface.so factors=$FACTORS timeout=30000"
 PAM_POLKIT="/usr/local/lib64/security/pam_fastface.so factors=$FACTORS timeout=30000"
 PAM_KDE_FACE="/usr/local/lib64/security/pam_fastface.so no_hud timeout=4000"

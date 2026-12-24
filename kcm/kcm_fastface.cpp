@@ -284,7 +284,7 @@ void FastfaceKcm::readPamState()
     m_lockEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/kde-face"));
     m_loginEnabled = pamFileUsesFastface(QStringLiteral("/etc/pam.d/plasmalogin"));
     m_sudoEnabled = false;
-    m_factors = QStringLiteral("face,enter");
+    m_factors = QStringLiteral("face,hand");
 
     bool factorsFromSudo = false;
     QFile sudoPam(QStringLiteral("/etc/pam.d/sudo"));
@@ -303,8 +303,9 @@ void FastfaceKcm::readPamState()
             } else if (line.contains(QStringLiteral("gesture_confirm"))) {
                 m_factors = QStringLiteral("face,hand");
                 factorsFromSudo = true;
-            } else if (!line.contains(QStringLiteral(" confirm"))) {
-                m_factors = QStringLiteral("face");
+            } else {
+                m_factors = line.contains(QStringLiteral(" confirm")) ? QStringLiteral("face,enter")
+                                                                      : QStringLiteral("face");
                 factorsFromSudo = true;
             }
             break;
@@ -346,6 +347,24 @@ void FastfaceKcm::setFactors(const QString &factors)
     runPamCtl({ QStringLiteral("factors"), factors }, QString());
 }
 
+void FastfaceKcm::setSetupChoice(bool value)
+{
+    if (m_setupChoice != value) {
+        m_setupChoice = value;
+        Q_EMIT setupChoiceChanged();
+    }
+}
+
+void FastfaceKcm::finishSetupChoice(const QString &factors)
+{
+    if (factors == m_factors) {
+        setSetupChoice(false); /* nothing to change, so no password prompt */
+    } else {
+        /* Closes the step once saved; stays open if cancelled. */
+        runPamCtl({ QStringLiteral("factors"), factors }, i18n("Face set up and ready to use."));
+    }
+}
+
 /* PAM changes are root-only and go through pkexec + polkit (auth_admin). Afterwards
  * re-read each PAM file so switches reflect what is actually configured. */
 void FastfaceKcm::runPamCtl(const QStringList &args, const QString &okMessage)
@@ -361,7 +380,7 @@ void FastfaceKcm::runPamCtl(const QStringList &args, const QString &okMessage)
         : QStringLiteral("/usr/local/libexec/fastface-pam-ctl");
     auto *proc = new QProcess(this);
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, proc, okMessage](int exitCode, QProcess::ExitStatus st) {
+            this, [this, proc, args, okMessage](int exitCode, QProcess::ExitStatus st) {
         const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
         proc->deleteLater();
         m_pamBusy = false;
@@ -370,6 +389,9 @@ void FastfaceKcm::runPamCtl(const QStringList &args, const QString &okMessage)
         if (st == QProcess::NormalExit && exitCode == 0) {
             m_lastMessage = okMessage;
             m_lastStatus = static_cast<int>(FF_RESP_OK);
+            if (args.first() == QLatin1String("factors")) {
+                setSetupChoice(false);
+            }
         } else if (exitCode == 126 || exitCode == 127) {
             m_lastMessage = i18n("Authentication cancelled or denied.");
             m_lastStatus = static_cast<int>(FF_RESP_DENIED);
@@ -727,7 +749,7 @@ void FastfaceKcm::testVerify()
         return;
     }
 
-    QString activeFactors = m_factors.isEmpty() ? QStringLiteral("face,enter") : m_factors;
+    QString activeFactors = m_factors.isEmpty() ? QStringLiteral("face,hand") : m_factors;
     if (!activeFactors.split(QLatin1Char(',')).contains(QStringLiteral("face"))) {
         activeFactors.prepend(QStringLiteral("face,")); /* always required */
     }
@@ -814,11 +836,12 @@ void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type, const QString &arg)
 
     m_pendingType = type;
     setBusy(true);
+    const bool firstFace = m_enrolledIr == 0 && m_enrolledRgb == 0;
 
     auto *proc = new QProcess(this);
     m_helperProc = proc;
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, proc, type](int exitCode, QProcess::ExitStatus st) {
+            this, [this, proc, type, firstFace](int exitCode, QProcess::ExitStatus st) {
         const QString out = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
         proc->deleteLater();
         m_helperProc = nullptr;
@@ -856,6 +879,10 @@ void FastfaceKcm::runPrivilegedHelper(enum ff_req_type type, const QString &arg)
             m_setupDir.reset(); /* removes the captured templates and preview */
             if (m_lastStatus == FF_RESP_OK) {
                 m_lastMessage = i18n("Face set up and ready to use.");
+                /* Not when the steps were already customised to something it does not offer. */
+                static const QStringList offered = { QStringLiteral("face"), QStringLiteral("face,hand"),
+                                                     QStringLiteral("face,hand,turn") };
+                setSetupChoice(firstFace && offered.contains(m_factors));
             }
         }
         Q_EMIT resultChanged();

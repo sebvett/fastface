@@ -15,7 +15,7 @@
 | `timeout=<ms>` | `2500` | Per-request verification deadline (`100..5000`) |
 | `race_fprintd` | off | Race `/usr/bin/fprintd-verify` in parallel with face verification |
 | `confirm` | off | Require explicit Enter confirmation via `fastface-hud` (e.g. `sudo`, `polkit-1`) |
-| `factors=` | `face,enter` with `confirm` | Steps for `sudo` and `polkit-1`. The face is always required; add any of `finger`, `hand`, `turn` (of the head) and `enter`, e.g. `face,hand` or `face,turn,enter`. All but `enter` are checked by root from hardware; `enter` comes from the HUD and only proves presence. Replaces `confirm` (= `face,enter`) and `gesture_confirm` (= `face,hand`) |
+| `factors=` | `face,hand` as installed (module alone: face only) | Steps for `sudo` and `polkit-1`. The face is always required; add any of `finger`, `hand`, `turn` (of the head) and `enter`, e.g. `face,hand` or `face,turn,enter`. All but `enter` are checked by root from hardware; `enter` comes from the HUD and only proves presence. Replaces `confirm` (= `face,enter`) and `gesture_confirm` (= `face,hand`) |
 | `gesture_confirm` | off | Legacy, same as `factors=face,hand`. Approve by raising an open hand beside your face, checked by `fastfaced` from the camera. Replaces `confirm`; the HUD becomes display-only, so user-level software cannot approve. Needs the palm model (`fastface-fetch-models`) |
 | `no_hud` | off | Skip connecting to `fastface-hud.sock` (used for lockscreen `kde-face`) |
 | `no_ssh_bypass` | off | Disable automatic SSH/remote session bypass (not recommended) |
@@ -116,7 +116,7 @@ auth    sufficient  pam_fastface.so timeout=2500 race_fprintd
 ## High-Security Profiles (`glintr100.onnx` & Dark-IR Warning)
 
 - **Larger recognition backbone (opt-in):** For twin/close-relative or large multi-user deployments where identity separation matters more than latency, override `--rec-model` in `fastfaced.service` with `glintr100.onnx` (`260 MB`, ~24.2 GFLOPs, ~63 ms/frame live vs. ~5 ms for `w600k_mbf.onnx`).
-- **Dark IR-only fallback warning:** When ambient RGB luminance drops below `20.0`, `fastface` falls back to IR-only recognition + temporal PAD, disabling cross-spectral RGB/IR consistency checks. On high-security `sudo`/`polkit-1` profiles, keep `confirm` enabled (explicit `Enter` acceptance) and rely on password/fingerprint fallback in pitch-dark environments.
+- **Dark IR-only fallback warning:** When ambient RGB luminance drops below `20.0`, `fastface` falls back to IR-only recognition + temporal PAD, disabling cross-spectral RGB/IR consistency checks. On high-security `sudo`/`polkit-1` profiles, keep the raised hand step (`factors=face,hand`) and rely on password/fingerprint fallback in pitch-dark environments.
 
 ---
 

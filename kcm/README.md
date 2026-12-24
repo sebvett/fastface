@@ -6,7 +6,7 @@ Native Plasma 6 `KQuickConfigModule` with a Kirigami `FormCard` interface for ma
 
 - **Hardware & Daemon Status**: Live connection status, stable IR/RGB `/dev/v4l/by-path/...` camera device paths, and the active recognition model.
 - **Enrolled Face**: Enrolled IR/RGB template counts for the current user, **Enroll**, **Test Verify**, and **Delete** actions, plus live verification feedback (latency ms, identity similarity, liveness score, blink fast-confirm, and dark IR-only mode).
-- **Supplementary Authentication**: Extra steps for `sudo` and admin prompts, on top of the always-required face: raised hand, head turn, fingerprint, Enter key.
+- **Supplementary Authentication**: Extra steps for `sudo` and admin prompts, on top of the always-required face: raised hand (on by default), head turn, fingerprint, Enter key. The first face setup ends by asking which to use.
 - **Face Detection Options**: Live toggles synced with `fastfaced` for Dark IR-only fallback, SSH/remote session bypass, and locking the screen on a suspected spoof or unknown face.
 
 ## Dependencies
