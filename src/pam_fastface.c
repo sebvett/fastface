@@ -36,6 +36,7 @@
 #define FF_LOGINCTL_PATH          "/usr/bin/loginctl"
 #define FF_DAEMON_USER            FF_DAEMON_USER_NAME
 #define FF_PAM_DATA_FACE_OK       "pam_fastface_bio_ok"
+#define FF_PAM_DATA_USER          "pam_fastface_user"
 
 /*
  * Children of this module run with root privileges but would otherwise inherit the
@@ -553,6 +554,29 @@ static void face_ok_cleanup(pam_handle_t *pamh, void *data, int error_status) {
     (void)error_status;
 }
 
+static void user_cleanup(pam_handle_t *pamh, void *data, int error_status) {
+    (void)pamh;
+    (void)error_status;
+    free(data);
+}
+
+/* Who is being asked to prove who they are. Kept for pam_sm_setcred: by then PAM_USER can be
+ * somebody else, as sudo sets it to the user the command will run as. */
+static void remember_user(pam_handle_t *pamh, const char *user) {
+    if (!user || user[0] == '\0' || user[0] == '-' || strlen(user) >= FF_USER_MAX) return;
+    char *copy = strdup(user);
+    if (copy && pam_set_data(pamh, FF_PAM_DATA_USER, copy, user_cleanup) != PAM_SUCCESS) free(copy);
+}
+
+/* The user who has just proved who they are other than by face; NULL if nobody has. */
+static const char *user_to_unlock(pam_handle_t *pamh) {
+    const void *data = NULL;
+    if (pam_get_data(pamh, FF_PAM_DATA_FACE_OK, &data) == PAM_SUCCESS && data != NULL) return NULL;
+    data = NULL;
+    if (pam_get_data(pamh, FF_PAM_DATA_USER, &data) != PAM_SUCCESS) return NULL;
+    return data;
+}
+
 static int finish_success(pam_handle_t *pamh, const struct ff_pam_opts *opts,
                           struct ff_response *resp) {
     static int marker = 1;
@@ -606,6 +630,9 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     struct ff_pam_opts opts;
     parse_opts(argc, argv, &opts);
 
+    const void *known = NULL;
+    if (pam_get_item(pamh, PAM_USER, &known) == PAM_SUCCESS) remember_user(pamh, known);
+
     if (!opts.no_ssh_bypass && is_remote_or_ssh(pamh, &opts)) {
         return PAM_IGNORE;
     }
@@ -619,6 +646,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
         pam_dbg(&opts, "username too long");
         return PAM_IGNORE;
     }
+    if (!known) remember_user(pamh, user);
 
     if (opts.invalid) {
         pam_dbg(&opts, "factors= names no known step; falling back to password");
@@ -1003,26 +1031,17 @@ int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv) {
     /*
      * pam_setcred() is only called after the whole auth stack succeeded. If that
      * success did not come from us (password, or fingerprint via another module),
-     * a human just proved who they are: clear any biometric lockout for this user.
+     * a human just proved who they are: clear any biometric lockout for that user. If the
+     * service asked nobody, e.g. sudo with NOPASSWD, nobody proved anything.
      */
     int action = flags & (PAM_ESTABLISH_CRED | PAM_REINITIALIZE_CRED | PAM_REFRESH_CRED);
     if (action == 0) return PAM_SUCCESS;
 
-    const void *marker = NULL;
-    if (pam_get_data(pamh, FF_PAM_DATA_FACE_OK, &marker) == PAM_SUCCESS && marker != NULL) {
-        return PAM_SUCCESS;
-    }
+    const char *user = user_to_unlock(pamh);
+    if (!user) return PAM_SUCCESS;
 
     struct ff_pam_opts opts;
     parse_opts(argc, argv, &opts);
-    const void *item = NULL;
-    if (pam_get_item(pamh, PAM_USER, &item) != PAM_SUCCESS || item == NULL) {
-        return PAM_SUCCESS;
-    }
-    const char *user = (const char *)item;
-    if (user[0] == '\0' || user[0] == '-' || strlen(user) >= FF_USER_MAX) {
-        return PAM_SUCCESS;
-    }
 
     struct ff_request req;
     memset(&req, 0, sizeof(req));

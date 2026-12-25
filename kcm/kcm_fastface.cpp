@@ -1353,7 +1353,7 @@ QString FastfaceKcm::statusSummary(uint16_t status)
     case FF_RESP_CANCELLED:
         return i18n("Operation cancelled.");
     case FF_RESP_LOCKED_OUT:
-        return i18n("Face authentication is locked after too many failed attempts. Sign in with your password to re-enable it.");
+        return i18n("Face unlock is locked after 5 rejected faces. To end this, run sudo in a terminal with your password, or set up your face again.");
     case FF_RESP_ERROR:
     default:
         return i18n("Daemon reported an error.");
