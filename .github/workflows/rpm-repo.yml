@@ -6,18 +6,24 @@ on:
     tags: [ 'v*' ]
   workflow_dispatch:
 
+# Jobs that publish ask for more.
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
+  # A failing test or fuzz run stops everything below, so nothing is published.
+  checks:
+    uses: ./.github/workflows/checks.yml
+
   build-rpm:
+    needs: checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # attach RPMs to a release (tags only)
     container:
       image: fedora:latest
     steps:
@@ -75,6 +81,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: build-rpm
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
