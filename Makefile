@@ -8,6 +8,9 @@ BUILD   := build
 CORE_SRC := src/cam_ring.c src/cam_convert.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
 CORE_HDR := src/cam_ring.h src/cam_convert.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h src/presence.h
 
+# What cam_ring.c needs, for programs that use it without the rest.
+RING_DEP := src/cam_convert.c src/device_store.c
+
 .PHONY: all clean run bench test test-asan fuzz
 
 all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so $(BUILD)/fastface-enroll-helper
@@ -18,8 +21,8 @@ $(BUILD):
 $(BUILD)/cam_bench: src/cam_bench.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BUILD)/ort_bench: src/ort_bench.c src/cam_ring.c src/cam_ring.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ src/ort_bench.c src/cam_ring.c $(ORT_LD)
+$(BUILD)/ort_bench: src/ort_bench.c src/cam_ring.c $(RING_DEP) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/ort_bench.c src/cam_ring.c $(RING_DEP) $(ORT_LD)
 
 $(BUILD)/fastface: src/ff_cli.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/ff_cli.c $(CORE_SRC) $(ORT_LD)
@@ -59,8 +62,8 @@ $(BUILD)/test_pam_factors: tests/test_pam_factors.c src/pam_fastface.c src/proto
 	$(CC) $(CFLAGS) -o $@ tests/test_pam_factors.c $(PAM_LIB) -pthread
 
 # Includes cam_ring.c itself to reach the frame pairing.
-$(BUILD)/test_cam_ring: tests/test_cam_ring.c src/cam_ring.c src/cam_ring.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/test_cam_ring.c -lm -pthread
+$(BUILD)/test_cam_ring: tests/test_cam_ring.c src/cam_ring.c $(RING_DEP) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_cam_ring.c $(RING_DEP) -ldl -lm -pthread
 
 $(BUILD)/test_convert: tests/test_convert.c src/cam_convert.c src/cam_convert.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_convert.c src/cam_convert.c -ldl -pthread
@@ -110,5 +113,5 @@ $(BUILD)/flash_check: tools/flash_check.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 $(BUILD)/early_replay: tools/early_replay.c src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/early_replay.c $(filter-out src/cam_ring.c,$(CORE_SRC)) $(ORT_LD)
 
-$(BUILD)/start_trace: tools/start_trace.c src/cam_ring.c src/cam_ring.h | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc -o $@ tools/start_trace.c src/cam_ring.c -lm -pthread
+$(BUILD)/start_trace: tools/start_trace.c src/cam_ring.c $(RING_DEP) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/start_trace.c src/cam_ring.c $(RING_DEP) -ldl -lm -pthread

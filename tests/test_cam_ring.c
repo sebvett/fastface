@@ -1,5 +1,10 @@
 /* Tests of how infrared and colour images are put together, without cameras. */
+#define _GNU_SOURCE
+#include <sys/ioctl.h>
+static int fake_ioctl(int fd, unsigned long req, void *arg);
+#define ioctl fake_ioctl
 #include "../src/cam_ring.c"
+#undef ioctl
 
 static int g_pass, g_fail;
 static struct ff_cam_ring *g_r;
@@ -299,6 +304,105 @@ static void start_tests(void) {
     check("flash_colour_image_between_two_is_left_out", none);
 }
 
+/* --- whole cameras: files stand in for devices, and this for the driver --- */
+#define FAKE_BUF (1u << 20)
+static struct { uint32_t can, got, w, h, bpl, used; int set, frames, dequeued; double last; } g_cam[1024];
+static uint32_t g_can[2], g_used[2], g_ir_bpl;   /* infrared, colour: format, bytes per image */
+
+static int fake_ioctl(int fd, unsigned long req, void *arg) {
+    int is_rgb = fd >= 0 && fd < 1024 && lseek(fd, 0, SEEK_END) == 4 * FAKE_BUF + 1;
+    struct v4l2_buffer *b = arg;
+    if (fd < 0 || fd >= 1024) { errno = EBADF; return -1; }
+    if (req == VIDIOC_S_FMT) {
+        struct v4l2_pix_format *p = &((struct v4l2_format *)arg)->fmt.pix;
+        g_cam[fd].set++;
+        p->pixelformat = g_can[is_rgb];               /* drivers offer what they have instead */
+        p->bytesperline = is_rgb ? (p->pixelformat == V4L2_PIX_FMT_YUYV ? p->width * 2 : 0) : g_ir_bpl;
+        return 0;
+    }
+    if (req == VIDIOC_REQBUFS || req == VIDIOC_QBUF || req == VIDIOC_STREAMON || req == VIDIOC_STREAMOFF) return 0;
+    if (req == VIDIOC_QUERYBUF) {
+        b->length = FAKE_BUF;
+        b->m.offset = b->index * FAKE_BUF;
+        return 0;
+    }
+    if (req == VIDIOC_DQBUF) {
+        if (ff_now_ms() - g_cam[fd].last < 10.0) { errno = EAGAIN; return -1; }
+        double now = g_cam[fd].last = ff_now_ms();
+        b->index = (uint32_t)(g_cam[fd].dequeued++ % 4);
+        b->sequence = (uint32_t)g_cam[fd].dequeued;
+        b->bytesused = g_used[is_rgb];
+        b->timestamp.tv_sec = (time_t)(now / 1000.0);
+        b->timestamp.tv_usec = (suseconds_t)((now - 1000.0 * (double)b->timestamp.tv_sec) * 1000.0);
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+/* Start on made-up cameras; `ir` and `rgb` are what they deliver. 1 if a frame came out (in g_fp). */
+static int run_cameras(uint32_t ir_fmt, uint32_t ir_bpl, const uint8_t *ir, size_t ir_n,
+                       uint32_t rgb_fmt, const uint8_t *rgb, size_t rgb_n, int want_rgb, int *tries) {
+    char pi[] = "/tmp/fastface-ir-XXXXXX", pr[] = "/tmp/fastface-rgb-XXXXXX";
+    int fi = mkstemp(pi), fr = mkstemp(pr), got = 0;
+    if (fi < 0 || fr < 0 || ftruncate(fi, 4 * FAKE_BUF) != 0 || ftruncate(fr, 4 * FAKE_BUF + 1) != 0) return -1;
+    for (int i = 0; i < 4; i++) {
+        if (pwrite(fi, ir, ir_n, i * (off_t)FAKE_BUF) != (ssize_t)ir_n) return -1;
+        if (pwrite(fr, rgb, rgb_n, i * (off_t)FAKE_BUF) != (ssize_t)rgb_n) return -1;
+    }
+    close(fi);
+    close(fr);
+    memset(g_cam, 0, sizeof(g_cam));
+    g_can[0] = ir_fmt; g_can[1] = rgb_fmt;
+    g_used[0] = (uint32_t)ir_n; g_used[1] = (uint32_t)rgb_n;
+    g_ir_bpl = ir_bpl;
+    memset(g_r, 0, sizeof(*g_r));
+    g_r->flash = 1;
+    if (ff_cam_ring_start(g_r, pr, pi, 20.0) != 0) got = -2;
+    else {
+        *tries = g_cam[g_r->ir.fd].set;
+        double end = ff_now_ms() + 400.0;
+        while (!got && ff_now_ms() < end) {
+            got = ff_cam_ring_pop(g_r, g_fp, 50) == 1 && (g_fp->has_rgb || !want_rgb);
+        }
+        ff_cam_ring_stop(g_r);
+    }
+    (void)unlink(pi);
+    (void)unlink(pr);
+    return got;
+}
+
+static void camera_tests(void) {
+    enum { P = FF_IR_WIDTH * FF_IR_HEIGHT };
+    uint8_t *ir = calloc(1, 2 * P), *rgb = malloc(FF_RGB_BYTES);
+    int tries = 0;
+    if (!ir || !rgb) exit(1);
+    memset(rgb, 100, FF_RGB_BYTES);
+    memset(ir, 77, P);
+    check("grey_and_yuyv_as_before", run_cameras(V4L2_PIX_FMT_GREY, FF_IR_WIDTH, ir, P, V4L2_PIX_FMT_YUYV, rgb, FF_RGB_BYTES, 1, &tries) == 1 &&
+          tries == 1 && g_fp->ir[5] == 77 && g_fp->ir_bytesperline == FF_IR_WIDTH && g_fp->rgb[5] == 100 && !g_r->flash_on);
+    check("grey_short_images_dropped", run_cameras(V4L2_PIX_FMT_GREY, FF_IR_WIDTH, ir, P - 1, V4L2_PIX_FMT_YUYV, rgb, FF_RGB_BYTES, 0, &tries) == 0);
+
+    memset(ir, 0x50, 2 * P);                       /* 0x5050 in 16 bits */
+    int y16 = run_cameras(V4L2_PIX_FMT_Y16, FF_IR_WIDTH * 2, ir, 2 * P, V4L2_PIX_FMT_YUYV, rgb, FF_RGB_BYTES, 1, &tries);
+    check("y16_camera", y16 == 1 && tries == 2 && g_fp->ir[P - 1] == 0x50 && g_fp->ir_bytesperline == FF_IR_WIDTH &&
+          g_fp->ir_bytesused == P && fabs(g_fp->ir_luma - 0x50) < 0.01 && !g_r->flash_on && g_r->ir.raw_max == 0x5050);
+    check("y16_short_images_dropped", run_cameras(V4L2_PIX_FMT_Y16, FF_IR_WIDTH * 2, ir, 2 * P - 1, V4L2_PIX_FMT_YUYV, rgb, FF_RGB_BYTES, 0, &tries) == 0);
+
+    memset(ir, 90, P);
+    memset(ir + P, 128, P / 2);
+    int nv12 = run_cameras(V4L2_PIX_FMT_NV12, FF_IR_WIDTH, ir, P * 3 / 2, V4L2_PIX_FMT_YUYV, rgb, FF_RGB_BYTES, 1, &tries);
+    check("nv12_camera", nv12 == 1 && g_fp->ir[P - 1] == 74 && !g_r->flash_on);
+    memset(ir + P, 150, P / 2);
+    check("nv12_colour_images_dropped", run_cameras(V4L2_PIX_FMT_NV12, FF_IR_WIDTH, ir, P * 3 / 2, V4L2_PIX_FMT_YUYV, rgb, FF_RGB_BYTES, 0, &tries) == 0);
+    check("other_infrared_format_does_not_start",
+          run_cameras(V4L2_PIX_FMT_UYVY, FF_IR_WIDTH * 2, ir, 2 * P, V4L2_PIX_FMT_YUYV, rgb, FF_RGB_BYTES, 0, &tries) == -2);
+    memset(ir, 77, P);
+    check("mjpg_garbage_gives_no_colour", run_cameras(V4L2_PIX_FMT_GREY, FF_IR_WIDTH, ir, P, V4L2_PIX_FMT_MJPEG, rgb, 5000, 1, &tries) == 0);
+    free(ir);
+    free(rgb);
+}
+
 int main(void) {
     g_r = calloc(1, sizeof(*g_r));
     g_ir = calloc(1, sizeof(*g_ir));
@@ -347,6 +451,8 @@ int main(void) {
     int a = next();
     ir_at(133);
     check("infrared_camera_alone", a == 1 && next() == 1 && !g_fp->ir_repeat);
+
+    camera_tests();
 
     printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     free(g_r); free(g_ir); free(g_rgb); free(g_fp); free(g_fs);

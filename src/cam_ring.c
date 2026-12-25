@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "cam_ring.h"
+#include "device_store.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -194,7 +195,8 @@ fail:
     return -1;
 }
 
-/* The metadata device is the other video device on the same USB interface. */
+/* The metadata device is the other video device on the same USB interface. With more than one
+ * other, it is not certain which of them belongs to the infrared images: no flash then. */
 static int meta_open(struct ff_cam_ring *r) {
     char dir[96], path[160];
     struct stat own;
@@ -202,10 +204,12 @@ static int meta_open(struct ff_cam_ring *r) {
     snprintf(path, sizeof(path), "%s/video4linux", dir);
     DIR *d = opendir(path);
     if (!d) return -1;
-    int rc = -1;
+    int rc = -1, others = -1;
+    unsigned num;
     struct dirent *e;
-    while (rc != 0 && (e = readdir(d))) {
-        unsigned num;
+    while ((e = readdir(d))) others += sscanf(e->d_name, "video%u", &num) == 1;
+    rewinddir(d);
+    while (others == 1 && rc != 0 && (e = readdir(d))) {
         struct stat st;
         if (sscanf(e->d_name, "video%u", &num) != 1) continue;
         snprintf(path, sizeof(path), "/dev/video%u", num);
@@ -239,6 +243,8 @@ static int meta_lit(const uint8_t *p, size_t n) {
 }
 
 static void cam_dev_close(struct ff_cam_dev *c) {
+    c->raw_max = c->conv.raw_max;
+    ff_conv_free(&c->conv);
     if (c->fd >= 0) {
         enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         xioctl(c->fd, VIDIOC_STREAMOFF, &type);
@@ -257,6 +263,33 @@ struct open_job {
     struct ff_cam_ring *r;
     struct ff_cam_dev *c;
 };
+
+/* The camera does not do the format asked for first. Try the ones that can be converted to it.
+ * Returns 0 with the camera set to one of them and *fmt saying what it agreed to. */
+static int set_other_format(struct ff_cam_dev *c, struct v4l2_format *fmt) {
+    static const uint32_t ir[] = { V4L2_PIX_FMT_Y16, V4L2_PIX_FMT_NV12, 0 };
+    static const uint32_t rgb[] = { V4L2_PIX_FMT_MJPEG, 0 };
+    int is_ir = c->pixfmt == V4L2_PIX_FMT_GREY;
+    for (const uint32_t *f = is_ir ? ir : rgb; *f; f++) {
+        memset(fmt, 0, sizeof(*fmt));
+        fmt->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        fmt->fmt.pix.width = c->width;
+        fmt->fmt.pix.height = c->height;
+        fmt->fmt.pix.pixelformat = *f;
+        fmt->fmt.pix.field = V4L2_FIELD_NONE;
+        if (xioctl(c->fd, VIDIOC_S_FMT, fmt) != 0 || fmt->fmt.pix.pixelformat != *f) continue;
+        int bits = 16;     /* right if the values fill 16 bits, and too dark, not too bright, if not */
+        if (*f == V4L2_PIX_FMT_Y16) {
+            struct ff_camhint hint;
+            enum ff_campin have = ff_camhint_load(FF_CAMERAS_CONF, 0, &hint);
+            if (have == FF_CAMPIN_BAD) return -1;
+            if (have == FF_CAMPIN_OK && hint.ir_bits) bits = hint.ir_bits;
+        }
+        if (ff_conv_init(&c->conv, *f, fmt->fmt.pix.width, fmt->fmt.pix.height, fmt->fmt.pix.bytesperline,
+                         bits, is_ir ? FF_IR_BYTES : FF_RGB_BYTES) == 0) return 0;
+    }
+    return -1;
+}
 
 static void open_camera(struct ff_cam_ring *r, struct ff_cam_dev *c) {
     c->open_rc = -1;
@@ -278,8 +311,16 @@ static void open_camera(struct ff_cam_ring *r, struct ff_cam_dev *c) {
     fmt.fmt.pix.height = c->height;
     fmt.fmt.pix.pixelformat = c->pixfmt;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
-    if (xioctl(c->fd, VIDIOC_S_FMT, &fmt) < 0) {
-        fprintf(stderr, "[%s] VIDIOC_S_FMT failed: %s\n", c->name, strerror(errno));
+    int set = xioctl(c->fd, VIDIOC_S_FMT, &fmt), set_errno = errno;
+    if ((set < 0 && set_errno != EBUSY) || (set == 0 && fmt.fmt.pix.pixelformat != c->pixfmt)) {
+        struct v4l2_format other;
+        if (set_other_format(c, &other) == 0) {
+            fmt = other;
+            set = 0;
+        }
+    }
+    if (set < 0) {
+        fprintf(stderr, "[%s] VIDIOC_S_FMT failed: %s\n", c->name, strerror(set_errno));
         cam_dev_close(c);
         return;
     }
@@ -287,9 +328,10 @@ static void open_camera(struct ff_cam_ring *r, struct ff_cam_dev *c) {
      * VIDIOC_S_FMT may legitimately adjust the format, and a hostile or unexpected
      * USB device can advertise anything. Downstream code indexes frames as
      * height * bytesperline inside fixed-size buffers, so reject any negotiated
-     * format that would not fit rather than trusting it.
+     * format that would not fit rather than trusting it. ff_conv_init did the same for a
+     * format that gets converted.
      */
-    {
+    if (!c->conv.fourcc) {
         uint32_t req_fmt = c->pixfmt;
         uint32_t got_fmt = fmt.fmt.pix.pixelformat;
         uint32_t w = fmt.fmt.pix.width;
@@ -310,8 +352,12 @@ static void open_camera(struct ff_cam_ring *r, struct ff_cam_dev *c) {
     }
     c->width = fmt.fmt.pix.width;
     c->height = fmt.fmt.pix.height;
-    c->pixfmt = fmt.fmt.pix.pixelformat;
-    c->bytesperline = fmt.fmt.pix.bytesperline;
+    if (c->conv.fourcc) {
+        c->bytesperline = c->pixfmt == V4L2_PIX_FMT_YUYV ? c->width * 2 : c->width;
+    } else {
+        c->pixfmt = fmt.fmt.pix.pixelformat;
+        c->bytesperline = fmt.fmt.pix.bytesperline;
+    }
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
@@ -356,7 +402,7 @@ static void open_camera(struct ff_cam_ring *r, struct ff_cam_dev *c) {
 
     /* The camera ignores a change of flash mode once either stream runs. */
     if (c == &r->ir) {
-        int on = r->flash && meta_open(r) == 0;
+        int on = r->flash && !c->conv.fourcc && meta_open(r) == 0;
         if (on && !set_flash_mode(c->fd, FACE_AUTH_ALTERNATE)) {
             meta_close(r);
             on = 0;
@@ -720,8 +766,14 @@ static void *capture_thread_fn(void *arg) {
             const uint8_t *src = (const uint8_t *)c->bufs[buf.index].start;
             size_t max_bytes = is_ir[p] ? FF_IR_BYTES : FF_RGB_BYTES;
             size_t frame_bytes = (size_t)c->height * (size_t)c->bytesperline;
+            size_t have_bytes = buf.bytesused;
+            if (c->conv.fourcc && buf.bytesused <= c->bufs[buf.index].length &&
+                !(buf.flags & V4L2_BUF_FLAG_ERROR)) {
+                src = ff_conv_frame(&c->conv, src, buf.bytesused);
+                have_bytes = src ? frame_bytes : 0;
+            }
             if (buf.bytesused > c->bufs[buf.index].length ||
-                buf.bytesused < frame_bytes || frame_bytes > max_bytes ||
+                have_bytes < frame_bytes || frame_bytes > max_bytes ||
                 ((buf.flags & V4L2_BUF_FLAG_ERROR) && !complete_anyway(r, c, &buf, frame_bytes))) {
                 trace(r, is_ir[p] ? 'x' : 'y', buf.sequence, ktime, 0.0);
                 /* Short, oversized or corrupt frame: drop it instead of reading past valid data. */
