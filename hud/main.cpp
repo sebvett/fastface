@@ -557,6 +557,7 @@ private:
                 m_handHint = hint;
             } else if (hint == QStringLiteral("raise")) {
                 m_handHint.clear();
+                m_done.removeAll(QStringLiteral("hand")); /* one seen before no longer counts */
             }
             Q_EMIT changed();
         } else if (cmd == QStringLiteral("CMD")) {

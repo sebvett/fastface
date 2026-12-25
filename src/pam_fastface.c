@@ -917,6 +917,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                         if (opts.need_hand) {
                             hud_printf(hud_fd, resp.flags & FF_RESP_FLAG_HAND_WAIT ? "HINT wait" :
                                                resp.flags & FF_RESP_FLAG_HAND_LOWER ? "HINT lower" : "HINT raise");
+                            if (resp.flags & FF_RESP_FLAG_HAND_RAISE) hand_sent = 0; /* one shown before no longer counts */
                         }
                         continue;
                     }

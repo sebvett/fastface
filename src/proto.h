@@ -66,7 +66,7 @@ enum ff_resp_status {
 #define FF_RESP_FLAG_HAND_SEEN     (1u << 30) /* it was seen */
 #define FF_RESP_FLAG_HAND_WAIT     (1u << 29) /* not yet: the last request had one just now, so first it must be down */
 #define FF_RESP_FLAG_HAND_LOWER    (1u << 28) /* ... and it is still up */
-#define FF_RESP_FLAG_HAND_RAISE    (1u << 27) /* it was down and may be raised again */
+#define FF_RESP_FLAG_HAND_RAISE    (1u << 27) /* it may be raised (again): it was down, or the one seen no longer counts */
 
 struct ff_request {
     uint32_t magic;

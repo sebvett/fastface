@@ -67,13 +67,16 @@
 #define FF_WARM_FIRST_MS        400.0   /* no new picture by then: open the cameras afresh */
 #define FF_WARM_STARTUP_MS      1000.0  /* ... or by this long after they were opened */
 /* One raised hand approves one request. For FF_HAND_AGAIN_MS after an approval the hand has to
- * be seen lowered first: this long without a break, while the face is still recognised. The
- * detector rarely misses a raised hand in colour (2 of 577 recorded images, never for longer
- * than 127 ms) but does in infrared (up to 1.0 s at 4 images a second), so the dark takes longer. */
+ * be seen lowered first: this long without a break, while the face is still recognised. Short,
+ * since people raise it again before the face is recognised. No raised hand was missed by both
+ * detectors at once in 577 recorded images; infrared alone misses it for up to 1.0 s at 4 images
+ * a second, so without colour it takes longer. The colour camera starts after the infrared one,
+ * so not every image needs colour. */
 #define FF_HAND_AGAIN_MS        10000.0
-#define FF_HAND_LOWERED_MS      500.0
+#define FF_HAND_LOWERED_MS      250.0
 #define FF_HAND_LOWERED_DARK_MS 1000.0
-#define FF_HAND_LOWERED_FRAMES  4
+#define FF_HAND_LOWERED_FRAMES  3
+#define FF_HAND_LOWERED_COLOUR  2       /* so many of them in colour */
 #define FF_EARLY_PICTURES       2       /* pictures from before the request that a face check may use */
 #define FF_EARLY_AGE_MS         500.0   /* ... none older than this when it came */
 #define FF_WARM_SLEPT_MS        100.0   /* suspended this long: the stream cannot be trusted */
@@ -1340,7 +1343,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     int lower_first = want_gesture && d->hand_used_ms > 0.0 && t_start - d->hand_used_ms < FF_HAND_AGAIN_MS;
     int lowered = 0;              /* pictures in a row without a raised hand */
     double lowered_ms = 0.0;      /* time stamp of the first of them */
-    int lowered_dark = 0;         /* one of them had no face in colour */
+    int lowered_colour = 0;       /* how many of them had the face in colour */
     int told_lower = 0;           /* the caller shows "lower your hand" */
     int up_run = 0;               /* pictures in a row with a hand up */
     unsigned lower_pics = 0, lower_up = 0; /* pictures while waiting for it to go down, and with it up */
@@ -1437,6 +1440,8 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                                         fp->ir_ktime_ms - enh.stranger_since >= FF_ENH_STRANGER_MS);
         }
         if (restarted) {
+            /* The caller already shows it as done. */
+            if (hand_held) tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_RAISE, "raise the hand again");
             hand_held = 0;
             ff_gesture_hold_reset(&hold);
         }
@@ -1523,11 +1528,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                 if (up || sim < thresh) {
                     lowered = 0;
                 } else {
-                    if (lowered++ == 0) { lowered_ms = fp->ir_ktime_ms; lowered_dark = 0; }
-                    if (!rgb_face) lowered_dark = 1;
+                    if (lowered++ == 0) { lowered_ms = fp->ir_ktime_ms; lowered_colour = 0; }
+                    lowered_colour += rgb_face != NULL;
                 }
                 if (lowered >= FF_HAND_LOWERED_FRAMES &&
-                    fp->ir_ktime_ms - lowered_ms >= (lowered_dark ? FF_HAND_LOWERED_DARK_MS : FF_HAND_LOWERED_MS)) {
+                    fp->ir_ktime_ms - lowered_ms >= (lowered_colour >= FF_HAND_LOWERED_COLOUR ? FF_HAND_LOWERED_MS : FF_HAND_LOWERED_DARK_MS)) {
                     lower_first = 0;
                     lower_done_ms = ff_now_ms() - t_start;
                     tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_RAISE, "the hand may be raised");
