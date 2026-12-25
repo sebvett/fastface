@@ -16,7 +16,31 @@ static void expect(const char *arg, int invalid, int finger, int hand, int turn,
     if (!ok) g_fail++;
 }
 
+/* A long command line must say how much of it is missing. */
+static void expect_line(const char *what, const char *raw, size_t len, size_t more, const char *end, size_t max) {
+    char out[4096];
+    format_command_line(out, sizeof(out), raw, len, more);
+    size_t n = strlen(out), e = strlen(end);
+    int ok = n <= max && n >= e && strcmp(out + n - e, end) == 0;
+    printf("[%s] command line, %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_fail++;
+}
+
+static void command_lines(void) {
+    static char raw[16384];
+    expect_line("short", "sudo\0a b\0it's", 13, 0, "sudo 'a b' 'it'\\''s'", 21);
+    memset(raw, 'x', 5000);
+    expect_line("last argument cut", raw, 5000, 0, "x [+953 bytes not shown]", 4095);
+    raw[0] = ' ';
+    expect_line("cut inside quotes", raw, 5000, 0, "x' [+954 bytes not shown]", 4095);
+    memset(raw, '\'', sizeof(raw));
+    expect_line("longest escapes, more after it", raw, sizeof(raw), 7, " bytes not shown]", 4095);
+    memset(raw, 0, sizeof(raw));
+    expect_line("only empty arguments", raw, sizeof(raw), 0, " bytes not shown]", 4095);
+}
+
 int main(void) {
+    command_lines();
     expect(NULL, 0, 0, 0, 0, 0); /* lock screen and login: never a turn */
     expect("factors=face,enter", 0, 0, 0, 0, 1);
     expect("factors=face,finger,hand,turn,enter", 0, 1, 1, 1, 1);

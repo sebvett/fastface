@@ -378,67 +378,74 @@ static int needs_quotes(const char *a, size_t n) {
     return 0;
 }
 
-static size_t put_esc(char *out, size_t pos, size_t cap, unsigned char c) {
-    char tmp[8];
+/* How a byte is shown; returns the length. */
+static size_t escaped(char out[8], unsigned char c, int quoted) {
     int n;
-    if (c < 0x20 || c == 0x7f) n = snprintf(tmp, sizeof(tmp), "\\x%02x", c);
-    else if (c == '\\') n = snprintf(tmp, sizeof(tmp), "\\\\");
-    else { tmp[0] = (char)c; n = 1; }
-    if (pos + (size_t)n >= cap) return cap;
-    memcpy(out + pos, tmp, (size_t)n);
-    return pos + (size_t)n;
+    if (c < 0x20 || c == 0x7f) n = snprintf(out, 8, "\\x%02x", c);
+    else if (c == '\\') n = snprintf(out, 8, "\\\\");
+    else if (c == '\'' && quoted) n = snprintf(out, 8, "'\\''");
+    else { out[0] = (char)c; n = 1; }
+    return (size_t)n;
 }
 
 /*
  * The full command line of the process authenticating (e.g. sudo's own argv), shell-
  * quoted so argument boundaries are visible, with control bytes escaped so it fits one
  * protocol line and cannot fake HUD layout. Nothing is cut silently: if it does not fit,
- * a marker says how much is missing. Non-ASCII is passed through; the HUD makes
- * invisible and direction-changing characters visible.
+ * a marker outside the quotes says how much is missing. Non-ASCII is passed through; the
+ * HUD makes invisible and direction-changing characters visible.
+ *
+ * `more` is how many bytes there are after `raw`.
  */
+static void format_command_line(char *out, size_t cap, const char *raw, size_t len, size_t more) {
+    size_t budget = cap - 48; /* room for a closing quote and the marker */
+    size_t pos = 0, i = 0;
+    size_t cut = len;         /* the first byte not shown */
+    while (i < len && cut == len) {
+        const char *a = raw + i;
+        size_t alen = strnlen(a, len - i);
+        int quoted = needs_quotes(a, alen);
+        if (pos + 3 >= budget) {
+            cut = i;
+            break;
+        }
+        if (pos > 0) out[pos++] = ' ';
+        if (quoted) out[pos++] = '\'';
+        for (size_t k = 0; k < alen; k++) {
+            char shown[8];
+            size_t n = escaped(shown, (unsigned char)a[k], quoted);
+            if (pos + n >= budget) {
+                cut = i + k;
+                break;
+            }
+            memcpy(out + pos, shown, n);
+            pos += n;
+        }
+        if (quoted) out[pos++] = '\'';
+        i += alen + 1;
+    }
+    out[pos] = '\0';
+    size_t missing = len - cut + more;
+    if (missing > 0) snprintf(out + pos, cap - pos, " [+%zu bytes not shown]", missing); /* hud/main.cpp looks for this */
+}
+
 static void build_command_line(char *out, size_t cap) {
     out[0] = '\0';
     static char raw[16384];
     int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    size_t len = 0;
+    size_t len = 0, more = 0;
     for (;;) {
-        ssize_t r = read(fd, raw + len, sizeof(raw) - len);
+        char rest[512];
+        int full = len == sizeof(raw);
+        ssize_t r = full ? read(fd, rest, sizeof(rest)) : read(fd, raw + len, sizeof(raw) - len);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
-        len += (size_t)r;
-        if (len == sizeof(raw)) break;
+        if (full) more += (size_t)r;
+        else len += (size_t)r;
     }
     close(fd);
-    size_t pos = 0, i = 0;
-    size_t budget = cap - 48; /* room for a truncation marker */
-    while (i < len && pos < budget) {
-        const char *a = raw + i;
-        size_t alen = strnlen(a, len - i);
-        if (pos > 0 && pos + 1 < budget) out[pos++] = ' ';
-        if (needs_quotes(a, alen)) {
-            if (pos + 1 < budget) out[pos++] = '\'';
-            for (size_t k = 0; k < alen && pos < budget; k++) {
-                if (a[k] == '\'') {
-                    for (const char *q = "'\\''"; *q && pos < budget; q++) out[pos++] = *q;
-                } else {
-                    pos = put_esc(out, pos, budget, (unsigned char)a[k]);
-                }
-            }
-            if (pos + 1 < budget) out[pos++] = '\'';
-        } else {
-            for (size_t k = 0; k < alen && pos < budget; k++) {
-                pos = put_esc(out, pos, budget, (unsigned char)a[k]);
-            }
-        }
-        i += alen + 1;
-    }
-    if (pos > budget) pos = budget;
-    out[pos] = '\0';
-    if (i < len || len == sizeof(raw)) {
-        size_t missing = (len > i) ? len - i : 0;
-        snprintf(out + pos, cap - pos, " [+%zu bytes not shown]", missing);
-    }
+    format_command_line(out, cap, raw, len, more);
 }
 
 static void hud_printf(int hud_fd, const char *fmt, ...) {
@@ -863,7 +870,8 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
             if (sock_fd >= 0 && sock_state == FF_SOCK_WRITING) {
                 const uint8_t *p = (const uint8_t *)&req;
                 while (req_off < sizeof(req)) {
-                    ssize_t w = write(sock_fd, p + req_off, sizeof(req) - req_off);
+                    /* A daemon that has just left must not end the host (sudo) with SIGPIPE. */
+                    ssize_t w = send(sock_fd, p + req_off, sizeof(req) - req_off, MSG_NOSIGNAL);
                     if (w > 0) {
                         req_off += (size_t)w;
                     } else if (w < 0 && errno == EINTR) {
