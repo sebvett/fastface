@@ -28,7 +28,7 @@ jobs:
           dnf install -y \
             rpm-build createrepo_c tar gzip \
             gcc gcc-c++ make cmake extra-cmake-modules \
-            pam-devel systemd-rpm-macros \
+            pam-devel turbojpeg systemd-rpm-macros \
             qt6-qtbase-devel qt6-qtdeclarative-devel layer-shell-qt-devel kf6-kglobalaccel-devel wayland-devel \
             kf6-kcmutils-devel kf6-ki18n-devel kf6-kcoreaddons-devel kf6-kirigami-addons-devel
 

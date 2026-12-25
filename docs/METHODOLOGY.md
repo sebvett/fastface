@@ -46,6 +46,34 @@ The first two were measured on 21 December 2026, before the face check became st
 - **Infrared flash:** where the camera supports it, its infrared light is on in every other image and the unlit image is subtracted from the lit one. What is left is only what the camera's own light adds: room light and pictures a screen makes itself cancel out. Used for every check that can let somebody in, not for "Lock when away". In a dim room it adds about `0.3 s` when the cameras start cold (`0.72 s` against `0.41-0.52 s`) and `0.37 s` when they are already running (`0.50 s` against `0.13 s`). Pictures from just before the request win back about `0.2 s` of the second figure, going by recordings played in real time. A printed photo reflects the light like a face, so this does not stop one.
 - **Calibrated cross-spectral + temporal liveness (`0.03 ms/frame`):** Checks exposure-normalized 850 nm IR reflectance vs RGB Y-plane (blocks emissive screens), Laplacian texture and calibrated stereo-parallax glare handling (resilient to bright-room/window glare while preserving strict spoof rejection), OLS-calibrated 3D stereo parallax (`dx`, `dy` vs inverse depth `d_norm`), micro-motion/yaw parallax, and blink fast-confirm bonus (never a mandatory wait). Seamless dark IR-only fallback when RGB luminance `< 20`.
 
+## Other cameras
+
+Everything above was measured with one camera, which delivers `GREY` infrared and `YUYV` colour. If a laptop has both of those on `-video-index0`, fastface looks no further. Otherwise it also considers the following. **These have been tested with synthetic frames only, never with a real camera.**
+
+| Camera | Treatment |
+|---|---|
+| Any `-video-index<n>` | Used if it delivers images. Metadata devices are never cameras |
+| `Y16` infrared | Fixed scale: 16 significant bits unless `ir-bits` says otherwise. A camera with fewer bits then looks too dark, not too bright. If a value does not fit in `ir-bits`, the image is dropped |
+| `NV12` infrared | Only if the camera's name says infrared, because colour cameras use `NV12` too. An image with colour in it is dropped |
+| `MJPG` colour | Decoded with `libturbojpeg`, if installed. Damaged, progressive and wrongly sized images are dropped |
+
+- The infrared flash is only used with `GREY`. The other formats run without it.
+- An infrared image can be at most 230,400 pixels (`640×360`). A camera that only does `640×480` is refused, in any format.
+- With more than one other video device on the infrared camera's USB interface, the flash stays off: it is not certain which one says whether the light was on.
+
+`fastface doctor` shows which cameras and formats were found and what is wrong. It changes nothing, and turns the camera on only with `--capture`.
+
+To choose between several cameras, root can write `/etc/fastface/cameras.conf`:
+
+```
+# comments go on lines of their own
+ir=5986:2145
+rgb=5986:2145
+ir-bits=10
+```
+
+`ir` and `rgb` are USB `vendor:product` or `vendor:product:serial`; `ir-bits` is for `Y16` (10, 12, 14 or 16). Every line is optional. The file limits which cameras a face can be set up with, and a face set up with others is refused until it is set up again. If a named camera is missing or the file has a mistake, no camera is used. These ids are what a device says about itself, so they choose between cameras but do not prove that one is genuine.
+
 ## Defaults
 
 | Setting | Default | Notes |

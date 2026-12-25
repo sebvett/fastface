@@ -13,6 +13,8 @@ BuildRequires:  make
 BuildRequires:  cmake
 BuildRequires:  extra-cmake-modules
 BuildRequires:  pam-devel
+# Only for the tests; loaded at run time, and only for colour cameras that send MJPG.
+BuildRequires:  turbojpeg
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  qt6-qtbase-devel
 BuildRequires:  qt6-qtdeclarative-devel
@@ -29,6 +31,7 @@ Requires:       pam
 Requires:       polkit
 Requires:       curl
 Requires:       unzip
+Recommends:     turbojpeg
 
 %description
 Low-latency, continuous-video, dual-camera (850 nm IR + RGB) face authentication
