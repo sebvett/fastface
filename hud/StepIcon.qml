@@ -5,7 +5,7 @@ Canvas {
     id: icon
     property string kind: "face"
     property color color: "white"
-    property real stroke: Math.max(1.4, width / 14)
+    property real stroke: Math.max(1.4, Math.min(width, height) / 14)
 
     implicitWidth: 24
     implicitHeight: 24
@@ -14,10 +14,12 @@ Canvas {
     onKindChanged: requestPaint()
     onColorChanged: requestPaint()
     onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
 
     onPaint: {
         const ctx = getContext("2d")
-        const w = width, h = height
+        let w = width
+        const h = height
         ctx.reset()
         ctx.clearRect(0, 0, w, h)
         ctx.strokeStyle = icon.color
@@ -63,7 +65,20 @@ Canvas {
             ctx.moveTo(cx - radii[1], cy); ctx.quadraticCurveTo(cx - radii[1], cy + h * 0.18, cx - w * 0.12, cy + h * 0.3)
             ctx.moveTo(cx + radii[1], cy - h * 0.02); ctx.lineTo(cx + radii[1], cy + h * 0.1)
             ctx.stroke()
-        } else if (kind === "hand") {
+        } else if (kind === "hand" || kind === "lowerhand") {
+            if (kind === "lowerhand") {
+                /* An arrow from the fingertips round the left to the base of the palm. The
+                 * icon is wider than high to make room for it. */
+                ctx.beginPath()
+                ctx.moveTo(h * 0.52, h * 0.11)
+                ctx.bezierCurveTo(h * 0.24, h * 0.18, h * 0.16, h * 0.46, h * 0.18, h * 0.90)
+                ctx.moveTo(h * 0.05, h * 0.76)
+                ctx.lineTo(h * 0.18, h * 0.91)
+                ctx.lineTo(h * 0.31, h * 0.75)
+                ctx.stroke()
+                ctx.translate(w - h * 0.88, 0)
+                w = h
+            }
             /* Open palm, fingers up: four fingers, thumb out to the side, palm base. */
             const fw = w * 0.11
             const tops = [0.30, 0.14, 0.10, 0.18]

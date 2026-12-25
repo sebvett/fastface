@@ -155,7 +155,7 @@ Window {
                         if (n !== next || (n === "face" && !hud.turnHint)) return ""
                         /* One raised hand allows one request, so after one it has to go down
                          * for a moment. Say so only to those whose hand is still up. */
-                        if (n === "hand" && hud.handHint === "lower") return qsTr("Lower your hand")
+                        if (lowerHand) return qsTr("Lower your hand")
                         if (n === "hand" && hud.handHint === "wait") return ""
                         if (remaining === 1 && n === "hand") return qsTr("Raise hand to allow")
                         if (remaining === 1 && n === "finger") return qsTr("Touch fingerprint sensor to allow")
@@ -163,7 +163,8 @@ Window {
                     }
                     TextMetrics { id: labelTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: strip.nextLabelText(strip.next) }
 
-                    function sizeOf(n) { return n === next ? big : small }
+                    readonly property bool lowerHand: next === "hand" && hud.handHint === "lower"
+                    function sizeOf(n) { return n === next ? (lowerHand ? big * 1.3 : big) : small }
                     function labelW(n) {
                         return nextLabelText(n).length > 0 ? gap + 2 + labelTm.advanceWidth : 0
                     }
@@ -192,10 +193,10 @@ Window {
                             required property string modelData
                             readonly property bool isNext: modelData === strip.next
                             readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
-                            readonly property bool lower: isNext && modelData === "hand" && hud.handHint === "lower"
-                            kind: modelData
+                            readonly property bool lower: isNext && strip.lowerHand
+                            kind: lower ? "lowerhand" : modelData
                             width: strip.sizeOf(modelData)
-                            height: width
+                            height: lower ? strip.big : width
                             x: strip.xOf(modelData)
                             y: (strip.height - height) / 2
                             color: done ? root.cOk : (lower ? root.cWarn : (isNext ? root.cAccent : root.cMuted))
@@ -229,7 +230,7 @@ Window {
                         id: nextLabel
                         text: strip.nextLabelText(strip.next)
                         visible: text.length > 0
-                        x: strip.xOf(strip.next) + strip.big + strip.gap + 2
+                        x: strip.xOf(strip.next) + strip.sizeOf(strip.next) + strip.gap + 2
                         y: (strip.height - height) / 2
                         color: root.cText
                         font.pixelSize: 15
