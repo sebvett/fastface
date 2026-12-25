@@ -47,8 +47,9 @@ $(BUILD)/pam_fastface_rs.so: $(PAM_RS_SRC) | $(BUILD)
 	cd pam-rs && $(CARGO_RS) build --release --offline --locked
 	cp $(BUILD)/pam-rs-target/release/libpam_fastface_rs.so $@
 
+# One at a time: a child started by one test briefly holds the sockets of the others open.
 test-pam-rs: | $(BUILD)
-	cd pam-rs && $(CARGO_RS) test --offline --locked
+	cd pam-rs && $(CARGO_RS) test --offline --locked -- --test-threads=1
 
 run: $(BUILD)/cam_bench
 	./$(BUILD)/cam_bench
