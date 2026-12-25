@@ -41,7 +41,7 @@ int ff_hand_near_head(const struct ff_face_det *face, const struct ff_palm_det *
     if (!face || !palm || face->w <= 1.0f || face->h <= 1.0f) return 0;
     float dx = fabsf(palm->x + palm->w * 0.5f - (face->x + face->w * 0.5f));
     float y = palm->y + palm->h * 0.5f;
-    return dx > 0.9f * face->w && dx < 4.0f * face->w && y < face->y + 2.2f * face->h;
+    return dx > 0.9f * face->w && dx < 4.0f * face->w && y < face->y + FF_GESTURE_NEAR_LOW * face->h;
 }
 
 void ff_gesture_hold_reset(struct ff_gesture_hold *g) {

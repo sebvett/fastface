@@ -249,7 +249,7 @@ int __wrap_ff_detect_palm_yuyv(struct ff_face_pipe *p, const uint8_t *g, uint32_
 static int put_palm(const struct ff_face_det *f, struct ff_palm_det *o) {
     if (!g_steps[g_cur].hand) return 0;
     memset(o, 0, sizeof(*o));
-    float cx = f->x + 2.0f * f->w, cy = f->y + f->h;
+    float cx = f->x + 2.0f * f->w, cy = f->y + (g_steps[g_cur].hand == 2 ? 2.1f : 1.0f) * f->h; /* 2: false palm on a sleeve */
     o->score = 0.9f;
     o->w = o->h = 0.6f * f->w;
     o->x = cx - 0.5f * o->w; o->y = cy - 0.5f * o->h;
@@ -1236,7 +1236,7 @@ int main(void) {
     check("and_hears_nothing_of_hands", g_told_wait + g_told_lower + g_told_raise == 0);
     script(); FRAMES(10, .sim = .87f, .hand = 1); FRAMES(35, .sim = .87f); FRAMES(30, .sim = .87f, .hand = 1);
     check("lowered_and_raised_again", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK);
-    check("told_to_lower_then_to_raise", g_told_lower == 1 && g_told_raise == 1);
+    check("told_to_lower_then_quiet_then_to_raise", g_told_lower == 1 && g_told_wait == 2 && g_told_raise == 1);
     script(); FRAMES(5, .sim = .87f, .hand = 1); FRAMES(20, .sim = .87f); FRAMES(30, .sim = .87f, .hand = 1);
     check("half_a_second_is_enough_in_colour", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK);
     script(); FRAMES(5, .sim = .87f, .colour = FF_VP_DARK, .hand = 1); FRAMES(20, .sim = .87f, .colour = FF_VP_DARK);
@@ -1248,6 +1248,12 @@ int main(void) {
     script(); FRAMES(40, .sim = .87f); FRAMES(30, .sim = .87f, .hand = 1);
     check("already_lowered", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK);
     check("not_told_to_lower_it_then", g_told_wait == 1 && g_told_lower == 0 && g_told_raise == 1);
+    script(); FRAMES(30, .sim = .87f, .hand = 2); FRAMES(30, .sim = .87f, .hand = 1);
+    check("a_palm_seen_on_a_sleeve_is_not_a_hand_up", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK && g_told_lower == 0);
+    script(); FRAMES(100, .sim = .87f, .hand = 2);
+    check("and_never_approves", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_TIMEOUT);
+    script(); FRAMES(1, .sim = .87f, .hand = 1); FRAMES(40, .sim = .87f); FRAMES(30, .sim = .87f, .hand = 1);
+    check("nothing_said_of_a_hand_going_down", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK && g_told_lower == 0);
     g_d.hand_used_ms = ff_now_ms() - FF_HAND_AGAIN_MS;
     script(); FRAMES(30, .sim = .87f, .hand = 1);
     check("a_hand_already_up_later_on_is_fine", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK);

@@ -1341,7 +1341,10 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     int lowered = 0;              /* pictures in a row without a raised hand */
     double lowered_ms = 0.0;      /* time stamp of the first of them */
     int lowered_dark = 0;         /* one of them had no face in colour */
-    int told_lower = 0;
+    int told_lower = 0;           /* the caller shows "lower your hand" */
+    int up_run = 0;               /* pictures in a row with a hand up */
+    unsigned lower_pics = 0, lower_up = 0; /* pictures while waiting for it to go down, and with it up */
+    double lower_done_ms = -1.0;
     if (lower_first) tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_WAIT, "no raised hand yet");
     /* Per-verify gesture timing, logged once at the end: when the face was accepted,
      * when a raised hand was first counted, how often the hold restarted, and why
@@ -1506,9 +1509,16 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             if (sim < thresh) gd.sim_low++;
             if (lower_first) {
                 int up = sim >= thresh && hand_still_up(d->pipe, fp, rgb_face, ir_face);
-                if (up && !told_lower) {
+                lower_pics++;
+                lower_up += up;
+                up_run = up ? up_run + 1 : 0;
+                /* Not for a hand on its way down, and only for as long as one is seen. */
+                if (up_run >= 2 && !told_lower) {
                     told_lower = 1;
                     tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_LOWER, "lower the hand first");
+                } else if (!up && told_lower) {
+                    told_lower = 0;
+                    tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_WAIT, "no raised hand yet");
                 }
                 if (up || sim < thresh) {
                     lowered = 0;
@@ -1519,6 +1529,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                 if (lowered >= FF_HAND_LOWERED_FRAMES &&
                     fp->ir_ktime_ms - lowered_ms >= (lowered_dark ? FF_HAND_LOWERED_DARK_MS : FF_HAND_LOWERED_MS)) {
                     lower_first = 0;
+                    lower_done_ms = ff_now_ms() - t_start;
                     tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_RAISE, "the hand may be raised");
                 }
             } else if (sim >= thresh && !hand_held) {
@@ -1665,6 +1676,10 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     if (enhanced) {
         log_msg("verify enhanced user=%s turned=%d (best %.2f) wiped=%d face_ok=%d",
                 req->user, enh.turned, enh.best_turn, enh.wiped, basic_ok);
+    }
+    if (lower_pics > 0) {
+        log_msg("verify lower user=%s lowered=%+.0fms pictures=%u hand_up=%u",
+                req->user[0] ? req->user : "-", lower_done_ms, lower_pics, lower_up);
     }
     if (want_gesture) {
         log_msg("verify gesture user=%s face_ok=%+.0fms first_hand=%+.0fms hold_start=%+.0fms done=%ums "

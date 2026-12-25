@@ -30,6 +30,9 @@ int ff_hand_raised_beside_face(const struct ff_face_det *face, const struct ff_p
  * 1.0 s between two sightings at 4 images a second; with the hands down it saw none. */
 int ff_hand_near_head(const struct ff_face_det *face, const struct ff_palm_det *palm);
 #define FF_GESTURE_NEAR_SCORE  0.35f
+/* How far down that goes, in face heights from the top of the face. Held raises were at 0.2-1.4;
+ * below that the detector takes folds in a sleeve for a palm (seen at 2.1-2.2). */
+#define FF_GESTURE_NEAR_LOW    1.8f
 
 struct ff_gesture_hold {
     double start_ms;
