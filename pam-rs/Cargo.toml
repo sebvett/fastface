@@ -1,0 +1,25 @@
+[package]
+name = "pam_fastface_rs"
+version = "0.0.0"
+description = "The fastface PAM module in Rust. Opt-in; src/pam_fastface.c is still the one installed."
+edition = "2021"
+rust-version = "1.75" # Ubuntu 24.04; Debian 13, Fedora and Arch ship newer
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# Adds a test_panic= module option. Only for tests/pam_diff; never build a module to install with it.
+panic-test = []
+
+# No dependencies: the few libc and libpam calls are declared in src/sys.rs and checked
+# against the C headers by abi_probe.c.
+
+[profile.release]
+panic = "unwind" # a panic must be caught at the boundary, never end sudo
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true # a wrong sum falls back to the password
