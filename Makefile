@@ -11,7 +11,7 @@ CORE_HDR := src/cam_ring.h src/cam_convert.h src/v4l2_discover.h src/face_pipe.h
 # What cam_ring.c needs, for programs that use it without the rest.
 RING_DEP := src/cam_convert.c src/device_store.c
 
-.PHONY: all clean run bench test test-asan fuzz
+.PHONY: all clean run bench test fuzz
 
 all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so $(BUILD)/fastface-enroll-helper
 
@@ -84,6 +84,7 @@ test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUIL
 # What handles images and names that come from devices, with AddressSanitizer and UBSan.
 ASAN := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
 ASAN_TESTS := test_convert test_devices test_cam_ring test_doctor
+.PHONY: test-asan
 test-asan:
 	$(MAKE) BUILD=$(BUILD)/asan CC="$(CC) $(ASAN)" $(ASAN_TESTS:%=$(BUILD)/asan/%)
 	set -e; for t in $(ASAN_TESTS); do ./$(BUILD)/asan/$$t; done
