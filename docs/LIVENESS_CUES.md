@@ -25,6 +25,8 @@ Flash clips alternate lit and unlit infrared pictures. A lit picture is measured
 
 The eyes were 35 to 41 pixels apart. The owner's dim clip was usable from 0.4 to 0.7 s, overexposed before that and from 1.0 to 2.3 s, and usable again after that, while the camera turned itself down.
 
+**These clips were recorded with the colour camera started first.** That order is known to overexpose the first lit pictures, and the daemon now starts the infrared camera first. So the overexposure below may be worse than in real use. Record the dim room again in the daemon's order before judging a cue by it.
+
 **The phone clips give no result for any cue.** The phone's face is missing from the lit pictures and from lit minus unlit in every picture. The colour camera did find it (144 and 138 pictures), so the tool can look at that place in the infrared picture (`-c`). There the "skin" is 10 to 11 levels bright, against 72 or more for the owner, and what light there is lies anywhere. The figures marked "phone" below only describe that. They are not a test of the cues.
 
 ## 1. Light reflected in both eyes
