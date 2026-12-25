@@ -1,0 +1,64 @@
+# Maintainer: Sebastian Vetterlein <dev@sebvett.uk>
+# Same files and defaults as ../fastface.spec. Build with ../build-package.sh, which makes
+# the source archive from this checkout.
+pkgbase=fastface
+pkgname=(fastface fastface-hud fastface-kcm)
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Dual-camera (850 nm IR + RGB) face authentication for Linux'
+arch=(x86_64)
+url='https://github.com/sebvett/fastface'
+license=(MIT)
+makedepends=(cmake extra-cmake-modules pam qt6-base qt6-declarative layer-shell-qt kglobalaccel
+             wayland kcmutils ki18n kcoreaddons kirigami-addons)
+source=("$pkgbase-$pkgver.tar.gz")
+sha256sums=(SKIP)
+# Link-time optimisation breaks the tests, which replace functions at link time (--wrap).
+options=(!lto)
+
+build() {
+    cd "$pkgbase-$pkgver"
+    # The project's own -Werror is for development, not for whatever compiler comes next.
+    make EXTRA_CFLAGS="$CPPFLAGS $CFLAGS $LDFLAGS -Wno-error"
+    cmake -S hud -B build/hud -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build build/hud
+    cmake -S kcm -B build/kcm -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_TESTING=OFF
+    cmake --build build/kcm
+}
+
+check() {
+    cd "$pkgbase-$pkgver"
+    make test EXTRA_CFLAGS="$CPPFLAGS $CFLAGS $LDFLAGS -Wno-error"
+}
+
+package_fastface() {
+    depends=(glibc pam onnxruntime polkit systemd curl unzip bash)
+    optdepends=('fastface-hud: on-screen steps for sudo and admin prompts'
+                'fastface-kcm: settings in KDE System Settings'
+                'fprintd: fingerprint as a further step'
+                'tpm2-tss: sealing with the TPM')
+    install=fastface.install
+
+    cd "$pkgbase-$pkgver"
+    make install DESTDIR="$pkgdir" PAMDIR=/usr/lib/security EXTRA_CFLAGS="$CPPFLAGS $CFLAGS $LDFLAGS -Wno-error"
+    install -D -m 0644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+    install -D -m 0644 -t "$pkgdir/usr/share/doc/$pkgname" README.md SPEC.md docs/SECURITY_AUDIT.md docs/METHODOLOGY.md
+}
+
+package_fastface-hud() {
+    pkgdesc='On-screen steps for fastface (sudo and admin prompts) on Wayland'
+    depends=("fastface=$pkgver-$pkgrel" glibc libgcc libstdc++ layer-shell-qt qt6-base qt6-declarative kglobalaccel kirigami wayland)
+
+    cd "$pkgbase-$pkgver"
+    make install-hud DESTDIR="$pkgdir"
+    install -D -m 0644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}
+
+package_fastface-kcm() {
+    pkgdesc='KDE Plasma 6 System Settings module for fastface'
+    depends=("fastface=$pkgver-$pkgrel" glibc libgcc libstdc++ qt6-base qt6-declarative kcmutils ki18n kcoreaddons kirigami kirigami-addons hicolor-icon-theme)
+
+    cd "$pkgbase-$pkgver"
+    DESTDIR="$pkgdir" cmake --install build/kcm
+    install -D -m 0644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

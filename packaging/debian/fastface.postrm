@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ]; then
+    # Enrolled faces, models, chosen options and the copies of the original PAM files.
+    rm -rf /var/lib/fastface
+fi
+
+#DEBHELPER#

@@ -1,0 +1,21 @@
+post_install() {
+    cat <<'EOF'
+Nothing uses face authentication yet. To set it up:
+  sudo fastface-fetch-models
+  sudo systemctl enable --now fastfaced.service
+Then set up your face, and only after that turn it on (man fastface, man fastface-pam-ctl).
+EOF
+}
+
+post_upgrade() {
+    # As the RPM does: only if it is running.
+    systemctl try-restart fastfaced.service 2>/dev/null || true
+}
+
+pre_remove() {
+    # Take the fastface lines out of /etc/pam.d. Passwords work even if this fails.
+    if /usr/libexec/fastface-pam-ctl status >/dev/null 2>&1; then
+        /usr/libexec/fastface-pam-ctl disable || true
+    fi
+    systemctl disable --now fastfaced.service 2>/dev/null || true
+}

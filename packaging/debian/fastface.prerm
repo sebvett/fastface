@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && /usr/libexec/fastface-pam-ctl status >/dev/null 2>&1; then
+    # Take the fastface lines out of /etc/pam.d. Passwords work even if this fails.
+    /usr/libexec/fastface-pam-ctl disable || true
+fi
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop fastfaced.service || true
+fi
+
+#DEBHELPER#

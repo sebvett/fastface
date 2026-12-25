@@ -15,7 +15,9 @@
 #define FF_TPL_VERSION 1u
 #define FF_NMS_THRESH  0.3f
 
+#ifndef FF_ORT_LIB_PRIMARY          /* Debian and Ubuntu keep it elsewhere */
 #define FF_ORT_LIB_PRIMARY  "/usr/lib64/libonnxruntime.so.1"
+#endif
 #define FF_ORT_LIB_FALLBACK "/usr/share/irlume/onnxruntime/lib/libonnxruntime.so.1"
 
 typedef const OrtApiBase *(*ort_get_api_base_fn)(void);
