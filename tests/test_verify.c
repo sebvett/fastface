@@ -41,6 +41,7 @@ struct step {
 
 static struct step g_steps[160];
 static int g_company, g_embeds;
+static int g_hangup, g_peer;          /* the caller leaves at this picture; its end of the line */
 static int g_n, g_pos, g_rgb_fd = 5, g_pass, g_fail, g_searches;
 static char g_used_ir[FF_PATH_MAX], g_used_rgb[FF_PATH_MAX];
 static double g_t;
@@ -127,6 +128,7 @@ int __wrap_ff_cam_ring_pop(struct ff_cam_ring *r, struct ff_frame_pair *o, int t
         return !g_dead;
     }
     if (g_dead) { (void)poll(NULL, 0, t < 5 ? t : 5); return 0; }
+    if (g_hangup && g_pos == g_hangup) (void)shutdown(g_peer, SHUT_RDWR);
     if (g_pos >= g_n) return -1;
     if (g_pos == 0 && g_first_t > 0.0) g_t = g_first_t;
     const struct step *s = &g_steps[g_pos];
@@ -304,6 +306,7 @@ static struct ff_response verify(uint32_t flags) {
     snprintf(q.user, sizeof(q.user), "%s", g_who);
     init_response(&g_d, &r);
     g_first_t = g_before_ms > 0.0 ? ff_now_ms() - g_before_ms : 0.0;
+    g_peer = sv[1];
     handle_verify(&g_d, sv[0], &q, &r);
     g_cams_on_at_answer = g_cams_on;
     cameras_off_wait(&g_d);
@@ -340,6 +343,19 @@ static void expect_lockout(const char *name, int want_locked) {
     printf("[%s] %-44s locked=%d want=%d after %d attempts (%s)\n", ok ? "PASS" : "FAIL", name,
            locked, want_locked, n - 1, r.message);
     if (ok) g_pass++; else g_fail++;
+}
+
+/* How many cancelled attempts, each cut short at that picture, until the lockout; 0 = none. */
+static int cancelled_until_locked(int at, int most) {
+    clear_lockout(&g_d, "alice");
+    int n = 0, locked = 0;
+    g_hangup = at;
+    while (!locked && n < most) {
+        locked = verify(0).status == FF_RESP_LOCKED_OUT;
+        if (!locked) n++;
+    }
+    g_hangup = 0;
+    return locked ? n : 0;
 }
 
 static void check(const char *name, int ok) {
@@ -1127,6 +1143,29 @@ int main(void) {
     check("every_retry_after_misses_looks_again", looked);
     script(); FRAMES(40, .sim = 0.75f, .colour = FF_VP_LIT);
     check("owner_accepted_right_after_misses", verify(0).status == FF_RESP_OK);
+
+    printf("=== Cancelled attempts ===\n");
+    script(); FRAMES(100, .sim = .05f);
+    check("a_stranger_cancelling_late_gets_5_tries", cancelled_until_locked(98, 50) == 5);
+    int early = cancelled_until_locked(10, 200);
+    printf("       cancelling at the 10th picture: locked after %d\n", early);
+    check("cancelling_early_only_delays_it", early > 5 && early < 100);
+    script(); FRAMES(100, .sim = .87f, .glare = 1);
+    check("a_fake_cancelling_late_gets_5_tries", cancelled_until_locked(98, 50) == 5);
+    check("one_picture_is_no_verdict", cancelled_until_locked(1, 100) == 0);
+    script(); FRAMES(100, .sim = ABSENT);
+    check("nobody_there", cancelled_until_locked(98, 50) == 0);
+    script(); FRAMES(100, .sim = .87f, .colour = FF_VP_LIT_NO_FACE);
+    check("the_owner_badly_lit", cancelled_until_locked(98, 50) == 0);
+    script(); FRAMES(30, .sim = .05f);
+    clear_lockout(&g_d, "alice"); g_hangup = 28;
+    for (int i = 0; i < 2; i++) (void)verify(0);
+    g_hangup = 0;
+    double before = find_lockout_entry(&g_d, "alice")->cut_short_ms;
+    script(); FRAMES(20, .sim = .87f);
+    check("recognised_starts_afresh", before > 0.0 && verify(0).status == FF_RESP_OK &&
+          find_lockout_entry(&g_d, "alice")->cut_short_ms == 0.0);
+    clear_lockout(&g_d, "alice");
 
     printf("=== Remembered cameras ===\n");
     char cam[128], cal[128];
