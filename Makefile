@@ -5,10 +5,10 @@ ORT_LD  := -ldl -lm -pthread
 PAM_LIB ?= $(shell test -f /usr/include/security/pam_modules.h && echo -lpam || echo /usr/lib64/libpam.so.0)
 BUILD   := build
 
-CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
-CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h src/presence.h
+CORE_SRC := src/cam_ring.c src/cam_convert.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
+CORE_HDR := src/cam_ring.h src/cam_convert.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h src/presence.h
 
-.PHONY: all clean run bench test fuzz
+.PHONY: all clean run bench test test-asan fuzz
 
 all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so $(BUILD)/fastface-enroll-helper
 
@@ -62,12 +62,23 @@ $(BUILD)/test_pam_factors: tests/test_pam_factors.c src/pam_fastface.c src/proto
 $(BUILD)/test_cam_ring: tests/test_cam_ring.c src/cam_ring.c src/cam_ring.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_cam_ring.c -lm -pthread
 
-test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_cam_ring $(BUILD)/test_pam_factors
+$(BUILD)/test_convert: tests/test_convert.c src/cam_convert.c src/cam_convert.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_convert.c src/cam_convert.c -ldl -pthread
+
+test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_cam_ring $(BUILD)/test_pam_factors $(BUILD)/test_convert
 	./$(BUILD)/test_regression
 	./$(BUILD)/test_verify
 	./$(BUILD)/test_devices
 	./$(BUILD)/test_cam_ring
 	./$(BUILD)/test_pam_factors
+	./$(BUILD)/test_convert
+
+# What handles images and names that come from devices, with AddressSanitizer and UBSan.
+ASAN := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
+ASAN_TESTS := test_convert test_devices test_cam_ring
+test-asan:
+	$(MAKE) BUILD=$(BUILD)/asan CC="$(CC) $(ASAN)" $(ASAN_TESTS:%=$(BUILD)/asan/%)
+	set -e; for t in $(ASAN_TESTS); do ./$(BUILD)/asan/$$t; done
 
 $(BUILD)/fuzz_parsers: tests/fuzz_parsers.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/fuzz_parsers.c $(CORE_SRC) $(ORT_LD)
