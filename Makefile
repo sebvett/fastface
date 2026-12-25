@@ -24,8 +24,8 @@ $(BUILD)/cam_bench: src/cam_bench.c | $(BUILD)
 $(BUILD)/ort_bench: src/ort_bench.c src/cam_ring.c $(RING_DEP) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/ort_bench.c src/cam_ring.c $(RING_DEP) $(ORT_LD)
 
-$(BUILD)/fastface: src/ff_cli.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ src/ff_cli.c $(CORE_SRC) $(ORT_LD)
+$(BUILD)/fastface: src/ff_cli.c src/doctor.c src/doctor.h $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/ff_cli.c src/doctor.c $(CORE_SRC) $(ORT_LD)
 
 $(BUILD)/fastfaced: src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/fastfaced.c $(CORE_SRC) $(ORT_LD)
@@ -68,17 +68,22 @@ $(BUILD)/test_cam_ring: tests/test_cam_ring.c src/cam_ring.c $(RING_DEP) $(CORE_
 $(BUILD)/test_convert: tests/test_convert.c src/cam_convert.c src/cam_convert.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_convert.c src/cam_convert.c -ldl -pthread
 
-test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_cam_ring $(BUILD)/test_pam_factors $(BUILD)/test_convert
+# Includes doctor.c itself.
+$(BUILD)/test_doctor: tests/test_doctor.c src/doctor.c src/doctor.h $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_doctor.c $(CORE_SRC) $(ORT_LD)
+
+test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_cam_ring $(BUILD)/test_pam_factors $(BUILD)/test_convert $(BUILD)/test_doctor
 	./$(BUILD)/test_regression
 	./$(BUILD)/test_verify
 	./$(BUILD)/test_devices
 	./$(BUILD)/test_cam_ring
 	./$(BUILD)/test_pam_factors
 	./$(BUILD)/test_convert
+	./$(BUILD)/test_doctor
 
 # What handles images and names that come from devices, with AddressSanitizer and UBSan.
 ASAN := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
-ASAN_TESTS := test_convert test_devices test_cam_ring
+ASAN_TESTS := test_convert test_devices test_cam_ring test_doctor
 test-asan:
 	$(MAKE) BUILD=$(BUILD)/asan CC="$(CC) $(ASAN)" $(ASAN_TESTS:%=$(BUILD)/asan/%)
 	set -e; for t in $(ASAN_TESTS); do ./$(BUILD)/asan/$$t; done
