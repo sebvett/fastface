@@ -27,3 +27,17 @@ jobs:
         run: |
           make build/fuzz_parsers
           timeout 300 ./build/fuzz_parsers 0xC0FFEE42 20000
+
+  # Real sudo logins on each distribution's own PAM files. Changes only the job's container.
+  pam:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ 'fedora:latest', 'debian:13', 'ubuntu:26.04', 'archlinux:base-devel' ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/pam_ctl.sh
