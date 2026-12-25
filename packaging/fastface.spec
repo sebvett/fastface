@@ -111,6 +111,10 @@ make test
 %systemd_post fastfaced.service
 
 %preun
+if [ "$1" -eq 0 ] && %{_libexecdir}/fastface-pam-ctl status >/dev/null 2>&1; then
+    # Removed, not upgraded: take fastface out of /etc/pam.d. Passwords work even if this fails.
+    %{_libexecdir}/fastface-pam-ctl disable || :
+fi
 %systemd_preun fastfaced.service
 
 %postun
