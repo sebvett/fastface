@@ -1021,6 +1021,30 @@ static void test_presence(void) {
     check("trouble_does_not_forgive_misses", LOCKS(GONE, GONE, FF_RESP_BUSY, GONE) == 4);
 }
 
+/* The administrator's cameras.conf against the record made when a face was set up. */
+static void test_camera_limits(const char *dir) {
+    char cam[160], conf[160];
+    struct ff_user_devices dev;
+    snprintf(cam, sizeof(cam), "%s/carol.cam", dir);
+    snprintf(conf, sizeof(conf), "%s/cameras.conf", dir);
+    int ok = ff_campin_save(cam, "/dev/v4l/by-path/none:1.0-video-index0", "/dev/v4l/by-path/none:1.2-video-index0") == 0;
+    g_d.cfg.cameras_conf = conf;
+    load_user_devices(&g_d, "carol", &dev);
+    check("limits_without_a_file", ok && dev.pin == FF_CAMPIN_OK);
+    ok = ff_write_public_file(conf, "ir-bits=10\n", 11) == 0;
+    load_user_devices(&g_d, "carol", &dev);
+    check("limits_naming_no_camera", ok && dev.pin == FF_CAMPIN_OK);
+    ok = ff_write_public_file(conf, "ir=5986:2145\n", 13) == 0;
+    load_user_devices(&g_d, "carol", &dev);
+    check("limits_other_camera_refused", ok && dev.pin == FF_CAMPIN_BAD);
+    ok = ff_write_public_file(conf, "ir=what\n", 8) == 0;
+    load_user_devices(&g_d, "carol", &dev);
+    check("limits_unreadable_file_refused", ok && dev.pin == FF_CAMPIN_BAD);
+    g_d.cfg.cameras_conf = NULL;
+    (void)unlink(cam);
+    (void)unlink(conf);
+}
+
 int main(void) {
     g_main = pthread_self();
     char dir[] = "/tmp/fastface-verify-XXXXXX";
@@ -1032,6 +1056,7 @@ int main(void) {
     g_d.cfg.flash = 1;
     g_d.cfg.options_file = NULL;
     g_d.cfg.devices_dir = dir;
+    g_d.cfg.cameras_conf = NULL;
     g_d.cfg.devices_owner = geteuid();
     snprintf(g_d.ir_path, sizeof(g_d.ir_path), "ir");
     snprintf(g_d.rgb_path, sizeof(g_d.rgb_path), "rgb");
@@ -1049,6 +1074,7 @@ int main(void) {
 
     test_rules();
     test_options(dir);
+    test_camera_limits(dir);
     test_presence();
     printf("=== The owner gets in ===\n");
     script(); FRAMES(8, .sim = .87f);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "cam_ring.h"
+#include "doctor.h"
 #include "face_pipe.h"
 #include "liveness.h"
 #include "proto.h"
@@ -21,6 +22,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage:\n"
             "  %s discover\n"
+            "  %s doctor [--capture]    (--capture turns the infrared camera on for a moment)\n"
             "  %s status [--socket PATH] [--user USER]\n"
             "  %s enroll [--store FILE] [--rec-model PATH] [--det-model PATH] [--threads N] [--dark-thresh V]\n"
             "  %s verify [--dry-run] [--store FILE] [--cal-file PATH] [--rec-model PATH] [--det-model PATH] [--threads N] [--timeout MS] [--sim-thresh V] [--dark-thresh V]\n"
@@ -29,7 +31,7 @@ static void print_usage(const char *prog) {
             "  %s record <label> <seconds> [--note DESC] [--out-dir DIR] [--det-model PATH]\n"
             "  %s seal-templates [--in FILE] [--out FILE]\n"
             "  %s seal-wallet [--out FILE]\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static const char *default_store_path(char *buf, size_t sz) {
@@ -1251,6 +1253,14 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     if (strcmp(cmd, "discover") == 0) {
         return cmd_discover();
+    }
+    if (strcmp(cmd, "doctor") == 0) {
+        int capture = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--capture") == 0) capture = 1;
+            else { print_usage(argv[0]); return 2; }
+        }
+        return ff_doctor(capture);
     }
     if (strcmp(cmd, "status") == 0) {
         const char *sock = FF_DEFAULT_SOCKET;

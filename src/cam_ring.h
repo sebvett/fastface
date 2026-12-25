@@ -1,6 +1,8 @@
 #ifndef FASTFACE_CAM_RING_H
 #define FASTFACE_CAM_RING_H
 
+#include "cam_convert.h"
+
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdint.h>
@@ -75,10 +77,12 @@ struct ff_cam_dev {
     int fd;
     uint32_t width;
     uint32_t height;
-    uint32_t pixfmt;
+    uint32_t pixfmt;        /* of the images handed out: GREY or YUYV */
     uint32_t bytesperline;
+    struct ff_conv conv;    /* in use (fourcc not 0) if the camera delivers something else */
     struct ff_v4l2_buf bufs[FF_V4L2_BUFFERS];
     int nbufs;
+    unsigned raw_max;       /* Y16: the largest value seen, once stopped */
     int open_rc;
     int frames;
     double t_open_start;
@@ -97,7 +101,8 @@ struct ff_cam_ring {
     /* Also set before the start. Ask the infrared camera to light every other frame and hand
      * out only what its own light adds: lit minus unlit. Room light, and pictures that a
      * screen makes itself, cancel out. Cameras that cannot do it, or do not say which frames
-     * were lit, run normally: see flash_on. */
+     * were lit, run normally: see flash_on. So do cameras whose images have to be converted:
+     * the subtraction has only been measured on GREY. */
     int flash;
     int flash_on;       /* the flash is running; infrared images are differences */
 

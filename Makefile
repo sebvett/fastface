@@ -5,8 +5,11 @@ ORT_LD  := -ldl -lm -pthread
 PAM_LIB ?= $(shell test -f /usr/include/security/pam_modules.h && echo -lpam || echo /usr/lib64/libpam.so.0)
 BUILD   := build
 
-CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
-CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h src/presence.h
+CORE_SRC := src/cam_ring.c src/cam_convert.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
+CORE_HDR := src/cam_ring.h src/cam_convert.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h src/presence.h
+
+# What cam_ring.c needs, for programs that use it without the rest.
+RING_DEP := src/cam_convert.c src/device_store.c
 
 .PHONY: all clean run bench test fuzz
 
@@ -18,11 +21,11 @@ $(BUILD):
 $(BUILD)/cam_bench: src/cam_bench.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
-$(BUILD)/ort_bench: src/ort_bench.c src/cam_ring.c src/cam_ring.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ src/ort_bench.c src/cam_ring.c $(ORT_LD)
+$(BUILD)/ort_bench: src/ort_bench.c src/cam_ring.c $(RING_DEP) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/ort_bench.c src/cam_ring.c $(RING_DEP) $(ORT_LD)
 
-$(BUILD)/fastface: src/ff_cli.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ src/ff_cli.c $(CORE_SRC) $(ORT_LD)
+$(BUILD)/fastface: src/ff_cli.c src/doctor.c src/doctor.h $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ src/ff_cli.c src/doctor.c $(CORE_SRC) $(ORT_LD)
 
 $(BUILD)/fastfaced: src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ src/fastfaced.c $(CORE_SRC) $(ORT_LD)
@@ -59,15 +62,32 @@ $(BUILD)/test_pam_factors: tests/test_pam_factors.c src/pam_fastface.c src/proto
 	$(CC) $(CFLAGS) -o $@ tests/test_pam_factors.c $(PAM_LIB) -pthread
 
 # Includes cam_ring.c itself to reach the frame pairing.
-$(BUILD)/test_cam_ring: tests/test_cam_ring.c src/cam_ring.c src/cam_ring.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ tests/test_cam_ring.c -lm -pthread
+$(BUILD)/test_cam_ring: tests/test_cam_ring.c src/cam_ring.c $(RING_DEP) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_cam_ring.c $(RING_DEP) -ldl -lm -pthread
 
-test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_cam_ring $(BUILD)/test_pam_factors
+$(BUILD)/test_convert: tests/test_convert.c src/cam_convert.c src/cam_convert.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_convert.c src/cam_convert.c -ldl -pthread
+
+# Includes doctor.c itself.
+$(BUILD)/test_doctor: tests/test_doctor.c src/doctor.c src/doctor.h $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_doctor.c $(CORE_SRC) $(ORT_LD)
+
+test: $(BUILD)/test_regression $(BUILD)/test_verify $(BUILD)/test_devices $(BUILD)/test_cam_ring $(BUILD)/test_pam_factors $(BUILD)/test_convert $(BUILD)/test_doctor
 	./$(BUILD)/test_regression
 	./$(BUILD)/test_verify
 	./$(BUILD)/test_devices
 	./$(BUILD)/test_cam_ring
 	./$(BUILD)/test_pam_factors
+	./$(BUILD)/test_convert
+	./$(BUILD)/test_doctor
+
+# What handles images and names that come from devices, with AddressSanitizer and UBSan.
+ASAN := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g
+ASAN_TESTS := test_convert test_devices test_cam_ring test_doctor
+.PHONY: test-asan
+test-asan:
+	$(MAKE) BUILD=$(BUILD)/asan CC="$(CC) $(ASAN)" $(ASAN_TESTS:%=$(BUILD)/asan/%)
+	set -e; for t in $(ASAN_TESTS); do ./$(BUILD)/asan/$$t; done
 
 $(BUILD)/fuzz_parsers: tests/fuzz_parsers.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/fuzz_parsers.c $(CORE_SRC) $(ORT_LD)
@@ -99,5 +119,5 @@ $(BUILD)/flash_check: tools/flash_check.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 $(BUILD)/early_replay: tools/early_replay.c src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/early_replay.c $(filter-out src/cam_ring.c,$(CORE_SRC)) $(ORT_LD)
 
-$(BUILD)/start_trace: tools/start_trace.c src/cam_ring.c src/cam_ring.h | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc -o $@ tools/start_trace.c src/cam_ring.c -lm -pthread
+$(BUILD)/start_trace: tools/start_trace.c src/cam_ring.c $(RING_DEP) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/start_trace.c src/cam_ring.c $(RING_DEP) -ldl -lm -pthread
