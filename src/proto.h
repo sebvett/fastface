@@ -62,7 +62,11 @@ enum ff_resp_status {
 
 /* Response-only flags (returned in ff_response.flags) */
 #define FF_RESP_FLAG_LOCK_SESSION  (1u << 31)
-#define FF_RESP_FLAG_HAND_SEEN     (1u << 30) /* with FF_RESP_PROGRESS: the raised hand was seen, not the face step */
+/* With FF_RESP_PROGRESS, about the raised hand and not the face step. For display only: */
+#define FF_RESP_FLAG_HAND_SEEN     (1u << 30) /* it was seen */
+#define FF_RESP_FLAG_HAND_WAIT     (1u << 29) /* not yet: the last request had one just now, so first it must be down */
+#define FF_RESP_FLAG_HAND_LOWER    (1u << 28) /* ... and it is still up */
+#define FF_RESP_FLAG_HAND_RAISE    (1u << 27) /* it was down and may be raised again */
 
 struct ff_request {
     uint32_t magic;

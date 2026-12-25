@@ -66,11 +66,14 @@
 #define FF_WARM_AFTER_VERIFY_MS 3000.0  /* a request this soon after a verify was meant for that one */
 #define FF_WARM_FIRST_MS        400.0   /* no new picture by then: open the cameras afresh */
 #define FF_WARM_STARTUP_MS      1000.0  /* ... or by this long after they were opened */
-/* One raised hand approves one request. For this long after an approval the hand has to be
- * seen lowered first: this long without a break, while the face is still recognised. */
+/* One raised hand approves one request. For FF_HAND_AGAIN_MS after an approval the hand has to
+ * be seen lowered first: this long without a break, while the face is still recognised. The
+ * detector rarely misses a raised hand in colour (2 of 577 recorded images, never for longer
+ * than 127 ms) but does in infrared (up to 1.0 s at 4 images a second), so the dark takes longer. */
 #define FF_HAND_AGAIN_MS        10000.0
-#define FF_HAND_LOWERED_MS      1000.0
-#define FF_HAND_LOWERED_FRAMES  6
+#define FF_HAND_LOWERED_MS      500.0
+#define FF_HAND_LOWERED_DARK_MS 1000.0
+#define FF_HAND_LOWERED_FRAMES  4
 #define FF_EARLY_PICTURES       2       /* pictures from before the request that a face check may use */
 #define FF_EARLY_AGE_MS         500.0   /* ... none older than this when it came */
 #define FF_WARM_SLEPT_MS        100.0   /* suspended this long: the stream cannot be trusted */
@@ -1121,6 +1124,16 @@ static void handle_warm(struct ff_daemon *d, int client_fd, const struct ff_requ
     copy_str(resp->message, sizeof(resp->message), "cameras starting");
 }
 
+/* Tells the caller something about the raised hand, for display only. */
+static void tell_hand(int client_fd, const struct ff_response *resp, uint32_t flag, const char *message) {
+    struct ff_response prog = *resp;
+    prog.status = FF_RESP_PROGRESS;
+    prog.flags |= flag;
+    explicit_bzero(prog.auth_token, sizeof(prog.auth_token));
+    copy_str(prog.message, sizeof(prog.message), message);
+    (void)write_full(client_fd, &prog, sizeof(prog));
+}
+
 /* May a hand still be up beside the head, in either image? */
 static int hand_still_up(struct ff_face_pipe *pipe, const struct ff_frame_pair *fp,
                          const struct ff_face_det *rgb_face, const struct ff_face_det *ir_face) {
@@ -1327,6 +1340,9 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     int lower_first = want_gesture && d->hand_used_ms > 0.0 && t_start - d->hand_used_ms < FF_HAND_AGAIN_MS;
     int lowered = 0;              /* pictures in a row without a raised hand */
     double lowered_ms = 0.0;      /* time stamp of the first of them */
+    int lowered_dark = 0;         /* one of them had no face in colour */
+    int told_lower = 0;
+    if (lower_first) tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_WAIT, "no raised hand yet");
     /* Per-verify gesture timing, logged once at the end: when the face was accepted,
      * when a raised hand was first counted, how often the hold restarted, and why
      * frames did not count. */
@@ -1489,12 +1505,21 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             gd.frames++;
             if (sim < thresh) gd.sim_low++;
             if (lower_first) {
-                if (sim < thresh || hand_still_up(d->pipe, fp, rgb_face, ir_face)) {
+                int up = sim >= thresh && hand_still_up(d->pipe, fp, rgb_face, ir_face);
+                if (up && !told_lower) {
+                    told_lower = 1;
+                    tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_LOWER, "lower the hand first");
+                }
+                if (up || sim < thresh) {
                     lowered = 0;
-                } else if (lowered++ == 0) {
-                    lowered_ms = fp->ir_ktime_ms;
-                } else if (lowered >= FF_HAND_LOWERED_FRAMES && fp->ir_ktime_ms - lowered_ms >= FF_HAND_LOWERED_MS) {
+                } else {
+                    if (lowered++ == 0) { lowered_ms = fp->ir_ktime_ms; lowered_dark = 0; }
+                    if (!rgb_face) lowered_dark = 1;
+                }
+                if (lowered >= FF_HAND_LOWERED_FRAMES &&
+                    fp->ir_ktime_ms - lowered_ms >= (lowered_dark ? FF_HAND_LOWERED_DARK_MS : FF_HAND_LOWERED_MS)) {
                     lower_first = 0;
+                    tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_RAISE, "the hand may be raised");
                 }
             } else if (sim >= thresh && !hand_held) {
                 int on_rgb = rgb_face != NULL;
@@ -1533,15 +1558,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             double prev_start = hold.start_ms;
             if (!hand_held && ff_gesture_hold_update(&hold, fp->ir_ktime_ms, raised)) {
                 hand_held = 1;
-                if (!face_verified) {
-                    /* Display only, like the message above. */
-                    struct ff_response prog = *resp;
-                    prog.status = FF_RESP_PROGRESS;
-                    prog.flags |= FF_RESP_FLAG_HAND_SEEN;
-                    explicit_bzero(prog.auth_token, sizeof(prog.auth_token));
-                    copy_str(prog.message, sizeof(prog.message), "raised hand seen");
-                    (void)write_full(client_fd, &prog, sizeof(prog));
-                }
+                if (!face_verified) tell_hand(client_fd, resp, FF_RESP_FLAG_HAND_SEEN, "raised hand seen");
             }
             if (prev_hold > 0 && (hold.frames == 0 || hold.start_ms != prev_start)) gd.restarts++;
             if (hold.frames == 1 && raised) gd.last_hold_start_ms = now - t_start;

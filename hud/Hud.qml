@@ -153,6 +153,10 @@ Window {
                     }
                     function nextLabelText(n) {
                         if (n !== next || (n === "face" && !hud.turnHint)) return ""
+                        /* One raised hand allows one request, so after one it has to go down
+                         * for a moment. Say so only to those whose hand is still up. */
+                        if (n === "hand" && hud.handHint === "lower") return qsTr("Lower your hand")
+                        if (n === "hand" && hud.handHint === "wait") return ""
                         if (remaining === 1 && n === "hand") return qsTr("Raise hand to allow")
                         if (remaining === 1 && n === "finger") return qsTr("Touch fingerprint sensor to allow")
                         return root.stepLabel(n)
@@ -188,17 +192,18 @@ Window {
                             required property string modelData
                             readonly property bool isNext: modelData === strip.next
                             readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
+                            readonly property bool lower: isNext && modelData === "hand" && hud.handHint === "lower"
                             kind: modelData
                             width: strip.sizeOf(modelData)
                             height: width
                             x: strip.xOf(modelData)
                             y: (strip.height - height) / 2
-                            color: done ? root.cOk : (isNext ? root.cAccent : root.cMuted)
+                            color: done ? root.cOk : (lower ? root.cWarn : (isNext ? root.cAccent : root.cMuted))
                             Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
                             Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
                             Behavior on color { ColorAnimation { duration: 220 } }
                             SequentialAnimation on opacity {
-                                running: stepIcon.isNext && root.active
+                                running: stepIcon.isNext && !stepIcon.lower && root.active
                                 loops: Animation.Infinite
                                 alwaysRunToEnd: true
                                 NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
