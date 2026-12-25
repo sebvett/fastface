@@ -386,6 +386,21 @@ impl<'a> Attempt<'a> {
     }
 
     fn on_progress(&mut self, resp: &Response) {
+        // Whether the hand may be raised yet: for display only.
+        let hints = [
+            (abi::FF_RESP_FLAG_HAND_WAIT, "wait"),
+            (abi::FF_RESP_FLAG_HAND_LOWER, "lower"),
+            (abi::FF_RESP_FLAG_HAND_RAISE, "raise"),
+        ];
+        if let Some((_, hint)) = hints.iter().find(|(flag, _)| resp.has_flag(*flag)) {
+            if self.opts.hand {
+                self.hud.say(format_args!("HINT {hint}"));
+                if *hint == "raise" {
+                    self.hand_shown = false; // one shown before no longer counts
+                }
+            }
+            return;
+        }
         if resp.has_flag(abi::FF_RESP_FLAG_HAND_SEEN) {
             // Shown as done; it only counts with the daemon's final answer.
             if self.opts.hand {

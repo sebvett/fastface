@@ -100,6 +100,9 @@ int main(void) {
     U32(FF_FLAG_HEAD_TURN);
     U32(FF_RESP_FLAG_LOCK_SESSION);
     U32(FF_RESP_FLAG_HAND_SEEN);
+    U32(FF_RESP_FLAG_HAND_WAIT);
+    U32(FF_RESP_FLAG_HAND_LOWER);
+    U32(FF_RESP_FLAG_HAND_RAISE);
 
     NUM("usize", "REQ_LEN", sizeof(struct ff_request));
     FIELD("REQ", ff_request, magic);

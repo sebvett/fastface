@@ -63,6 +63,9 @@ static const struct scenario TABLE[] = {
     /* Hand, and the order of events */
     { .name = "face, hand", .opts = D "factors=hand", .daemon = "r p 40 ok", .hud = "w", .expect = OK },
     { .name = "hand first", .opts = D "factors=hand", .daemon = "r h 40 p 40 ok", .hud = "w", .expect = OK },
+    { .name = "hand to be lowered first", .opts = D "factors=hand", .daemon = "r hwait p 40 hlower 40 hraise 40 ok", .hud = "w", .expect = OK },
+    { .name = "told of the hand is not a face", .opts = D "factors=hand", .daemon = "r hwait hlower hraise 40 close", .hud = "w", .expect = IGN },
+    { .name = "told of a hand nobody asked for", .opts = D, .daemon = "r hwait hlower hraise p 40 ok", .hud = "w", .expect = OK },
     { .name = "hand seen is not a hand", .opts = D "factors=hand", .daemon = "r p h 40 close", .hud = "w", .expect = IGN },
     { .name = "hand seen is not a face", .opts = D, .daemon = "r h 40 close", .hud = "w", .expect = IGN },
     { .name = "progress twice", .opts = D "factors=hand", .daemon = "r p p h h 40 ok", .hud = "w", .expect = OK },

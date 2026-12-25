@@ -519,6 +519,9 @@ static void play_daemon(int fd, char *script) {
         r.status = 77;
         for (size_t i = 0; i < 12; i++) if (strcmp(word, STATUS[i]) == 0) r.status = (uint16_t)i;
         if (strcmp(word, "h") == 0) { r.status = FF_RESP_PROGRESS; r.flags |= FF_RESP_FLAG_HAND_SEEN; }
+        if (strcmp(word, "hwait") == 0) { r.status = FF_RESP_PROGRESS; r.flags |= FF_RESP_FLAG_HAND_WAIT; }
+        if (strcmp(word, "hlower") == 0) { r.status = FF_RESP_PROGRESS; r.flags |= FF_RESP_FLAG_HAND_LOWER; }
+        if (strcmp(word, "hraise") == 0) { r.status = FF_RESP_PROGRESS; r.flags |= FF_RESP_FLAG_HAND_RAISE; }
         size_t n = cut ? cut : sizeof(r);
         if (split) {
             put_all(fd, (uint8_t *)&r, 5);
