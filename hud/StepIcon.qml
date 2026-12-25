@@ -7,6 +7,15 @@ Canvas {
     property color color: "white"
     property real stroke: Math.max(1.4, Math.min(width, height) / 14)
 
+    /* Face (B3 Horizon Split-Prism) animation state: "idle", "searching", "found", "fail". */
+    property string faceState: "idle"
+    property real faceShear: 2.0
+    property real faceExpandY: 0.0
+    property real faceArcScale: 1.0
+    property real faceDotScale: 1.0
+    property real faceClose: 0.0
+    property real faceShakeX: 0.0
+
     implicitWidth: 24
     implicitHeight: 24
     antialiasing: true
@@ -15,6 +24,75 @@ Canvas {
     onColorChanged: requestPaint()
     onWidthChanged: requestPaint()
     onHeightChanged: requestPaint()
+    onFaceShearChanged: requestPaint()
+    onFaceExpandYChanged: requestPaint()
+    onFaceArcScaleChanged: requestPaint()
+    onFaceDotScaleChanged: requestPaint()
+    onFaceCloseChanged: requestPaint()
+    onFaceShakeXChanged: requestPaint()
+
+    onFaceStateChanged: {
+        if (kind !== "face") return
+        if (faceState === "searching") {
+            faceExpandY = 0.0
+            faceArcScale = 1.0
+            faceDotScale = 1.0
+            faceClose = 0.0
+            faceShakeX = 0.0
+            failShake.stop()
+            searchAnim.restart()
+        } else {
+            searchAnim.stop()
+            if (faceState === "found") {
+                faceShear = 0.0
+                faceExpandY = 2.0
+                faceArcScale = 1.15
+                faceDotScale = 1.5
+                faceClose = 0.0
+                faceShakeX = 0.0
+                failShake.stop()
+            } else if (faceState === "fail") {
+                faceShear = 0.0
+                faceExpandY = 0.0
+                faceArcScale = 1.0
+                faceDotScale = 0.95
+                faceClose = 1.0
+                failShake.restart()
+            } else {
+                faceShear = 2.0
+                faceExpandY = 0.0
+                faceArcScale = 1.0
+                faceDotScale = 1.0
+                faceClose = 0.0
+                faceShakeX = 0.0
+                failShake.stop()
+            }
+        }
+    }
+
+    Behavior on faceShear { enabled: icon.faceState !== "searching"; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+    Behavior on faceExpandY { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+    Behavior on faceArcScale { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+    Behavior on faceDotScale { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+    Behavior on faceClose { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+
+    SequentialAnimation {
+        id: searchAnim
+        running: icon.kind === "face" && icon.faceState === "searching"
+        loops: Animation.Infinite
+        NumberAnimation { target: icon; property: "faceShear"; from: -2.5; to: 2.5; duration: 575; easing.type: Easing.InOutSine }
+        NumberAnimation { target: icon; property: "faceShear"; from: 2.5; to: -2.5; duration: 575; easing.type: Easing.InOutSine }
+    }
+
+    SequentialAnimation {
+        id: failShake
+        running: false
+        NumberAnimation { target: icon; property: "faceShakeX"; to: -2.0; duration: 70 }
+        NumberAnimation { target: icon; property: "faceShakeX"; to: 2.0; duration: 70 }
+        NumberAnimation { target: icon; property: "faceShakeX"; to: -1.2; duration: 70 }
+        NumberAnimation { target: icon; property: "faceShakeX"; to: 1.2; duration: 70 }
+        NumberAnimation { target: icon; property: "faceShakeX"; to: 0.0; duration: 70 }
+    }
 
     onPaint: {
         const ctx = getContext("2d")
@@ -29,18 +107,57 @@ Canvas {
         ctx.lineJoin = "round"
 
         if (kind === "face") {
-            const m = w * 0.12, l = w * 0.22
+            /* B3 Horizon Split-Prism in a 24x24 design grid. */
+            const s = Math.min(w, h) / 24
+            const cx = w / 2 + icon.faceShakeX * s
+            const cy = h / 2
+            ctx.lineWidth = Math.max(2.0, 1.9 * s)
+
+            /* Outer split arcs (fade and flatten vertically as faceClose -> 1). */
+            const arcAlpha = Math.max(0, 1 - icon.faceClose)
+            if (arcAlpha > 0.01) {
+                const r = 6.9 * icon.faceArcScale * s
+                const ang = 0.3831 // asin(2.58 / 6.9) matching M5.6 10.1 A6.9 6.9
+                const flatY = 1 - 0.85 * icon.faceClose
+                const collapse = 3.2 * icon.faceClose
+
+                ctx.save()
+                ctx.globalAlpha = arcAlpha
+                ctx.translate(cx + icon.faceShear * s, cy + (0.68 - icon.faceExpandY + collapse) * s)
+                ctx.scale(1, flatY)
+                ctx.beginPath()
+                ctx.arc(0, 0, r, Math.PI + ang, Math.PI * 2 - ang, false)
+                ctx.stroke()
+                ctx.restore()
+
+                ctx.save()
+                ctx.globalAlpha = arcAlpha
+                ctx.translate(cx - icon.faceShear * s, cy + (-0.68 + icon.faceExpandY - collapse) * s)
+                ctx.scale(1, flatY)
+                ctx.beginPath()
+                ctx.arc(0, 0, r, ang, Math.PI - ang, false)
+                ctx.stroke()
+                ctx.restore()
+            }
+
+            /* Closed-eye fail state: _ . _ */
+            if (icon.faceClose > 0.01) {
+                const scaleX = 0.7 + 0.3 * icon.faceClose
+                ctx.save()
+                ctx.globalAlpha = icon.faceClose
+                ctx.beginPath()
+                ctx.moveTo(cx - 7.8 * scaleX * s, cy)
+                ctx.lineTo(cx - 3.7 * scaleX * s, cy)
+                ctx.moveTo(cx + 3.7 * scaleX * s, cy)
+                ctx.lineTo(cx + 7.8 * scaleX * s, cy)
+                ctx.stroke()
+                ctx.restore()
+            }
+
+            /* Centre iris dot. */
             ctx.beginPath()
-            ctx.moveTo(m, m + l); ctx.lineTo(m, m); ctx.lineTo(m + l, m)
-            ctx.moveTo(w - m - l, m); ctx.lineTo(w - m, m); ctx.lineTo(w - m, m + l)
-            ctx.moveTo(m, h - m - l); ctx.lineTo(m, h - m); ctx.lineTo(m + l, h - m)
-            ctx.moveTo(w - m - l, h - m); ctx.lineTo(w - m, h - m); ctx.lineTo(w - m, h - m - l)
-            ctx.stroke()
-            ctx.beginPath(); ctx.arc(w * 0.37, h * 0.42, w * 0.05, 0, Math.PI * 2); ctx.fill()
-            ctx.beginPath(); ctx.arc(w * 0.63, h * 0.42, w * 0.05, 0, Math.PI * 2); ctx.fill()
-            ctx.beginPath()
-            ctx.arc(w * 0.5, h * 0.52, w * 0.17, Math.PI * 0.22, Math.PI * 0.78)
-            ctx.stroke()
+            ctx.arc(cx, cy, 1.9 * icon.faceDotScale * s, 0, Math.PI * 2)
+            ctx.fill()
         } else if (kind === "finger") {
             const cx = w / 2, cy = h * 0.56
             const radii = [w * 0.12, w * 0.24, w * 0.36]

@@ -126,177 +126,230 @@ Window {
             width: parent.width - 2 * root.padSide
             spacing: 6
 
-            /* Status row: finished steps as small ticks, the next step large and labelled. */
+            function withoutFace(list) {
+                const out = []
+                for (let i = 0; i < list.length; i++)
+                    if (list[i] !== "face") out.push(list[i])
+                return out
+            }
+
+            readonly property bool hasFace: hud.configSteps.indexOf("face") >= 0
+            readonly property bool faceDone: hud.doneSteps.indexOf("face") >= 0
+            readonly property bool faceIsNext: root.active && hud.nextStep === "face"
+
+            /* Top block: large hero face icon on the left spanning the status row + first
+             * command line, with the remaining steps and command aligned to its right. */
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 14
 
-                /* One persistent icon per step, positioned by its place in the queue, so a
-                 * step finishing out of turn slides to the end of the ticked row and the next
-                 * step grows; nothing is rebuilt, so every change animates. */
-                Item {
-                    id: strip
-                    readonly property var order: hud.steps            // display order
-                    readonly property string next: root.active ? hud.nextStep : ""
-                    readonly property int gap: 6
-                    readonly property int sepW: 8
-                    readonly property int small: 18
-                    readonly property int big: 30
-
-                    /* Every step the user has to act on says what to do, and the final one
-                     * what it finishes ("… to allow"). Just looking needs no label. */
-                    readonly property int remaining: {
-                        let n = 0
-                        for (let i = 0; i < hud.configSteps.length; i++)
-                            if (hud.doneSteps.indexOf(hud.configSteps[i]) < 0) n++
-                        return n
-                    }
-                    function nextLabelText(n) {
-                        if (n !== next || (n === "face" && !hud.turnHint)) return ""
-                        /* One raised hand allows one request, so after one it has to go down
-                         * for a moment. Say so only to those whose hand is still up. */
-                        if (lowerHand) return qsTr("Lower your hand")
-                        if (n === "hand" && hud.handHint === "wait") return ""
-                        if (remaining === 1 && n === "hand") return qsTr("Raise hand to allow")
-                        if (remaining === 1 && n === "finger") return qsTr("Touch fingerprint sensor to allow")
-                        return root.stepLabel(n)
-                    }
-                    TextMetrics { id: labelTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: strip.nextLabelText(strip.next) }
-
-                    readonly property bool lowerHand: next === "hand" && hud.handHint === "lower"
-                    function sizeOf(n) { return n === next ? (lowerHand ? big * 1.3 : big) : small }
-                    function labelW(n) {
-                        return nextLabelText(n).length > 0 ? gap + 2 + labelTm.advanceWidth : 0
-                    }
-                    function xOf(n) {
-                        let x = 0
-                        for (let i = 0; i < order.length; i++) {
-                            if (order[i] === n) return x
-                            x += sizeOf(order[i]) + labelW(order[i]) + gap + sepW + gap
-                        }
-                        return x
-                    }
-                    readonly property real totalW: {
-                        if (order.length === 0) return 0
-                        const last = order[order.length - 1]
-                        return xOf(last) + sizeOf(last) + labelW(last)
-                    }
-
-                    Layout.preferredWidth: totalW
-                    Layout.preferredHeight: 32
-                    Behavior on Layout.preferredWidth { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-
-                    Repeater {
-                        model: hud.configSteps
-                        delegate: StepIcon {
-                            id: stepIcon
-                            required property string modelData
-                            readonly property bool isNext: modelData === strip.next
-                            readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
-                            readonly property bool lower: isNext && strip.lowerHand
-                            kind: lower ? "lowerhand" : modelData
-                            width: strip.sizeOf(modelData)
-                            height: lower ? strip.big : width
-                            x: strip.xOf(modelData)
-                            y: (strip.height - height) / 2
-                            color: done ? root.cOk : (lower ? root.cWarn : (isNext ? root.cAccent : root.cMuted))
-                            Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
-                            Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
-                            Behavior on color { ColorAnimation { duration: 220 } }
-                            SequentialAnimation on opacity {
-                                running: stepIcon.isNext && !stepIcon.lower && root.active
-                                loops: Animation.Infinite
-                                alwaysRunToEnd: true
-                                NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
-                                NumberAnimation { from: 0.55; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
-                            }
-                        }
-                    }
-
-                    Repeater {
-                        model: Math.max(0, strip.order.length - 1)
-                        delegate: Text {
-                            required property int index
-                            text: "›"
-                            color: root.cMuted
-                            font.pixelSize: 16
-                            x: strip.xOf(strip.order[index + 1]) - strip.gap - strip.sepW
-                            y: (strip.height - height) / 2
-                            Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
-                        }
-                    }
-
-                    Text {
-                        id: nextLabel
-                        text: strip.nextLabelText(strip.next)
-                        visible: text.length > 0
-                        x: strip.xOf(strip.next) + strip.sizeOf(strip.next) + strip.gap + 2
-                        y: (strip.height - height) / 2
-                        color: root.cText
-                        font.pixelSize: 15
-                        font.weight: Font.DemiBold
-                        Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
-                        onTextChanged: if (nextLabel.text.length > 0) fadeIn.restart()
-                        NumberAnimation { id: fadeIn; target: nextLabel; property: "opacity"; from: 0; to: 1; duration: 220 }
-                    }
+                StepIcon {
+                    id: heroFace
+                    visible: body.hasFace
+                    kind: "face"
+                    faceState: body.faceDone ? "found"
+                             : (root.failed && !root.cancelled) ? "fail"
+                             : body.faceIsNext ? "searching"
+                             : "idle"
+                    width: 54
+                    height: 54
+                    Layout.preferredWidth: 54
+                    Layout.preferredHeight: 54
+                    Layout.alignment: Qt.AlignTop
+                    color: body.faceDone ? root.cOk
+                         : (root.failed && !root.cancelled) ? root.cBad
+                         : body.faceIsNext ? root.cAccent
+                         : root.cMuted
+                    Behavior on color { ColorAnimation { duration: 220 } }
                 }
 
-                /* Outcome, replacing the "next step" once finished. */
-                RowLayout {
-                    visible: root.ok || root.failed
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.alignment: hud.command.length > 0 ? Qt.AlignTop : Qt.AlignVCenter
                     spacing: 6
-                    Text { text: "›"; color: root.cMuted; font.pixelSize: 16 }
-                    StepIcon {
-                        kind: root.ok ? "check" : (root.cancelled ? "cross" : "key")
-                        width: 30
-                        height: 30
-                        Layout.preferredWidth: 30
-                        Layout.preferredHeight: 30
-                        color: root.stateColor
-                    }
-                    ColumnLayout {
-                        spacing: 0
+
+                    /* Status row: supplementary steps and outcome, aligned beside the hero eye. */
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        /* Hint for the hero face step when head-turn is requested. */
                         Text {
-                            text: root.ok ? qsTr("Allowed") : root.failTitle(hud.failReason)
+                            visible: body.faceIsNext && hud.turnHint
+                            text: root.stepLabel("face")
                             color: root.cText
                             font.pixelSize: 15
                             font.weight: Font.DemiBold
                         }
-                        Text {
-                            visible: root.failed && !root.cancelled
-                            text: qsTr("Use your password instead")
-                            color: root.cMuted
-                            font.pixelSize: 12
+
+                        /* One persistent icon per supplementary step, animated as steps finish. */
+                        Item {
+                            id: strip
+                            readonly property var order: body.withoutFace(hud.steps)
+                            readonly property var configOrder: body.withoutFace(hud.configSteps)
+                            readonly property string next: root.active ? hud.nextStep : ""
+                            readonly property int gap: 6
+                            readonly property int sepW: 8
+                            readonly property int small: 18
+                            readonly property int big: 30
+
+                            /* Every step the user has to act on says what to do, and the final one
+                             * what it finishes ("… to allow"). Just looking needs no label. */
+                            readonly property int remaining: {
+                                let n = 0
+                                for (let i = 0; i < hud.configSteps.length; i++)
+                                    if (hud.doneSteps.indexOf(hud.configSteps[i]) < 0) n++
+                                return n
+                            }
+                            function nextLabelText(n) {
+                                if (n !== next || n === "face") return ""
+                                /* One raised hand allows one request, so after one it has to go down
+                                 * for a moment. Say so only to those whose hand is still up. */
+                                if (lowerHand) return qsTr("Lower your hand")
+                                if (n === "hand" && hud.handHint === "wait") return ""
+                                if (remaining === 1 && n === "hand") return qsTr("Raise hand to allow")
+                                if (remaining === 1 && n === "finger") return qsTr("Touch fingerprint sensor to allow")
+                                return root.stepLabel(n)
+                            }
+                            TextMetrics { id: labelTm; font.pixelSize: 15; font.weight: Font.DemiBold; text: strip.nextLabelText(strip.next) }
+
+                            readonly property bool lowerHand: next === "hand" && hud.handHint === "lower"
+                            function sizeOf(n) { return n === next ? (lowerHand ? big * 1.3 : big) : small }
+                            function labelW(n) {
+                                return nextLabelText(n).length > 0 ? gap + 2 + labelTm.advanceWidth : 0
+                            }
+                            function xOf(n) {
+                                let x = 0
+                                for (let i = 0; i < order.length; i++) {
+                                    if (order[i] === n) return x
+                                    x += sizeOf(order[i]) + labelW(order[i]) + gap + sepW + gap
+                                }
+                                return x
+                            }
+                            readonly property real totalW: {
+                                if (order.length === 0) return 0
+                                const last = order[order.length - 1]
+                                return xOf(last) + sizeOf(last) + labelW(last)
+                            }
+
+                            visible: order.length > 0
+                            Layout.preferredWidth: totalW
+                            Layout.preferredHeight: 32
+                            Behavior on Layout.preferredWidth { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+                            Repeater {
+                                model: strip.configOrder
+                                delegate: StepIcon {
+                                    id: stepIcon
+                                    required property string modelData
+                                    readonly property bool isNext: modelData === strip.next
+                                    readonly property bool done: hud.doneSteps.indexOf(modelData) >= 0
+                                    readonly property bool lower: isNext && strip.lowerHand
+                                    kind: lower ? "lowerhand" : modelData
+                                    width: strip.sizeOf(modelData)
+                                    height: lower ? strip.big : width
+                                    x: strip.xOf(modelData)
+                                    y: (strip.height - height) / 2
+                                    color: done ? root.cOk : (lower ? root.cWarn : (isNext ? root.cAccent : root.cMuted))
+                                    Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                                    Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                                    Behavior on color { ColorAnimation { duration: 220 } }
+                                    SequentialAnimation on opacity {
+                                        running: stepIcon.isNext && !stepIcon.lower && root.active
+                                        loops: Animation.Infinite
+                                        alwaysRunToEnd: true
+                                        NumberAnimation { from: 1.0; to: 0.55; duration: 700; easing.type: Easing.InOutSine }
+                                        NumberAnimation { from: 0.55; to: 1.0; duration: 700; easing.type: Easing.InOutSine }
+                                    }
+                                }
+                            }
+
+                            Repeater {
+                                model: Math.max(0, strip.order.length - 1)
+                                delegate: Text {
+                                    required property int index
+                                    text: "›"
+                                    color: root.cMuted
+                                    font.pixelSize: 16
+                                    x: strip.xOf(strip.order[index + 1]) - strip.gap - strip.sepW
+                                    y: (strip.height - height) / 2
+                                    Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                                }
+                            }
+
+                            Text {
+                                id: nextLabel
+                                text: strip.nextLabelText(strip.next)
+                                visible: text.length > 0
+                                x: strip.xOf(strip.next) + strip.sizeOf(strip.next) + strip.gap + 2
+                                y: (strip.height - height) / 2
+                                color: root.cText
+                                font.pixelSize: 15
+                                font.weight: Font.DemiBold
+                                Behavior on x { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                                onTextChanged: if (nextLabel.text.length > 0) fadeIn.restart()
+                                NumberAnimation { id: fadeIn; target: nextLabel; property: "opacity"; from: 0; to: 1; duration: 220 }
+                            }
                         }
+
+                        /* Outcome, replacing the "next step" once finished. */
+                        RowLayout {
+                            visible: root.ok || root.failed
+                            spacing: 6
+                            Text { visible: strip.order.length > 0; text: "›"; color: root.cMuted; font.pixelSize: 16 }
+                            StepIcon {
+                                kind: root.ok ? "check" : (root.cancelled ? "cross" : "key")
+                                width: 30
+                                height: 30
+                                Layout.preferredWidth: 30
+                                Layout.preferredHeight: 30
+                                color: root.stateColor
+                            }
+                            ColumnLayout {
+                                spacing: 0
+                                Text {
+                                    text: root.ok ? qsTr("Allowed") : root.failTitle(hud.failReason)
+                                    color: root.cText
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    visible: root.failed && !root.cancelled
+                                    text: qsTr("Use your password instead")
+                                    color: root.cMuted
+                                    font.pixelSize: 12
+                                }
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    /* Who asked, only when unexpected (not an interactive shell). A hint only:
+                     * any process can call itself anything. */
+                    Text {
+                        Layout.fillWidth: true
+                        visible: hud.source.length > 0 && hud.command.length > 0
+                        text: qsTr("started by %1").arg(hud.source)
+                        color: root.cMuted
+                        font.pixelSize: 12
+                        elide: Text.ElideRight
+                    }
+
+                    /* The full command, wrapped rather than cut, offset right of the hero eye. */
+                    Text {
+                        Layout.fillWidth: true
+                        visible: hud.command.length > 0
+                        text: hud.command
+                        color: root.cText
+                        font.family: Kirigami.Theme.fixedWidthFont.family
+                        font.pixelSize: 13
+                        wrapMode: Text.WrapAnywhere
+                        textFormat: Text.PlainText
+                        maximumLineCount: 12
+                        elide: Text.ElideMiddle
                     }
                 }
-
-                Item { Layout.fillWidth: true }
-            }
-
-            /* Who asked, only when unexpected (not an interactive shell). A hint only:
-             * any process can call itself anything. */
-            Text {
-                Layout.fillWidth: true
-                visible: hud.source.length > 0 && hud.command.length > 0
-                text: qsTr("started by %1").arg(hud.source)
-                color: root.cMuted
-                font.pixelSize: 12
-                elide: Text.ElideRight
-            }
-
-            /* The full command, wrapped rather than cut. */
-            Text {
-                Layout.fillWidth: true
-                visible: hud.command.length > 0
-                text: hud.command
-                color: root.cText
-                font.family: Kirigami.Theme.fixedWidthFont.family
-                font.pixelSize: 13
-                wrapMode: Text.WrapAnywhere
-                textFormat: Text.PlainText
-                maximumLineCount: 12
-                elide: Text.ElideMiddle
             }
 
 
