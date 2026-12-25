@@ -751,7 +751,7 @@ static void test_gesture_rules(void) {
     }
 
     /* Hold timing: needs >= 3 frames spanning >= 600 ms; a > 150 ms gap restarts it. */
-    struct ff_gesture_hold h;
+    struct ff_gesture_hold h = {0};
     ff_gesture_hold_reset(&h);
     int early = 0, fired = 0;
     for (int i = 0; i <= 30; i++) {
@@ -771,6 +771,18 @@ static void test_gesture_rules(void) {
     snprintf(detail, sizeof(detail), "frames=%d fired=%d", h.frames, after_gap || after_gap2);
     record_result(!(after_gap || after_gap2) && h.frames == 2 ? "PASS" : "FAIL",
                   "gesture_gap_restarts_hold", detail);
+
+    /* With the infrared flash, images are 136 ms apart and one may miss; not two. */
+    struct ff_gesture_hold f = { .gap_ms = FF_GESTURE_GAP_FLASH_MS };
+    int at = -1;
+    for (int i = 0; i < 8 && at < 0; i++) {
+        if (ff_gesture_hold_update(&f, 1000.0 + i * 136.0, i != 2)) at = i;
+    }
+    ff_gesture_hold_reset(&f);
+    int gap2 = 0;
+    for (int i = 0; i < 7; i++) gap2 |= ff_gesture_hold_update(&f, 5000.0 + i * 136.0, i != 2 && i != 3);
+    snprintf(detail, sizeof(detail), "fired at image %d, after two misses %d", at, gap2);
+    record_result(at == 5 && !gap2 ? "PASS" : "FAIL", "gesture_hold_with_flash", detail);
 }
 
 /* Calibration files must not be able to switch off the camera-agreement check. */

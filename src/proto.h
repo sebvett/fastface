@@ -56,6 +56,9 @@ enum ff_resp_status {
 #define FF_FLAG_LOCK_ON_IMPOSTOR   (1u << 6) /* Experimental: lock session on sustained unknown face (<0.25) */
 #define FF_FLAG_GESTURE_CONFIRM    (1u << 7) /* Only verify once the matched user raises a hand beside their face */
 #define FF_FLAG_HEAD_TURN          (1u << 8) /* Only verify once the matched user has turned their head */
+#define FF_FLAG_FLASH              (1u << 16) /* infrared flash, where the camera has one */
+#define FF_FLAG_START_EARLY        (1u << 17) /* FF_REQ_WARM may start the cameras */
+#define FF_FLAG_KEEP_AWAKE         (1u << 18) /* on mains power, the USB camera is kept from going to sleep */
 
 /* Response-only flags (returned in ff_response.flags) */
 #define FF_RESP_FLAG_LOCK_SESSION  (1u << 31)

@@ -33,6 +33,10 @@ struct step {
     double rgb_early_ms; /* the colour image (or the darkness it showed) is this much older */
     int   other_clock;   /* time stamps from some other clock */
     int   skipped;       /* the frame before was never handed to the daemon */
+    int   lost;          /* infrared images missing before this one */
+    int   arrives_late;  /* taken before the request but not stored yet when it came */
+    int   faded;         /* infrared contrast reduced by this many percent */
+    double sleep_ms;     /* the computer is suspended for this long before this frame */
 };
 
 static struct step g_steps[160];
@@ -40,9 +44,15 @@ static int g_company, g_embeds;
 static int g_n, g_pos, g_rgb_fd = 5, g_pass, g_fail, g_searches;
 static char g_used_ir[FF_PATH_MAX], g_used_rgb[FF_PATH_MAX];
 static double g_t;
+static int g_flashing;                /* the cameras can do the infrared flash */
+static double g_half_ms;              /* the unlit half of a picture is this much older */
+static uint32_t g_frame;
+static int g_img[160];                /* the step whose infrared image goes with each step */
+static int g_cur;                     /* the step the daemon is looking at */
+static int g_stored;                  /* pictures handed over from before the request */
 static int g_i;                       /* step the current infrared image came from */
 static uint64_t g_seq;
-static int g_ir_looks, g_rgb_looks, g_late_wanted, g_stop_ms;
+static int g_ir_looks, g_rgb_looks, g_late_wanted, g_flash_wanted, g_stop_ms;
 static volatile int g_cams_on;
 static volatile int g_starts;         /* times cameras were opened */
 static double g_first_t;              /* time stamp before the first frame; 0 = arbitrary */
@@ -54,6 +64,8 @@ static struct ff_daemon g_d;
 
 int __wrap_ff_cam_ring_start(struct ff_cam_ring *r, const char *a, const char *b, double d);
 int __wrap_ff_cam_ring_pop(struct ff_cam_ring *r, struct ff_frame_pair *o, int t);
+int __wrap_ff_cam_ring_recent(struct ff_cam_ring *r, struct ff_frame_pair *o, int n, double since,
+                              double before, uint32_t step);
 void __wrap_ff_cam_ring_stop(struct ff_cam_ring *r);
 int __wrap_ff_detect_grey(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
                           float t, struct ff_face_det *o, int m);
@@ -80,6 +92,9 @@ int __wrap_ff_cam_ring_start(struct ff_cam_ring *r, const char *a, const char *b
     g_seq = 0;
     g_ir_looks = g_rgb_looks = 0;
     g_late_wanted = r->late_pairs;
+    g_flash_wanted = r->flash;
+    r->flash_on = g_flashing;
+    g_frame = 0;
     g_cams_on = 1;
     return 0;
 }
@@ -95,6 +110,16 @@ int __wrap_ff_v4l2_discover(char *a, size_t an, char *b, size_t bn) {
     return 0;
 }
 
+/* Where the face is in step `s`, whose infrared image is number `i`. */
+static void make_faces(const struct step *s, int i) {
+    g_ir = make_ir_det((float)i * 1.5f + (float)s->shift, (float)i * 0.6f, (float)(i % 8) * 1.2f, (float)(i % 8));
+    if (s->posed) {
+        g_ir = make_ir_det((float)(i % 3) * 0.5f + (float)s->shift, 0.0f, 0.0f, 0.0f);
+        g_ir.kps[2][0] += s->turn * 80.0f; /* eyes are 80 px apart */
+    }
+    g_rgb = make_rgb_det_for_offset(&g_ir, 0.0f, 0.0f, 1.0f);
+}
+
 int __wrap_ff_cam_ring_pop(struct ff_cam_ring *r, struct ff_frame_pair *o, int t) {
     (void)r;
     if (!pthread_equal(pthread_self(), g_main)) {
@@ -107,39 +132,67 @@ int __wrap_ff_cam_ring_pop(struct ff_cam_ring *r, struct ff_frame_pair *o, int t
     const struct step *s = &g_steps[g_pos];
     if (!s->late) g_i = g_pos;
     int i = g_i;
+    g_img[g_pos] = i;
+    g_slept_ms += s->sleep_ms;
     g_pos++;
     memset(o, 0, sizeof(*o));
     g_seq += s->skipped ? 2 : 1;
     o->seq = g_seq;
     o->ir_repeat = s->late;
+    if (!s->late) g_frame += FF_FLASH_STEP * (uint32_t)(1 + s->lost);
+    o->ir_frame = g_frame;
     if (!s->late) g_t += 33.3 + s->pause_ms;
-    g_ir = make_ir_det((float)i * 1.5f + (float)s->shift, (float)i * 0.6f, (float)(i % 8) * 1.2f, (float)(i % 8));
-    if (s->posed) {
-        g_ir = make_ir_det((float)(i % 3) * 0.5f + (float)s->shift, 0.0f, 0.0f, 0.0f);
-        g_ir.kps[2][0] += s->turn * 80.0f; /* eyes are 80 px apart */
-    }
-    g_rgb = make_rgb_det_for_offset(&g_ir, 0.0f, 0.0f, 1.0f);
+    make_faces(s, i);
     o->has_ir = 1;
     o->ir_w = IR_W; o->ir_h = IR_H; o->ir_bytesperline = IR_W;
     o->ir_ktime_ms = o->ir_arrive_ms = g_t;
+    o->ir_since_ms = g_t - g_half_ms;
     o->rgb_ktime_ms = o->rgb_arrive_ms = g_t - s->rgb_early_ms;
     if (s->other_clock) { o->ir_ktime_ms += 1e9; o->rgb_ktime_ms += 1e9; }
     o->ir_luma = 100.0;
     fill_realistic_ir(o->ir, &g_ir, (float)(i % 8) * 0.8f, (float)i * 0.4f, 0);
+    if (s->faded) {
+        for (size_t k = 0; k < (size_t)IR_W * IR_H; k++)
+            o->ir[k] = (uint8_t)(100 + ((int)o->ir[k] - 100) * (100 - s->faded) / 100);
+    }
     if (s->glare) {
         for (int y = (int)g_ir.y; y < (int)(g_ir.y + g_ir.h) && y < (int)IR_H; y++)
             for (int x = (int)g_ir.x; x < (int)(g_ir.x + g_ir.w * 0.34f) && x < (int)IR_W; x++)
                 if (x >= 0) o->ir[(size_t)y * IR_W + (size_t)x] = 255;
     }
+    o->ir[0] = (uint8_t)g_pos;        /* tells the detectors which step this is */
     if (s->colour == FF_VP_LIT || s->colour == FF_VP_LIT_NO_FACE) {
         o->has_rgb = 1;
         o->rgb_w = RGB_W; o->rgb_h = RGB_H; o->rgb_bytesperline = RGB_W * 2u;
         o->rgb_luma = 90.0;
         fill_realistic_yuyv(o->rgb, &g_rgb, (float)i * 0.4f);
+        o->rgb[0] = (uint8_t)g_pos;
     } else {
         o->rgb_dark = s->colour == FF_VP_DARK;
     }
     return 1;
+}
+
+/* Plays the script up to the request and hands over the last pictures that fit. What the real
+ * one leaves out is tested in test_cam_ring. */
+int __wrap_ff_cam_ring_recent(struct ff_cam_ring *r, struct ff_frame_pair *o, int n, double since,
+                              double before, uint32_t step) {
+    (void)step;
+    struct ff_frame_pair *f = malloc(sizeof(*f));
+    int k = 0;
+    if (g_first_t > 0.0) g_t = g_first_t;
+    double keep = g_first_t;
+    g_first_t = 0.0;
+    while (f && !g_dead && keep > 0.0 && g_pos < g_n && !g_steps[g_pos].arrives_late &&
+           g_t + 33.3 + g_steps[g_pos].pause_ms < before) {
+        if (__wrap_ff_cam_ring_pop(r, f, 0) != 1) break;
+        if (!f->has_rgb || f->ir_since_ms < since) continue;
+        if (k == n) memmove(o, o + 1, (size_t)(--k) * sizeof(*o));
+        o[k++] = *f;
+    }
+    free(f);
+    g_stored = k;
+    return k;
 }
 
 static int put_dets(const struct ff_face_det *main_det, struct ff_face_det *o, int bystander) {
@@ -161,21 +214,25 @@ int __wrap_ff_detect_grey(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, 
         if (g_look_ms) (void)poll(NULL, 0, g_look_ms);
         return g_in_view;
     }
-    const struct step *s = &g_steps[g_pos - 1];
+    g_cur = g[0] - 1;
+    const struct step *s = &g_steps[g_cur];
+    make_faces(s, g_img[g_cur]);
     g_ir_looks++;
     return s->sim <= ABSENT ? 0 : put_dets(&g_ir, o, s->bystander);
 }
 int __wrap_ff_detect_yuyv(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
                           float t, struct ff_face_det *o, int m) {
     (void)p; (void)g; (void)w; (void)h; (void)b; (void)t; (void)m;
-    const struct step *s = &g_steps[g_pos - 1];
+    g_cur = g[0] - 1;
+    const struct step *s = &g_steps[g_cur];
+    make_faces(s, g_img[g_cur]);
     g_rgb_looks++;
     return s->colour != FF_VP_LIT ? 0 : put_dets(&g_rgb, o, s->bystander);
 }
 int __wrap_ff_rec_embed_112(struct ff_face_pipe *p, const uint8_t *c, float *e) {
     (void)p; (void)c;
     memset(e, 0, FF_EMB_DIM * sizeof(*e));
-    float s = g_steps[g_pos - 1].sim;
+    float s = g_steps[g_cur].sim;
     if (g_company > 0 && ++g_embeds % 2 == 1) s = 0.05f; /* first of two faces: a friend */
     e[0] = s;
     e[1] = sqrtf(1.0f - s * s);
@@ -190,7 +247,7 @@ int __wrap_ff_detect_palm_grey(struct ff_face_pipe *p, const uint8_t *g, uint32_
 int __wrap_ff_detect_palm_yuyv(struct ff_face_pipe *p, const uint8_t *g, uint32_t w, uint32_t h, uint32_t b,
                                float t, struct ff_palm_det *o, int m);
 static int put_palm(const struct ff_face_det *f, struct ff_palm_det *o) {
-    if (!g_steps[g_pos - 1].hand) return 0;
+    if (!g_steps[g_cur].hand) return 0;
     memset(o, 0, sizeof(*o));
     float cx = f->x + 2.0f * f->w, cy = f->y + f->h;
     o->score = 0.9f;
@@ -275,8 +332,6 @@ static void expect_lockout(const char *name, int want_locked) {
     int n = 0;
     struct ff_response r;
     for (n = 1; n <= 8; n++) {
-        struct ff_cooldown_entry *e = find_cooldown_entry(&g_d, "alice");
-        if (e) e->cooldown_until_ms = 0.0;
         r = verify(0);
         if (r.status == FF_RESP_LOCKED_OUT || r.status == FF_RESP_OK) break;
     }
@@ -575,7 +630,7 @@ static void test_warm(const char *dir) {
     g_d.cfg.warm_no_face_ms = FF_WARM_NO_FACE_MS;
     g_d.warm_paid_ms = 0.0;
     g_starts = 0;
-    get_cooldown_entry(&g_d, "alice", 0.0)->locked_out = 1;
+    get_lockout_entry(&g_d, "alice", 0.0)->locked_out = 1;
     check("warm_ignored_when_locked_out", warm_as("alice") == FF_RESP_LOCKED_OUT && g_starts == 0);
     clear_lockout(&g_d, "alice");
     check("warm_unknown_user", warm_as("nobody-here") == FF_RESP_NOT_ENROLLED && warm_as("../x") == FF_RESP_DENIED);
@@ -629,6 +684,219 @@ static void test_warm(const char *dir) {
     (void)unlink(cam);
 }
 
+/* Cameras flashing already: a picture every 136 ms, each from two images 68 ms apart. */
+#define PERIOD (136.0 - 33.3)
+static void early_script(int before, struct step old, int after, struct step new) {
+    g_n = 0;
+    old.pause_ms += PERIOD;
+    new.pause_ms += PERIOD;
+    add(before, old);
+    add(after, new);
+}
+#define STEP(...) (struct step){ __VA_ARGS__ }
+
+/* The last of `before` pictures was taken `ago` ms before the request. */
+static void expect_early(const char *name, int before, double ago, uint32_t flags, int status, int frame) {
+    rewarm();
+    g_before_ms = 136.0 * before + ago;
+    g_stored = -1;
+    clear_lockout(&g_d, "alice");
+    struct ff_response r = verify(flags);
+    g_before_ms = 0.0;
+    int ok = r.status == status && (frame == 0 || g_pos == frame) && !g_cams_on;
+    printf("[%s] %-44s status=%u want=%d frame=%d want=%d stored=%d (%s)\n", ok ? "PASS" : "FAIL", name,
+           r.status, status, g_pos, frame, g_stored, r.message);
+    if (ok) g_pass++; else g_fail++;
+}
+
+static void test_early(const char *dir) {
+    char cam[128];
+    snprintf(cam, sizeof(cam), "%s/alice.cam", dir);
+    (void)ff_campin_save(cam, "/dev/v4l/by-path/pci-0-usb-0:8:1.0-video-index0",
+                         "/dev/v4l/by-path/pci-0-usb-0:8:1.2-video-index0");
+    g_flashing = 1;
+    g_half_ms = 68.0;
+    const struct step me = { .sim = .87f, .posed = 1 };
+
+    printf("=== Pictures from just before the request ===\n");
+    /* The next picture comes 136 - 60 = 76 ms after the request, its unlit half 8 ms after. */
+    early_script(6, me, 6, me);
+    expect_early("early_two_and_one_new", 6, 60.0, 0, FF_RESP_OK, 7);
+    check("early_only_the_last_two_are_looked_at", g_stored == 2 && g_ir_looks == 3);
+    early_script(1, me, 6, me);
+    expect_early("early_one_and_two_new", 1, 60.0, 0, FF_RESP_OK, 3);
+    early_script(0, me, 6, me);
+    expect_early("early_none_stored", 0, 60.0, 0, FF_RESP_OK, 3);
+    early_script(6, me, 0, me);
+    expect_early("early_nothing_new", 6, 60.0, 0, FF_RESP_OK, 3);
+    check("early_nothing_new_opens_the_cameras_again", g_starts == 2);
+    early_script(6, me, 6, me);
+    expect_early("early_last_one_half_new", 6, 100.0, 0, FF_RESP_OK, 8);
+    early_script(6, me, 6, me);
+    g_steps[5].arrives_late = 1;
+    expect_early("early_last_one_still_on_its_way", 6, 20.0, 0, FF_RESP_OK, 7);
+    early_script(6, me, 6, me);
+    g_flashing = 0;
+    expect_early("early_only_with_the_flash", 6, 60.0, 0, FF_RESP_OK, 9);
+    check("early_not_asked_for_without_it", g_stored == -1);
+    g_flashing = 1;
+
+    printf("=== Otherwise three new ones ===\n");
+    struct step s;
+#define NEW(name, before, ago, ...) do { s = me; __VA_ARGS__; early_script(6, me, 1, s); \
+        for (int i_ = 0; i_ < 6; i_++) add(1, (struct step){ .sim = .87f, .posed = 1, .pause_ms = PERIOD }); \
+        expect_early(name, before, ago, 0, FF_RESP_OK, want); } while (0)
+    int want = 9;
+    NEW("early_new_one_turned_away", 6, 60.0, s.turn = .5f);
+    want = 10;
+    NEW("early_new_one_is_another_face", 6, 60.0, s.sim = .05f);
+    NEW("early_new_one_without_a_face", 6, 60.0, s.sim = ABSENT);
+    NEW("early_new_one_shows_a_spoof_sign", 6, 60.0, s.glare = 1);
+    NEW("early_new_one_without_a_colour_face", 6, 60.0, s.colour = FF_VP_LIT_NO_FACE);
+    want = 9;
+    NEW("early_picture_lost_in_between", 6, 60.0, s.lost = 1);
+    early_script(6, STEP(.sim = .87f), 6, STEP(.sim = .87f));
+    g_steps[6].faded = 30; /* good enough with the two before it, but not alone */
+    expect_early("early_new_one_not_good_enough_alone", 6, 60.0, 0, FF_RESP_OK, 9);
+    want = 0;
+    NEW("early_suspended_in_between", 6, 60.0, s.sleep_ms = 60000.0);
+    check("early_not_used_after_suspend", g_pos >= 9);
+    early_script(6, me, 6, me);
+    for (int i = 6; i < 12; i++) g_steps[i].shift = -170;
+    expect_early("early_face_somewhere_else", 6, 60.0, 0, FF_RESP_OK, 9);
+    static const char *const names[] = { "early_old_one_is_another_face", "early_old_one_without_a_face",
+        "early_old_one_shows_a_spoof_sign", "early_old_one_without_a_colour_face" };
+    for (int k = 0; k < 4; k++) {
+        early_script(6, me, 6, me);
+        if (k == 0) g_steps[5].sim = .05f;
+        if (k == 1) g_steps[5].sim = ABSENT;
+        if (k == 2) g_steps[5].glare = 1;
+        if (k == 3) g_steps[5].colour = FF_VP_LIT_NO_FACE;
+        expect_early(names[k], 6, 60.0, 0, FF_RESP_OK, 9);
+    }
+    early_script(6, me, 8, me);
+    g_steps[6].pause_ms += 400.0;
+    expect_early("early_ones_too_old", 6, 460.0, 0, FF_RESP_OK, 9);
+
+    early_script(6, me, 6, me);
+    for (int i = 0; i < 12; i++) g_steps[i].pause_ms = 300.0 - 33.3;
+    rewarm(); /* a slower camera: 215 and 515 ms before, and 85 ms after */
+    g_before_ms = 300.0 * 6 + 215.0;
+    check("early_one_too_old", verify(0).status == FF_RESP_OK && g_stored == 1 && g_pos == 8);
+    g_before_ms = 0.0;
+
+    printf("=== The new pictures decide ===\n");
+    early_script(6, me, 20, STEP(.sim = .05f, .posed = 1));
+    expect_early("early_then_another_face", 6, 60.0, 0, FF_RESP_NO_MATCH, 0);
+    early_script(6, me, 20, STEP(.sim = ABSENT));
+    expect_early("early_then_nobody", 6, 60.0, 0, FF_RESP_NO_FACE, 0);
+    early_script(6, me, 20, STEP(.sim = .90f, .posed = 1, .glare = 1));
+    expect_early("early_then_spoof_signs", 6, 60.0, 0, FF_RESP_SPOOF, 0);
+    early_script(6, me, 2, me);
+    g_steps[6].turn = .5f;
+    expect_early("early_does_not_count_after_giving_up", 6, 60.0, 0, FF_RESP_TIMEOUT, 0);
+    early_script(6, STEP(.sim = .05f, .posed = 1), 6, me);
+    expect_early("early_another_face_then_owner", 6, 60.0, 0, FF_RESP_OK, 9);
+    early_script(6, STEP(.sim = .05f, .posed = 1), 20, STEP(.sim = ABSENT));
+    expect_early("early_another_face_is_not_an_attempt", 6, 60.0, 0, FF_RESP_NO_FACE, 0);
+
+    printf("=== Not for the extra steps ===\n");
+    early_script(6, me, 40, STEP(.sim = .87f, .posed = 1, .hand = 1));
+    expect_early("early_hand", 6, 60.0, FF_FLAG_GESTURE_CONFIRM, FF_RESP_OK, 0);
+    check("early_not_used_for_a_hand", g_stored == -1);
+    script(); add(7, STEP(.sim = .87f, .posed = 1, .pause_ms = PERIOD)); TURN(.35f, .sim = .87f);
+    expect_early("early_head_turn", 6, 60.0, FF_FLAG_HEAD_TURN, FF_RESP_OK, 0);
+    check("early_not_used_for_a_turn", g_stored == -1);
+    early_script(3, me, 3, me);
+    expect_early("early_dry_run", 3, 60.0, FF_FLAG_DRY_RUN, FF_RESP_OK, 1);
+    check("early_not_used_for_a_dry_run", g_stored == -1);
+
+    printf("=== Once only ===\n");
+    early_script(6, me, 1, STEP(.sim = ABSENT));
+    expect_early("early_attempt_fails", 6, 60.0, 0, FF_RESP_NO_FACE, 0);
+    g_stored = -1;
+    script(); add(6, me);
+    expect("early_next_attempt_starts_from_nothing", 0, FF_RESP_OK, 3);
+    check("early_nothing_left_for_it", g_stored == -1 && g_starts == 2);
+    early_script(6, me, 6, me);
+    g_next_dead = 1;
+    expect_early("early_cameras_stalled", 6, 60.0, 0, FF_RESP_OK, 3);
+    check("early_stalled_cameras_opened_again", g_starts == 2);
+
+    g_flashing = 0;
+    g_half_ms = 0.0;
+    hang_up();
+    (void)unlink(cam);
+}
+
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f || fputs(text, f) < 0 || fclose(f) != 0) abort();
+}
+static uint32_t options_with(const char *path, const char *text) {
+    put(path, text);
+    g_d.options_time.tv_sec = 0;
+    g_d.config_flags = FF_DEFAULT_FLAGS;
+    load_options(&g_d);
+    return g_d.config_flags;
+}
+static void supply(const char *dir, const char *name, const char *type, const char *online, const char *scope) {
+    char p[256];
+    snprintf(p, sizeof(p), "%s/%s", dir, name); (void)mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/%s/type", dir, name); put(p, type);
+    if (online) { snprintf(p, sizeof(p), "%s/%s/online", dir, name); put(p, online); }
+    if (scope) { snprintf(p, sizeof(p), "%s/%s/scope", dir, name); put(p, scope); }
+}
+
+static void test_options(const char *dir) {
+    printf("=== Options ===\n");
+    char path[128], pw[128], cmd[160];
+    snprintf(path, sizeof(path), "%s/options", dir);
+    g_d.cfg.options_file = path;
+    g_d.config_flags = FF_DEFAULT_FLAGS;
+    load_options(&g_d);
+    check("options_file_missing", g_d.config_flags == FF_DEFAULT_FLAGS);
+    check("options_flash_off", options_with(path, "flash=off\n") == (FF_DEFAULT_FLAGS & ~FF_FLAG_FLASH) && !use_flash(&g_d));
+    script(); FRAMES(8, .sim = .87f);
+    expect("options_check_without_flash", 0, FF_RESP_OK, 3);
+    check("options_flash_not_asked_for", !g_flash_wanted);
+    check("options_several", options_with(path, "keep-awake=off\nlock-on-spoof=on\nstart-early=off\n") ==
+          ((FF_DEFAULT_FLAGS & ~(FF_FLAG_KEEP_AWAKE | FF_FLAG_START_EARLY)) | FF_FLAG_LOCK_ON_SPOOF));
+    check("options_start_early_off", warm_as("alice") == FF_RESP_BUSY && !g_d.warm.started);
+    check("options_keep_awake_off", keep_awake(&g_d) == -1);
+    check("options_nonsense_ignored", options_with(path, "flash\n=off\nflash=maybe\nother=off\n\xff\n") == FF_DEFAULT_FLAGS);
+    (void)chmod(path, 0666);
+    g_d.options_time.tv_sec = 0;
+    put(path, "flash=off\n");
+    load_options(&g_d);
+    check("options_only_if_nobody_else_can_write", g_d.config_flags == FF_DEFAULT_FLAGS);
+    (void)unlink(path);
+    g_d.cfg.options_file = NULL;
+    g_d.config_flags = FF_DEFAULT_FLAGS;
+
+    snprintf(pw, sizeof(pw), "%s/power", dir);
+    (void)mkdir(pw, 0700);
+    check("mains_without_any_battery", on_mains(pw));
+    supply(pw, "hidpp_battery_0", "Battery", NULL, "Device");
+    check("mains_mouse_battery_does_not_count", on_mains(pw));
+    supply(pw, "BAT0", "Battery", NULL, NULL);
+    check("mains_on_battery", !on_mains(pw));
+    supply(pw, "AC", "Mains", "0", NULL);
+    check("mains_unplugged", !on_mains(pw));
+    g_d.cfg.power_dir = pw;
+    check("keep_awake_not_on_battery", keep_awake(&g_d) == FF_AWAKE_LOOK_MS);
+    supply(pw, "usb1", "USB", "1", NULL);
+    check("mains_over_usb", on_mains(pw));
+    check("keep_awake_without_a_face_set_up", keep_awake(&g_d) == FF_AWAKE_LOOK_MS);
+    char cam[128];
+    snprintf(cam, sizeof(cam), "%s/alice.cam", dir);
+    (void)ff_campin_save(cam, "/dev/v4l/by-path/pci-0-usb-0:8:1.0-video-index0", "/dev/v4l/by-path/pci-0-usb-0:8:1.2-video-index0");
+    check("keep_awake_on_mains", keep_awake(&g_d) == FF_AWAKE_EVERY_MS);
+    (void)unlink(cam);
+    snprintf(cmd, sizeof(cmd), "rm -r '%s'", pw);
+    if (system(cmd) != 0) abort();
+}
+
 static void presence_is(const char *name, int want) {
     int sv[2];
     struct ff_request q;
@@ -639,10 +907,11 @@ static void presence_is(const char *name, int want) {
     memcpy(q.user, "alice", 6);
     init_response(&g_d, &r);
     g_used_rgb[0] = '\0';
+    g_flash_wanted = 0;
     handle_presence(&g_d, sv[0], &q, &r);
     close(sv[0]);
     close(sv[1]);
-    int ok = r.status == want && !g_used_rgb[0] && !r.auth_token[0];
+    int ok = r.status == want && !g_used_rgb[0] && !r.auth_token[0] && !g_flash_wanted;
     printf("[%s] %-44s status=%u want=%d frames=%u (%s)\n", ok ? "PASS" : "FAIL", name, r.status, want,
            r.frames_used, r.message);
     if (ok) g_pass++; else g_fail++;
@@ -702,11 +971,11 @@ static void test_presence(void) {
     clear_lockout(&g_d, "alice");
     script(); FRAMES(30, .sim = .05f, .posed = 1);
     for (int i = 0; i < 8; i++) presence_is("presence_stranger_again", FF_RESP_NO_MATCH);
-    check("presence_never_counts_towards_lockout", find_cooldown_entry(&g_d, "alice") == NULL);
-    get_cooldown_entry(&g_d, "alice", 0.0)->match_fails = 4;
+    check("presence_never_counts_towards_lockout", find_lockout_entry(&g_d, "alice") == NULL);
+    get_lockout_entry(&g_d, "alice", 0.0)->match_fails = 4;
     script(); FRAMES(10, .sim = .87f);
     presence_is("presence_owner_with_failures", FF_RESP_OK);
-    check("presence_never_clears_failures", find_cooldown_entry(&g_d, "alice")->match_fails == 4);
+    check("presence_never_clears_failures", find_lockout_entry(&g_d, "alice")->match_fails == 4);
     clear_lockout(&g_d, "alice");
 
     int p[2];
@@ -739,11 +1008,13 @@ int main(void) {
     char *av[] = { (char *)"test", NULL };
     if (parse_args(1, av, &g_d.cfg) != 0) return 1;
     g_d.cfg.store_dir = dir;
+    g_d.cfg.flash = 1;
+    g_d.cfg.options_file = NULL;
     g_d.cfg.devices_dir = dir;
     g_d.cfg.devices_owner = geteuid();
     snprintf(g_d.ir_path, sizeof(g_d.ir_path), "ir");
     snprintf(g_d.rgb_path, sizeof(g_d.rgb_path), "rgb");
-    const uint32_t defaults = FF_FLAG_SSH_BYPASS | FF_FLAG_ALLOW_DARK_IR;
+    const uint32_t defaults = FF_DEFAULT_FLAGS;
     g_d.config_flags = defaults;
     g_d.listen_fd = -1;
 
@@ -756,6 +1027,7 @@ int main(void) {
     if (ff_templates_save(tpl, &t) != 0) return 1;
 
     test_rules();
+    test_options(dir);
     test_presence();
     printf("=== The owner gets in ===\n");
     script(); FRAMES(8, .sim = .87f);
@@ -780,6 +1052,7 @@ int main(void) {
     script(); FRAMES(1, .sim = .87f, .colour = FF_VP_NO_COLOUR); FRAMES(1, .sim = .87f, .late = 1); FRAMES(6, .sim = .87f);
     expect("late_colour_image_counts", 0, FF_RESP_OK, 4);
     check("infrared_image_checked_once", g_late_wanted && g_ir_looks == 3);
+    check("face_check_flashes", g_flash_wanted);
     script(); FRAMES(1, .sim = .87f, .colour = FF_VP_NO_COLOUR); FRAMES(1, .sim = .87f, .late = 1); FRAMES(1, .sim = .87f);
     expect("still_three_different_images", 0, FF_RESP_TIMEOUT, 0);
     script(); FRAMES(4, .sim = .62f, .colour = FF_VP_DARK); FRAMES(1, .sim = .62f, .late = 1);
@@ -827,13 +1100,14 @@ int main(void) {
     script(); FRAMES(30, .sim = .87f, .colour = FF_VP_NO_COLOUR);
     expect("colour_camera_missing_or_busy", 0, FF_RESP_ERROR, 0);
     g_rgb_fd = 5;
-    g_d.config_flags = FF_FLAG_SSH_BYPASS;
+    g_d.config_flags = FF_DEFAULT_FLAGS & ~FF_FLAG_ALLOW_DARK_IR;
     script(); FRAMES(20, .sim = .87f, .colour = FF_VP_DARK);
     expect("dark_switched_off", 0, FF_RESP_TIMEOUT, 0);
     expect("dark_switched_off_client_asks", FF_FLAG_ALLOW_DARK_IR, FF_RESP_TIMEOUT, 0);
     g_d.config_flags = defaults;
 
     test_warm(dir);
+    test_early(dir);
 
     printf("=== Lockout ===\n");
     script(); FRAMES(12, .sim = .05f);
@@ -846,6 +1120,13 @@ int main(void) {
     expect_lockout("missing_colour_face_does_not_lock", 0);
     script(); FRAMES(20, .sim = ABSENT);
     expect_lockout("empty_chair_does_not_lock", 0);
+    /* Plasma drops face unlock after a few instant answers, so every try must be a real one. */
+    clear_lockout(&g_d, "alice");
+    int looked = 1;
+    for (int i = 0; i < 6; i++) looked &= verify(0).status == FF_RESP_NO_FACE && g_pos == g_n && g_n > 0;
+    check("every_retry_after_misses_looks_again", looked);
+    script(); FRAMES(40, .sim = 0.75f, .colour = FF_VP_LIT);
+    check("owner_accepted_right_after_misses", verify(0).status == FF_RESP_OK);
 
     printf("=== Remembered cameras ===\n");
     char cam[128], cal[128];
@@ -886,6 +1167,7 @@ int main(void) {
     script(); FRAMES(60, .sim = .87f);
     expect("looking_is_not_enough", FF_FLAG_HEAD_TURN, FF_RESP_TIMEOUT, 0);
     check("no_late_images_with_extra_steps", !g_late_wanted);
+    check("extra_steps_flash_too", g_flash_wanted);
     script(); FRAMES(4, .sim = .87f, .posed = 1); TURN(.35f, .sim = .87f);
     expect("turn", FF_FLAG_HEAD_TURN, FF_RESP_OK, 14);
     script(); TURN(-.35f, .sim = .87f);

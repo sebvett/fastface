@@ -7,6 +7,8 @@ BACKUP_ROOT="/var/lib/fastface"
 GESTURE_FLAG="/var/lib/fastface/gesture-confirm"   # legacy marker (= face,hand)
 # Root-owned choice of steps after the face for sudo/polkit (see `factors`).
 FACTORS_FILE="/var/lib/fastface/factors"
+# Root-owned options of fastfaced, one "name=on" or "name=off" per line; it reads them itself.
+OPTIONS_FILE="/var/lib/fastface/options"
 # Retired system-wide head turn setting; the turn is now a step in FACTORS_FILE.
 FACE_CHECK_FILE="/var/lib/fastface/face-check"
 PALM_MODEL="/var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx"
@@ -433,6 +435,24 @@ factors)
     is_sudo_enabled && set_factors_opt "$F"
     echo "$F"
     ;;
+option)
+    if [[ $EUID -ne 0 ]]; then
+        echo "Run as root: pkexec $0 option <name> <on|off>" >&2
+        exit 1
+    fi
+    case "${2:-}" in
+        dark-ir|lock-on-spoof|lock-on-impostor|flash|start-early|keep-awake) ;;
+        *) echo "ERROR: unknown option '${2:-}'" >&2; exit 2 ;;
+    esac
+    case "${3:-}" in
+        on|off) ;;
+        *) echo "Usage: $0 option $2 <on|off>" >&2; exit 2 ;;
+    esac
+    { if [[ -f "$OPTIONS_FILE" ]]; then grep -v "^$2=" "$OPTIONS_FILE" || true; fi; echo "$2=$3"; } > "$OPTIONS_FILE.tmp"
+    chmod 0644 "$OPTIONS_FILE.tmp"
+    mv "$OPTIONS_FILE.tmp" "$OPTIONS_FILE"
+    echo "$2=$3"
+    ;;
 gesture-status)   # legacy
     if [[ "$(current_factors)" == "face,hand" ]]; then echo "gesture"; else echo "enter"; fi
     ;;
@@ -443,7 +463,7 @@ gesture-off)      # legacy alias
     exec "$0" factors face,enter
     ;;
 *)
-    echo "Usage: $0 <status [lock|login|sudo]|enable [lock|login|sudo]|disable [lock|login|sudo]|forget-face|factors-status|factors <list>>" >&2
+    echo "Usage: $0 <status [lock|login|sudo]|enable [lock|login|sudo]|disable [lock|login|sudo]|forget-face|factors-status|factors <list>|option <name> <on|off>>" >&2
     exit 2
     ;;
 esac

@@ -12,6 +12,7 @@
 #define FF_GESTURE_HOLD_MS     600.0
 #define FF_GESTURE_MIN_FRAMES  3
 #define FF_GESTURE_GAP_MS      150.0
+#define FF_GESTURE_GAP_FLASH_MS 300.0  /* with the infrared flash images come every 136 ms: one may miss */
 
 /* 1 if `palm` is an upright open hand raised beside (not over) `face`, at a similar
  * distance from the camera. Both must be in the same image's pixel coordinates.
@@ -26,6 +27,7 @@ struct ff_gesture_hold {
     double start_ms;
     double last_ms;
     int    frames;
+    double gap_ms;  /* 0 = FF_GESTURE_GAP_MS; kept by a reset */
 };
 
 void ff_gesture_hold_reset(struct ff_gesture_hold *g);

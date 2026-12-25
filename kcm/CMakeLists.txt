@@ -47,3 +47,6 @@ target_link_libraries(kcm_fastface
         KF6::KCMUtils
         KF6::KCMUtilsQuick
 )
+
+# The icon in the System Settings menu
+install(FILES fastface.svg DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/apps)

@@ -43,6 +43,8 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(bool sshBypass READ sshBypass NOTIFY optionsChanged)
     Q_PROPERTY(bool lockOnSpoof READ lockOnSpoof NOTIFY optionsChanged)
     Q_PROPERTY(bool lockOnImpostor READ lockOnImpostor NOTIFY optionsChanged)
+    /* FF_FLAG_* in force. */
+    Q_PROPERTY(quint32 activeFlags READ activeFlags NOTIFY optionsChanged)
     Q_PROPERTY(bool lockWhenAway READ lockWhenAway NOTIFY optionsChanged)
     /* Seconds: between checks, and after finding nobody. */
     Q_PROPERTY(QList<int> awayTimes READ awayTimes NOTIFY optionsChanged)
@@ -71,6 +73,9 @@ class FastfaceKcm : public KQuickConfigModule
     Q_PROPERTY(quint32 flagSshBypass READ flagSshBypass CONSTANT)
     Q_PROPERTY(quint32 flagLockOnSpoof READ flagLockOnSpoof CONSTANT)
     Q_PROPERTY(quint32 flagLockOnImpostor READ flagLockOnImpostor CONSTANT)
+    Q_PROPERTY(quint32 flagFlash READ flagFlash CONSTANT)
+    Q_PROPERTY(quint32 flagStartEarly READ flagStartEarly CONSTANT)
+    Q_PROPERTY(quint32 flagKeepAwake READ flagKeepAwake CONSTANT)
 
 public:
     enum OptionFlag {
@@ -128,6 +133,10 @@ public:
     quint32 flagSshBypass() const { return FF_FLAG_SSH_BYPASS; }
     quint32 flagLockOnSpoof() const { return FF_FLAG_LOCK_ON_SPOOF; }
     quint32 flagLockOnImpostor() const { return FF_FLAG_LOCK_ON_IMPOSTOR; }
+    quint32 flagFlash() const { return FF_FLAG_FLASH; }
+    quint32 flagStartEarly() const { return FF_FLAG_START_EARLY; }
+    quint32 flagKeepAwake() const { return FF_FLAG_KEEP_AWAKE; }
+    quint32 activeFlags() const { return m_activeFlags; }
 
     Q_INVOKABLE void refreshStatus();
     Q_INVOKABLE void testVerify();

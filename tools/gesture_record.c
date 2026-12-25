@@ -196,7 +196,7 @@ int main(int argc, char **argv) {
         printf("RECORDING\n");
         fflush(stdout);
 
-        struct ff_gesture_hold hold_d, hold_i;
+        struct ff_gesture_hold hold_d = {0}, hold_i = {0};
         ff_gesture_hold_reset(&hold_d);
         ff_gesture_hold_reset(&hold_i);
         int frames = 0, faces = 0, lit_n = 0, r_rgb = 0, r_ir = 0, conf_d = 0, conf_i = 0;

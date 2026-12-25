@@ -38,17 +38,20 @@ int ff_hand_raised_beside_face(const struct ff_face_det *face, const struct ff_p
 }
 
 void ff_gesture_hold_reset(struct ff_gesture_hold *g) {
+    double gap = g->gap_ms;
     memset(g, 0, sizeof(*g));
+    g->gap_ms = gap;
 }
 
 int ff_gesture_hold_update(struct ff_gesture_hold *g, double now_ms, int raised) {
+    double gap = g->gap_ms > 0.0 ? g->gap_ms : FF_GESTURE_GAP_MS;
     if (!raised) {
-        if (g->frames > 0 && now_ms - g->last_ms > FF_GESTURE_GAP_MS) {
+        if (g->frames > 0 && now_ms - g->last_ms > gap) {
             ff_gesture_hold_reset(g);
         }
         return 0;
     }
-    if (g->frames == 0 || now_ms - g->last_ms > FF_GESTURE_GAP_MS) {
+    if (g->frames == 0 || now_ms - g->last_ms > gap) {
         g->start_ms = now_ms;
         g->frames = 0;
     }
