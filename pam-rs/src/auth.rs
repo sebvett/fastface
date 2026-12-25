@@ -15,6 +15,9 @@ use crate::text::{Score, Text};
 
 /// On the PAM handle: the face, not a password, authenticated it.
 const FACE_OK: &CStr = cstr(b"pam_fastface_bio_ok\0");
+/// On the PAM handle: who was asked to prove who they are. By the time of pam_sm_setcred
+/// PAM_USER can be somebody else, as sudo sets it to the user the command will run as.
+const ASKED: &CStr = cstr(b"pam_fastface_user\0");
 
 /// What pam_sm_authenticate returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +86,12 @@ fn wanted_user<'a>(pam: &Pam<'a>, opts: &Options) -> Option<&'a CStr> {
         return None;
     }
     Some(user)
+}
+
+fn remember_user(pam: &Pam, user: &CStr) {
+    if !user.to_bytes().is_empty() && is_usable_name(user) {
+        pam.remember(ASKED, user);
+    }
 }
 
 fn request_flags(opts: &Options) -> u32 {
@@ -502,12 +511,19 @@ fn unlock_wallet(pam: &Pam, opts: &Options, resp: &mut Response) {
 pub fn authenticate(pam: &Pam, mut opts: Options) -> Verdict {
     #[cfg(feature = "panic-test")]
     trip(&opts, "auth");
+    let known = pam.known_user();
+    if let Some(user) = known {
+        remember_user(pam, user);
+    }
     if !opts.no_ssh_bypass && is_remote(pam, &opts) {
         return Verdict::Password;
     }
     let Some(user) = wanted_user(pam, &opts) else {
         return Verdict::Password;
     };
+    if known.is_none() {
+        remember_user(pam, user);
+    }
     if opts.invalid {
         debug_fmt(&opts, format_args!("factors= names no known step; falling back to password"));
         return Verdict::Password;
@@ -536,7 +552,8 @@ pub fn authenticate(pam: &Pam, mut opts: Options) -> Verdict {
 
 /// Called only after the whole auth stack succeeded. If that success did not come from us
 /// (password, or fingerprint via another module), a human just proved who they are: clear any
-/// biometric lockout for this user.
+/// biometric lockout for that user. If the service asked nobody, e.g. sudo with NOPASSWD, nobody
+/// proved anything.
 pub fn credentials_set(pam: &Pam, flags: i32, opts: &Options) {
     let actions = abi::PAM_ESTABLISH_CRED | abi::PAM_REINITIALIZE_CRED | abi::PAM_REFRESH_CRED;
     if flags & actions == 0 || pam.has_mark(FACE_OK) {
@@ -544,7 +561,7 @@ pub fn credentials_set(pam: &Pam, flags: i32, opts: &Options) {
     }
     #[cfg(feature = "panic-test")]
     trip(opts, "setcred");
-    let Some(user) = pam.known_user().filter(|u| !u.to_bytes().is_empty() && is_usable_name(u)) else {
+    let Some(user) = pam.recall(ASKED) else {
         return;
     };
     let request = proto::request(abi::FF_REQ_RESET, 0, 0, user);

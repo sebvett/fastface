@@ -81,7 +81,7 @@ struct scenario {
     const char *service, *tty, *rhost, *env;
     const char *peer;      /* who the daemon runs as: root, fastface or other */
     const char *fault;     /* what goes wrong in the host, see fault() */
-    const char *calls;     /* a: authenticate, c: setcred, r/f: its other flags, d: delete */
+    const char *calls;     /* a: authenticate, u: the service changes the user to root, c: setcred, r/f: its other flags, d: delete */
     int expect;            /* return code of the first call, or -1 */
     const char *known;     /* why the two are meant to differ, or "may: " and why they can */
     int cmdline;           /* 0: plain; otherwise a seed for arguments, <0 for long ones */
@@ -111,9 +111,7 @@ static void token(char *out) {
 
 static int g_in_module, g_rand = 1, g_count[8];
 static uintptr_t g_lo, g_hi;
-static int g_mark_set;
-static const void *g_mark;
-static char g_mark_name[64];
+static _Thread_local struct { char name[64]; void *data; void (*cleanup)(pam_handle_t *, void *, int); } g_kept[4];
 
 static int fault(const char *name) {
     return g && g_in_module && strstr(g->fault, name) != NULL;
@@ -147,20 +145,23 @@ int pam_set_item(pam_handle_t *h, int type, const void *item) {
 
 int pam_set_data(pam_handle_t *h, const char *name, void *data, void (*cleanup)(pam_handle_t *, void *, int)) {
     (void)h;
-    snprintf(g_mark_name, sizeof(g_mark_name), "%s", name);
-    g_mark = data;
-    g_mark_set = 1;
+    int i = 0;
+    while (i < 3 && g_kept[i].name[0] && strcmp(g_kept[i].name, name) != 0) i++;
+    if (g_kept[i].cleanup) g_kept[i].cleanup(h, g_kept[i].data, PAM_SUCCESS);
+    snprintf(g_kept[i].name, sizeof(g_kept[i].name), "%s", name);
+    g_kept[i].data = data;
+    g_kept[i].cleanup = cleanup;
     addf(g->events, "pam_set_data %s data=%d cleanup=%d\n", name, data != NULL, cleanup != NULL);
-    if (cleanup) cleanup(h, data, PAM_SUCCESS); /* must be harmless */
     return PAM_SUCCESS;
 }
 
 int pam_get_data(const pam_handle_t *h, const char *name, const void **data) {
     (void)h;
     addf(g->events, "pam_get_data %s\n", name);
-    if (!g_mark_set || strcmp(name, g_mark_name) != 0) return PAM_NO_MODULE_DATA;
-    *data = g_mark;
-    return PAM_SUCCESS;
+    for (int i = 0; i < 4; i++) {
+        if (g_kept[i].name[0] && strcmp(name, g_kept[i].name) == 0) { *data = g_kept[i].data; return PAM_SUCCESS; }
+    }
+    return PAM_NO_MODULE_DATA;
 }
 
 static void log_line(int prio, const char *fmt, va_list ap) {
@@ -371,6 +372,7 @@ static int host(void) {
     for (const char *c = g->calls; *c; c++) {
         pam_handle_t *h = (pam_handle_t *)0x10; /* only our own functions see it */
         int rc;
+        if (*c == 'u') { snprintf(g->user, sizeof(g->user), "root"); g->user_mode = 0; continue; } /* as sudo does */
         g_in_module = 1;
         if (*c == 'a') rc = auth(h, 0, argc, argv);
         else rc = cred(h, *c == 'c' ? PAM_ESTABLISH_CRED | PAM_SILENT : *c == 'r' ? PAM_REINITIALIZE_CRED
@@ -379,6 +381,7 @@ static int host(void) {
         g->rc[g->n_rc++] = rc;
     }
     g->ms = now_ms() - t0;
+    for (int i = 0; i < 4; i++) if (g_kept[i].cleanup) g_kept[i].cleanup((pam_handle_t *)0x10, g_kept[i].data, PAM_SUCCESS); /* pam_end */
     int copies = count_token();
     describe_process(after, 1);
     if (strcmp(before, after) != 0) addf(g->left, "CHANGED host state from\n%sto\n%s", before, after);
@@ -790,7 +793,9 @@ static void compare(const struct scenario *s, struct tally *t) {
         /* Waiting for Enter has no end in either. */
         if (strcmp(LEFTOVERS[i], "HUNG") != 0 || !strstr(r[0].text, "HUNG")) wrong = LEFTOVERS[i];
     }
-    if (s->expect >= 0 && r[1].rc != s->expect) wrong = "unexpected return code";
+    /* Under valgrind the module can be so slow that the two halves arrive as one. */
+    int halves = getenv("FF_VALGRIND") && s->hud && strstr(s->hud, "half");
+    if (s->expect >= 0 && r[1].rc != s->expect && !halves) wrong = "unexpected return code";
     /* Under valgrind everything is slow, so events come in another order. */
     if (!same && !s->known && !getenv("FF_VALGRIND")) wrong = "C and Rust differ";
     if (same && s->known && !getenv("FF_VALGRIND") && strncmp(s->known, "may: ", 5) != 0) wrong = "expected C and Rust to differ";

@@ -55,6 +55,8 @@ extern pid_t waitpid(pid_t, int *, int);
 extern long syscall(long, ...);
 extern void syslog(int, const char *, ...);
 extern void explicit_bzero(void *, size_t);
+extern char *strdup(const char *);
+extern void free(void *);
 extern int __xpg_strerror_r(int, char *, size_t);
 extern int pam_get_user(pam_handle_t *, const char **, const char *);
 extern int pam_get_item(const pam_handle_t *, int, const void **);
