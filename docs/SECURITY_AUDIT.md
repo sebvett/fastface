@@ -36,7 +36,7 @@ Five rejected faces lock face unlock for that user. Cancelled attempts count too
 
 ## sudo and admin prompts
 
-By default, `sudo` and admin prompts need the face and a raised hand. The daemon checks the hand from the camera, so a same-user program cannot fake it. One hand approves one request: for 10 s after approval, it must be seen lowered for a second before counting again. Other steps are head turn, fingerprint or Enter. A same-user program can fake Enter or replace the overlay showing the command.
+By default, `sudo` and admin prompts need the face and a raised hand. The daemon checks the hand from the camera, so a same-user program cannot fake it. One hand approves one request: for 10 s after approval, it must be seen lowered for a quarter of a second (a second in the dark) before counting again. Other steps are head turn, fingerprint or Enter. A same-user program can fake Enter or replace the overlay showing the command.
 
 ## Stored data
 
