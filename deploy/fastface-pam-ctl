@@ -26,10 +26,9 @@ if [[ -z "$PAM_SO" ]]; then
     exit 1
 fi
 
-# The complete files written below include password-auth, system-auth and postlogin. Where
-# those do not exist, PAM would refuse everybody, password or not. So on any other layout
-# (Debian's common-auth, Arch's system-auth alone) the distribution's own files are kept and
-# only the fastface line is added to them and taken out again.
+# For sudo, admin prompts and login the existing file is kept: only the fastface line is added
+# to it and taken out again. The kde-face file written below includes password-auth and
+# postlogin; where those do not exist (Debian, Arch), it is made from the distribution's kde.
 if [[ -f /etc/pam.d/password-auth && -f /etc/pam.d/system-auth && -f /etc/pam.d/postlogin ]]; then
     LAYOUT=fedora
 else
@@ -70,9 +69,15 @@ ensure_backup() {
         if [[ -f /etc/xdg/kscreenlockerrc ]]; then cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"; fi
     else
         BACKUP_DIR="$existing"
-        if [[ ! -f "$BACKUP_DIR/kde-face" && -f /etc/pam.d/kde-face ]] && ! grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
-            cp -a /etc/pam.d/kde-face "$BACKUP_DIR/kde-face"
-        fi
+        # As they are now, not as they were when fastface was first used: rules added since
+        # then must survive. Files with fastface in them were saved before it was added.
+        for f in sudo polkit-1 plasmalogin kde-face; do
+            if [[ ! -f "/etc/pam.d/$f" ]]; then
+                rm -f "$BACKUP_DIR/$f"
+            elif ! grep -q "pam_fastface\.so" "/etc/pam.d/$f"; then
+                cp -a "/etc/pam.d/$f" "$BACKUP_DIR/$f"
+            fi
+        done
         if [[ ! -f "$BACKUP_DIR/kscreenlockerrc" && -f /etc/xdg/kscreenlockerrc ]] && ! grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
             cp -a /etc/xdg/kscreenlockerrc "$BACKUP_DIR/kscreenlockerrc"
         fi
@@ -86,7 +91,7 @@ require_palm_model() {
     fi
 }
 
-# --- Layouts other than Fedora's ---
+# --- Adding the fastface line to a PAM file ---
 
 # The file PAM uses for a service: /etc/pam.d first, then the distribution's own.
 pam_file() {
@@ -120,10 +125,15 @@ unsupported_reason() {
                 fi
             done ;;
         lock)
+            if [[ "$LAYOUT" == fedora ]]; then return; fi
             if ! greeter_has_face; then echo "the lock screen has no face unlock (needs KDE Plasma 6.8 or later)"; return; fi
             if ! src="$(pam_file kde)" || [[ ! -f "$src" ]]; then echo "there is no PAM file for kde"; fi ;;
         login)
-            echo "face login is written for Fedora's plasmalogin PAM file only" ;;
+            if [[ "$LAYOUT" != fedora ]]; then
+                echo "face login is written for Fedora's plasmalogin PAM file only"
+            elif ! src="$(pam_file plasmalogin)" || ! grep -qE '^[[:space:]]*-?auth[[:space:]]+(include|substack)[[:space:]]+password-auth' "$src"; then
+                echo "there is no plasmalogin PAM file with a password step"
+            fi ;;
     esac
 }
 
@@ -141,30 +151,56 @@ require_supported() {
     fi
 }
 
-# Put the fastface line at the top of a service's file, replacing an older one.
+# Put the fastface line into a service's file, replacing an older one: right before the
+# password step, so that whatever is required ahead of that still is. With "skip" the line
+# jumps over the password step alone (login: the modules after it unlock the keyring), and
+# pam_permit makes that count as a success.
 add_pam_line() {
-    local f="$1" line="$2" src mark tmp="/etc/pam.d/.$1.fastface-tmp"
+    local f="$1" line="$2" skip="${3:-}" src mark tmp="/etc/pam.d/.$1.fastface-tmp"
     src="$(pam_file "$f")"
     mark="$(grep -m1 -F "$COPY_MARK" "$src" || true)"   # set if an earlier enable copied it
     if [[ "$src" != /etc/* ]]; then mark="$COPY_MARK $src"; fi
     cp --preserve=mode,ownership "$src" "$tmp"
-    {
-        awk -v mark="$mark" -v line="$line" '
-            NR == 1 && /^#%PAM/ { print; next }
-            !done { if (mark != "") print mark; print line; done = 1 }
-            /pam_fastface\.so/ || (mark != "" && $0 == mark) { next }
-            { print }' "$src"
-    } > "$tmp"
+    awk -v mark="$mark" -v line="$line" -v skip="$skip" -v fedora="$([[ "$LAYOUT" == fedora ]] && echo 1)" '
+        function password_step(l) { return l ~ /^[ \t]*(-?auth[ \t]+(include|substack)|@include[ \t]+[^ \t]*auth)/ }
+        function auth(l) { return l ~ /^[ \t]*-?auth[ \t]/ }
+        /pam_fastface\.so/ || (mark != "" && $0 == mark) { next }
+        $0 == "# fastface: for the line above" { getline; next }
+        { l[++n] = $0; if (!at && password_step($0)) at = n; if (!first && auth($0)) first = n }
+        END {
+            if (!at) at = first
+            for (i = 1; i <= n; i++) {
+                if (i == at) { if (mark != "") print mark; print line }
+                # system-auth would ask for a fingerprint before the password.
+                if (fedora && !skip && auth(l[i])) sub(/system-auth/, "password-auth", l[i])
+                print l[i]
+                if (i == at && skip && l[i + 1] !~ /pam_permit\.so/) {
+                    print "# fastface: for the line above"
+                    print "auth       optional     pam_permit.so"
+                }
+            }
+        }' "$src" > "$tmp"
     mv "$tmp" "/etc/pam.d/$f"
 }
 
+# The rules in a file, apart from what add_pam_line changes.
+pam_rules() {
+    { grep -vE '^[[:space:]]*(#|$)|pam_fastface\.so|pam_permit\.so' "$1" || true; } |
+        sed -E '/^[[:space:]]*-?auth/s/system-auth/password-auth/; s/[[:space:]]+/ /g; s/ $//'
+}
+same_rules() { [[ -f "$1" && "$(pam_rules "$1")" == "$(pam_rules "$2")" ]]; }
+
+# Take fastface out of a service's file. If nobody else has changed the rules since, the file
+# from before comes back; otherwise only our lines go. A file without fastface is left alone.
 remove_pam_line() {
-    local f="/etc/pam.d/$1"
+    local f="/etc/pam.d/$1" before="$2/$1"
     if ! grep -qs 'pam_fastface\.so' "$f"; then return 0; fi
-    if grep -qF "$COPY_MARK" "$f" && [[ -f "/usr/lib/pam.d/$1" ]]; then
+    if [[ -n "$2" ]] && ! grep -qs 'pam_fastface\.so' "$before" && same_rules "$before" "$f"; then
+        cp -a "$before" "$f"
+    elif [[ ( -z "$2" || ! -f "$before" ) ]] && same_rules "/usr/lib/pam.d/$1" "$f"; then
         rm -f "$f"
     else
-        sed -i '/pam_fastface\.so/d' "$f"
+        sed -i -e '/pam_fastface\.so/d' -e "\\|^$COPY_MARK|d" -e '/^# fastface: for the line above$/,+1d' "$f"
     fi
 }
 
@@ -181,7 +217,7 @@ write_kde_face() {
     mv "$tmp" /etc/pam.d/kde-face
 }
 
-# --- end of other layouts ---
+# --- end ---
 
 enable_sudo() {
     local factors
@@ -189,31 +225,8 @@ enable_sudo() {
     local pam_sudo="$PAM_SO factors=$factors timeout=30000"
     local pam_polkit="$PAM_SO factors=$factors timeout=30000"
 
-    if [[ "$LAYOUT" != fedora ]]; then
-        add_pam_line sudo     "auth       sufficient   $pam_sudo"
-        add_pam_line polkit-1 "auth       sufficient   $pam_polkit"
-        return 0
-    fi
-
-    cat > /etc/pam.d/sudo <<EOF
-#%PAM-1.0
-auth       sufficient                   $pam_sudo
-auth       include      password-auth
-account    include      system-auth
-password   include      system-auth
-session    optional     pam_keyinit.so revoke
-session    required     pam_limits.so
-session    include      system-auth
-EOF
-
-    cat > /etc/pam.d/polkit-1 <<EOF
-#%PAM-1.0
-auth       sufficient                   $pam_polkit
-auth       include      password-auth
-account    include      system-auth
-password   include      system-auth
-session    include      system-auth
-EOF
+    add_pam_line sudo     "auth       sufficient   $pam_sudo"
+    add_pam_line polkit-1 "auth       sufficient   $pam_polkit"
 
     if command -v restorecon >/dev/null 2>&1; then
         restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 2>/dev/null || true
@@ -316,61 +329,17 @@ EOF
 enable_login() {
     local pam_login="$PAM_SO timeout=4000"
 
-    cat > /etc/pam.d/plasmalogin <<EOF
-#%PAM-1.0
-auth       [success=done ignore=ignore default=bad] pam_selinux_permit.so
-auth       [success=1 default=ignore]   $pam_login
-auth       substack     password-auth
-auth       optional     pam_permit.so
--auth      optional     pam_gnome_keyring.so
--auth      optional     pam_kwallet5.so
--auth      optional     pam_kwallet.so
--auth      optional     pam_oo7.so
-auth       include      postlogin
-
-account    required     pam_nologin.so
-account    include      password-auth
-
-password   include      password-auth
-
-session    required     pam_selinux.so close
-session    required     pam_loginuid.so
--session   optional     pam_ck_connector.so
-session    required     pam_selinux.so open
-session    optional     pam_keyinit.so force revoke
-session    required     pam_namespace.so
-session    include      password-auth
--session   optional     pam_gnome_keyring.so auto_start
--session   optional     pam_kwallet5.so auto_start
--session   optional     pam_kwallet.so auto_start
--session   optional     pam_oo7.so auto_start
-session    include      postlogin
-EOF
+    add_pam_line plasmalogin "auth       [success=1 default=ignore]   $pam_login" skip
 
     if command -v restorecon >/dev/null 2>&1; then
         restorecon /etc/pam.d/plasmalogin 2>/dev/null || true
     fi
 }
 
-# Put a PAM file back as it was, or let the distribution's own in /usr/lib/pam.d apply again.
-# Whatever remains must not mention fastface: drop just that line, so password login stays.
-restore_pam() {
-    local backup_dir="$1" f="$2"
-    if [[ "$LAYOUT" != fedora ]]; then remove_pam_line "$f"; return 0; fi
-    if [[ -f "$backup_dir/$f" ]]; then
-        cp -a "$backup_dir/$f" "/etc/pam.d/$f"
-    elif [[ -f "/usr/lib/pam.d/$f" ]] && grep -qs "pam_fastface\.so" "/etc/pam.d/$f"; then
-        rm -f "/etc/pam.d/$f"
-    fi
-    if grep -qs "pam_fastface\.so" "/etc/pam.d/$f"; then
-        sed -i '/pam_fastface\.so/d' "/etc/pam.d/$f"
-    fi
-}
-
 disable_sudo() {
     local backup_dir="$1"
-    restore_pam "$backup_dir" sudo
-    restore_pam "$backup_dir" polkit-1
+    remove_pam_line sudo "$backup_dir"
+    remove_pam_line polkit-1 "$backup_dir"
     if command -v restorecon >/dev/null 2>&1; then
         restorecon /etc/pam.d/sudo /etc/pam.d/polkit-1 2>/dev/null || true
     fi
@@ -382,12 +351,13 @@ disable_lock() {
     ensure_stock_kde "$backup_dir"
     # Before Face is switched off, so a lock in between cannot hit the greeter crash.
     forget_face_unlock
-    if [[ -f "$backup_dir/kde-face" ]]; then
-        cp -a "$backup_dir/kde-face" /etc/pam.d/kde-face
-    elif [[ -f /etc/pam.d/kde-face ]] && grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
-        rm -f /etc/pam.d/kde-face
+    if grep -qs "pam_fastface\.so" /etc/pam.d/kde-face; then
+        if [[ -f "$backup_dir/kde-face" ]] && ! grep -q "pam_fastface\.so" "$backup_dir/kde-face"; then
+            cp -a "$backup_dir/kde-face" /etc/pam.d/kde-face
+        else
+            rm -f /etc/pam.d/kde-face
+        fi
     fi
-    if [[ "$LAYOUT" != fedora ]] && grep -qs "pam_fastface\.so" /etc/pam.d/kde-face; then rm -f /etc/pam.d/kde-face; fi
     if [[ -f "$backup_dir/kscreenlockerrc" ]]; then
         cp -a "$backup_dir/kscreenlockerrc" /etc/xdg/kscreenlockerrc
     elif [[ -f /etc/xdg/kscreenlockerrc ]] && grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
@@ -402,7 +372,7 @@ disable_lock() {
 
 disable_login() {
     local backup_dir="$1"
-    restore_pam "$backup_dir" plasmalogin
+    remove_pam_line plasmalogin "$backup_dir"
     if command -v restorecon >/dev/null 2>&1; then
         restorecon /etc/pam.d/plasmalogin 2>/dev/null || true
     fi
@@ -481,7 +451,15 @@ enable)
     esac
     # Before anything changes: without the model every prompt would fall back to the password.
     if [[ "$TARGET" == all || "$TARGET" == sudo ]]; then require_palm_model "$(current_factors)"; fi
-    if [[ "$LAYOUT" != fedora ]]; then require_supported "$TARGET"; fi
+    # Fedora with another login manager: everything else can still be switched on.
+    SKIP_LOGIN=0
+    if [[ "$LAYOUT" == fedora && "$TARGET" == all && -n "$(unsupported_reason login)" ]]; then
+        echo "login left out: $(unsupported_reason login)" >&2
+        SKIP_LOGIN=1
+        require_supported sudo
+    else
+        require_supported "$TARGET"
+    fi
     ensure_backup
     for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
         systemctl disable --now "$u" 2>/dev/null || true
@@ -490,7 +468,7 @@ enable)
         all)
             enable_sudo
             enable_lock
-            enable_login
+            if (( ! SKIP_LOGIN )); then enable_login; fi
             ;;
         sudo)  enable_sudo ;;
         lock)  enable_lock ;;
@@ -510,27 +488,17 @@ disable)
         *) echo "Usage: $0 disable [lock|login|sudo]" >&2; exit 2 ;;
     esac
     BACKUP_DIR="$(find_backup_dir)"
-    # Elsewhere only our own lines are taken out, which needs no backup.
-    if [[ "$LAYOUT" != fedora || ( -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ) ]]; then
-        case "$TARGET" in
-            all)
-                disable_sudo "$BACKUP_DIR"
-                disable_lock "$BACKUP_DIR"
-                disable_login "$BACKUP_DIR"
-                ;;
-            sudo)  disable_sudo "$BACKUP_DIR" ;;
-            lock)  disable_lock "$BACKUP_DIR" ;;
-            login) disable_login "$BACKUP_DIR" ;;
-        esac
-        if [[ "$LAYOUT" == fedora ]]; then
-            echo "disabled $TARGET (restored from $BACKUP_DIR)"
-        else
-            echo "disabled $TARGET"
-        fi
-    else
-        echo "ERROR: no PAM backup found under $BACKUP_ROOT/pam-backup-*" >&2
-        exit 1
-    fi
+    case "$TARGET" in
+        all)
+            disable_sudo "$BACKUP_DIR"
+            disable_lock "$BACKUP_DIR"
+            disable_login "$BACKUP_DIR"
+            ;;
+        sudo)  disable_sudo "$BACKUP_DIR" ;;
+        lock)  disable_lock "$BACKUP_DIR" ;;
+        login) disable_login "$BACKUP_DIR" ;;
+    esac
+    echo "disabled $TARGET"
     ;;
 forget-face)      # used by uninstall.sh
     if [[ $EUID -ne 0 ]]; then
