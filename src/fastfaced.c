@@ -90,7 +90,8 @@ struct ff_daemon_cfg {
     const char *ir_override;
     const char *cal_path;
     const char *devices_dir;
-    uid_t       devices_owner; /* of both the above: root, except in tests */
+    const char *cameras_conf;  /* the administrator's limits on which cameras may be used */
+    uid_t       devices_owner; /* of the files above and options_file: root, except in tests */
     int         threads;
     int         rec_swap_rb;
     int         tpm_seal;
@@ -293,6 +294,17 @@ static int client_cancelled(int client_fd) {
     return 0;
 }
 
+/* Does /etc/fastface/cameras.conf, if there is one, allow these cameras? The daemon's own
+ * --ir and --rgb are not subject to it. */
+static int cameras_allowed(const struct ff_daemon *d, const char *rgb, const char *ir) {
+    struct ff_camhint hint;
+    if (!d->cfg.cameras_conf) return 1;
+    enum ff_campin have = ff_camhint_load(d->cfg.cameras_conf, d->cfg.devices_owner, &hint);
+    if (have != FF_CAMPIN_OK) return have == FF_CAMPIN_NONE;
+    return ((d->cfg.ir_override && d->cfg.ir_override[0]) || ff_camera_is(ir, &hint.ir)) &&
+           ((d->cfg.rgb_override && d->cfg.rgb_override[0]) || ff_camera_is(rgb, &hint.rgb));
+}
+
 static void refresh_cameras(struct ff_daemon *d, int force_discover) {
     if (d->cfg.ir_override && d->cfg.ir_override[0]) {
         copy_str(d->ir_path, sizeof(d->ir_path), d->cfg.ir_override);
@@ -303,6 +315,7 @@ static void refresh_cameras(struct ff_daemon *d, int force_discover) {
 
     int need_ir = !(d->cfg.ir_override && d->cfg.ir_override[0]);
     int need_rgb = !(d->cfg.rgb_override && d->cfg.rgb_override[0]);
+    if (!force_discover && !cameras_allowed(d, d->rgb_path, d->ir_path)) force_discover = 1;
     if (!force_discover && (!need_ir || d->ir_path[0]) && (!need_rgb || d->rgb_path[0])) {
         return;
     }
@@ -351,11 +364,15 @@ static void load_user_devices(const struct ff_daemon *d, const char *user, struc
     if (u->pin == FF_CAMPIN_OK) {
         if (d->cfg.ir_override && d->cfg.ir_override[0]) copy_str(u->ir, sizeof(u->ir), d->cfg.ir_override);
         if (d->cfg.rgb_override && d->cfg.rgb_override[0]) copy_str(u->rgb, sizeof(u->rgb), d->cfg.rgb_override);
+        if (!cameras_allowed(d, u->rgb, u->ir)) {
+            log_msg("user=%s: the cameras this face was set up with are not the ones in %s", user, d->cfg.cameras_conf);
+            u->pin = FF_CAMPIN_BAD;
+        }
     }
 }
 
 static int start_cameras_with_heal(struct ff_daemon *d, struct ff_cam_ring *ring) {
-    if (!d->ir_path[0]) {
+    if (!d->ir_path[0] || !cameras_allowed(d, d->rgb_path, d->ir_path)) {
         refresh_cameras(d, 1);
     }
     if (d->ir_path[0]) {
@@ -2057,6 +2074,7 @@ static int parse_args(int argc, char **argv, struct ff_daemon_cfg *cfg) {
     cfg->flash = 1;
     cfg->cal_path = FF_DEFAULT_CAL_PATH;
     cfg->devices_dir = FF_DEFAULT_DEVICES_DIR;
+    cfg->cameras_conf = FF_CAMERAS_CONF;
     cfg->options_file = "/var/lib/fastface/options";
     cfg->power_dir = "/sys/class/power_supply";
     cfg->warm_no_face_ms = FF_WARM_NO_FACE_MS;

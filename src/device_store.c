@@ -20,32 +20,42 @@ int ff_device_file(const char *dir, const char *user, const char *ext, char *out
 }
 
 int ff_camera_path_stable(const char *path) {
-    static const char suffix[] = "-video-index0";
+    static const char mark[] = "-video-index";
     if (!path || strncmp(path, BY_PATH, sizeof(BY_PATH) - 1) != 0) return 0;
     const char *name = path + sizeof(BY_PATH) - 1;
-    size_t n = strlen(name);
-    if (n <= sizeof(suffix) - 1 || name[0] == '.' || strchr(name, '/')) return 0;
+    if (name[0] == '.' || strchr(name, '/')) return 0;
     for (const char *c = name; *c; c++) if ((unsigned char)*c <= 0x20 || *c == 0x7f) return 0;
-    return strcmp(name + n - (sizeof(suffix) - 1), suffix) == 0;
+    const char *at = strstr(name, mark);
+    if (!at || at == name) return 0;
+    at += sizeof(mark) - 1;
+    size_t digits = strspn(at, "0123456789");
+    return digits >= 1 && digits <= 2 && at[digits] == '\0';
+}
+
+/* Read a small text file that must be regular, owned by `owner` and writable by nobody else.
+ * Returns its length (0 = empty), -1 if it is unusable, -2 if there is none. */
+static ssize_t read_trusted(const char *file, uid_t owner, char *buf, size_t size) {
+    int fd = open(file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? -2 : -1;
+    struct stat sb;
+    ssize_t n = -1;
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == owner &&
+        (sb.st_mode & 022) == 0 && sb.st_size >= 0 && sb.st_size < (off_t)size) {
+        n = read(fd, buf, size - 1);
+    }
+    close(fd);
+    if (n < 0 || memchr(buf, '\0', (size_t)n)) return -1;
+    buf[n] = '\0';
+    return n;
 }
 
 enum ff_campin ff_campin_load(const char *file, uid_t owner, char *rgb, size_t rgb_sz,
                               char *ir, size_t ir_sz) {
     if (!file || !rgb || !ir || rgb_sz == 0 || ir_sz == 0) return FF_CAMPIN_BAD;
     rgb[0] = ir[0] = '\0';
-    int fd = open(file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return errno == ENOENT ? FF_CAMPIN_NONE : FF_CAMPIN_BAD;
-
     char buf[1024];
-    struct stat sb;
-    ssize_t n = -1;
-    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == owner &&
-        (sb.st_mode & 022) == 0 && sb.st_size > 0 && sb.st_size < (off_t)sizeof(buf)) {
-        n = read(fd, buf, sizeof(buf) - 1);
-    }
-    close(fd);
-    if (n <= 0 || memchr(buf, '\0', (size_t)n)) return FF_CAMPIN_BAD;
-    buf[n] = '\0';
+    ssize_t n = read_trusted(file, owner, buf, sizeof(buf));
+    if (n <= 0) return n == -2 ? FF_CAMPIN_NONE : FF_CAMPIN_BAD;
 
     char *save = NULL;
     for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
@@ -93,4 +103,41 @@ int ff_campin_save(const char *file, const char *rgb, const char *ir) {
     int n = snprintf(buf, sizeof(buf), "ir=%s\nrgb=%s\n", ir, rgb);
     if (n < 0 || (size_t)n >= sizeof(buf)) return -1;
     return ff_write_public_file(file, buf, (size_t)n);
+}
+
+/* "vvvv:pppp" or "vvvv:pppp:serial", numbers in exactly four hexadecimal digits. */
+static int parse_camid(const char *v, struct ff_camid *id) {
+    static const char hex[] = "0123456789abcdefABCDEF";
+    if (id->set || strspn(v, hex) != 4 || v[4] != ':' || strspn(v + 5, hex) != 4) return -1;
+    const char *rest = v + 9;
+    if (rest[0] && (rest[0] != ':' || !rest[1] || strlen(rest + 1) >= sizeof(id->serial))) return -1;
+    id->vid = (unsigned)strtoul(v, NULL, 16);
+    id->pid = (unsigned)strtoul(v + 5, NULL, 16);
+    if (rest[0]) memcpy(id->serial, rest + 1, strlen(rest + 1) + 1);
+    id->set = 1;
+    return 0;
+}
+
+enum ff_campin ff_camhint_load(const char *file, uid_t owner, struct ff_camhint *out) {
+    memset(out, 0, sizeof(*out));
+    char buf[4096];
+    ssize_t n = read_trusted(file, owner, buf, sizeof(buf));
+    if (n < 0) return n == -2 ? FF_CAMPIN_NONE : FF_CAMPIN_BAD;
+
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == ' ' || line[len - 1] == '\t' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (!len || line[0] == '#') continue;
+        if (strncmp(line, "ir=", 3) == 0 && parse_camid(line + 3, &out->ir) == 0) continue;
+        if (strncmp(line, "rgb=", 4) == 0 && parse_camid(line + 4, &out->rgb) == 0) continue;
+        if (strncmp(line, "ir-bits=", 8) == 0 && !out->ir_bits) {
+            const char *v = line + 8;
+            out->ir_bits = !strcmp(v, "10") ? 10 : !strcmp(v, "12") ? 12 : !strcmp(v, "14") ? 14 : !strcmp(v, "16") ? 16 : 0;
+            if (out->ir_bits) continue;
+        }
+        memset(out, 0, sizeof(*out));
+        return FF_CAMPIN_BAD;
+    }
+    return FF_CAMPIN_OK;
 }
