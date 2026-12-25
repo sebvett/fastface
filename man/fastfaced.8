@@ -1,4 +1,4 @@
-.TH FASTFACED 8 "2026-12-24" "fastface 0.2.0" "fastface Manual"
+.TH FASTFACED 8 "2026-12-25" "fastface 0.2.0" "fastface Manual"
 .SH NAME
 fastfaced \- fastface face authentication daemon
 .SH SYNOPSIS
@@ -7,7 +7,8 @@ fastfaced \- fastface face authentication daemon
 .SH DESCRIPTION
 .B fastfaced
 keeps the face models loaded and answers requests on a Unix socket.
-The cameras are on only while a request is being handled.
+The cameras record only while a request is being handled, or for up to a minute
+when a locked laptop wakes, so that unlocking starts sooner.
 It runs as the unprivileged user
 .BR fastface ,
 normally as
@@ -21,7 +22,6 @@ Callers are identified by their socket credentials.
 A user may verify and check only themselves; only root may install or delete a
 face or clear a lockout.
 .PP
-After 3 failures in a row further attempts wait 1 second.
 After 5 rejected faces (no match or spoof) face authentication is locked for
 that user until they authenticate another way through a PAM service that uses
 .BR pam_fastface (8),
@@ -69,6 +69,11 @@ The same when only IR is used; never lower than
 .B \-\-sim\-thresh
 (default 0.42).
 .TP
+.B \-\-no\-flash
+Never flash the infrared light, even if the camera can and the
+.B flash
+option is on.
+.TP
 .B \-\-rec\-swap\-rb
 Swap red and blue for the recognition model.
 .TP
@@ -78,6 +83,32 @@ Templates already sealed stay sealed without it.
 .TP
 .BR \-h ", " \-\-help
 Show help and exit.
+.SH SYSTEM\-WIDE OPTIONS
+Set with
+.BR "fastface\-pam\-ctl option" " (see " fastface\-pam\-ctl (8))
+or in System Settings, and read again when changed; no restart is needed.
+.TP
+.BR flash " (on)"
+Light every other infrared picture and compare it with the one before, which
+helps to tell a face from a screen.
+Used by checks that can let somebody in, with cameras that support it.
+.TP
+.BR start\-early " (on)"
+Start the cameras when the display of a locked session wakes, the lid opens or
+the mouse moves.
+.TP
+.BR keep\-awake " (on)"
+On mains power, keep the USB cameras from going to sleep.
+No pictures are taken.
+.TP
+.BR dark\-ir " (on)"
+Use the IR camera alone when it is too dark for colour.
+.TP
+.BR lock\-on\-spoof " (off)"
+Lock the screen on a suspected fake.
+.TP
+.BR lock\-on\-impostor " (off)"
+Lock the screen after repeated mismatches.
 .SH EXIT STATUS
 0 after a clean shutdown, 1 if the models or socket cannot be opened, 2 for a
 bad option.
@@ -92,6 +123,14 @@ Cameras and calibration recorded at setup.
 .I /var/lib/fastface/models/
 ONNX models.
 .TP
+.I /var/lib/fastface/options
+System\-wide options, one
+.IB name =on
+or
+.IB name =off
+per line.
+Ignored unless it belongs to root and nobody else can write to it.
+.TP
 .I /run/fastface/fastfaced.sock
 Request socket.
 .SH DIAGNOSTICS
@@ -99,6 +138,7 @@ Request socket.
 .SH SEE ALSO
 .BR fastface (1),
 .BR pam_fastface (8),
+.BR fastface\-pam\-ctl (8),
 .BR fastface\-enroll\-helper (8),
 .BR fastface\-fetch\-models (8)
 .SH AUTHOR

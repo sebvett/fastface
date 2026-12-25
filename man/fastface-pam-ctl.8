@@ -1,13 +1,17 @@
-.TH FASTFACE\-PAM\-CTL 8 "2026-12-24" "fastface 0.2.0" "fastface Manual"
+.TH FASTFACE\-PAM\-CTL 8 "2026-12-25" "fastface 0.2.0" "fastface Manual"
 .SH NAME
 fastface\-pam\-ctl \- turn fastface on or off in the system's PAM configuration
 .SH SYNOPSIS
 .B /usr/libexec/fastface\-pam\-ctl
-.IR command " [" argument ]
+.IR command " [" argument ...]
 .SH DESCRIPTION
 Writes the PAM files for sudo and polkit, the KDE lock screen and Plasma Login.
 The original files are backed up the first time, and restored by
 .BR disable .
+Where the distribution does not use Fedora's PAM files
+.RB ( password\-auth ),
+its own files are kept and only the fastface line is added and removed; see
+.BR "OTHER DISTRIBUTIONS" .
 Commands that change anything need root
 .RB ( sudo " or " pkexec ).
 .SH COMMANDS
@@ -44,10 +48,23 @@ Set the steps for sudo and polkit: a comma separated list of
 described in
 .BR pam_fastface (8).
 The face is always required.
+.B hand
+needs the palm model from
+.BR fastface\-fetch\-models (8),
+and
+.B finger
+needs
+.BR fprintd\-verify (1).
 .TP
 .B factors\-status
 Print the current steps (default
-.BR face,enter ).
+.BR face,hand ).
+.TP
+.BI option " name " on\fR|\fPoff
+Set a system\-wide option of
+.BR fastfaced (8),
+which uses it at once:
+.BR flash ", " start\-early ", " keep\-awake ", " dark\-ir ", " lock\-on\-spoof " or " lock\-on\-impostor .
 .TP
 .BI normalize " list"
 Print the canonical form of a list, or fail.
@@ -56,10 +73,27 @@ Print the canonical form of a list, or fail.
 Reset
 .B Face
 as the saved unlock method of users' KDE lock screens.
+.SH OTHER DISTRIBUTIONS
+Without Fedora's
+.IR password\-auth ", " system\-auth " and " postlogin ,
+.B sudo
+gets one line at the top of the existing files (a file that is only in
+.I /usr/lib/pam.d
+is copied to
+.I /etc/pam.d
+first),
+.B lock
+works only with KDE Plasma 6.8 or later, and
+.B login
+is refused.
+If any part of
+.B enable
+is not possible, it says why and changes nothing.
 .SH EXAMPLES
 .nf
 sudo /usr/libexec/fastface\-pam\-ctl enable sudo
-sudo /usr/libexec/fastface\-pam\-ctl factors face,hand
+sudo /usr/libexec/fastface\-pam\-ctl factors face,hand,finger
+sudo /usr/libexec/fastface\-pam\-ctl option flash off
 .fi
 .SH FILES
 .TP
@@ -70,10 +104,15 @@ sudo /usr/libexec/fastface\-pam\-ctl factors face,hand
 .I /var/lib/fastface/factors
 The chosen steps.
 .TP
+.I /var/lib/fastface/options
+The options changed with
+.BR option .
+.TP
 .I /var/lib/fastface/pam\-backup\-*
 The original configuration.
 .SH SEE ALSO
 .BR pam_fastface (8),
+.BR fastfaced (8),
 .BR fastface (1)
 .SH AUTHOR
 Sebastian Vetterlein <dev@sebvett.uk>.

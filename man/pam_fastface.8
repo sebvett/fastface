@@ -1,4 +1,4 @@
-.TH "PAM_FASTFACE" "8" "2026\-12\-24" "fastface 0.2.0" "fastface Manual"
+.TH "PAM_FASTFACE" "8" "2026\-12\-25" "fastface 0.2.0" "fastface Manual"
 .\" Laid out like the Linux-PAM module pages.
 .nh
 .ad l
@@ -30,11 +30,13 @@ factors=\fIlist\fR
 Comma separated steps, all required, in any order:
 \fBface\fR (always required),
 \fBfinger\fR (checked with \fBfprintd\-verify\fR(1)),
-\fBhand\fR (an open hand raised beside the face),
+\fBhand\fR (an open hand raised beside the face; needs the palm model from
+\fBfastface\-fetch\-models\fR(8)),
 \fBturn\fR (a turn of the head) and
 \fBenter\fR (the Enter key in \fBfastface\-hud\fR(1))\&.
 \fBenter\fR only shows that someone is present: software running as the user can
-fake it\&. The default is \fBface\fR\&. A list with no known step disables the
+fake it\&. The default is \fBface\fR; \fBfastface\-pam\-ctl\fR(8) writes
+\fBface,hand\fR for sudo and polkit unless told otherwise\&. A list with no known step disables the
 module\&.
 .RE
 .PP
@@ -112,7 +114,7 @@ In /etc/pam\&.d/sudo:
 .PP
 .RS 4
 .nf
-auth  sufficient  pam_fastface\&.so factors=face,enter timeout=30000
+auth  sufficient  pam_fastface\&.so factors=face,hand timeout=30000
 auth  include     password\-auth
 .fi
 .RE

@@ -1,4 +1,4 @@
-.TH FASTFACE\-HUD 1 "2026-12-24" "fastface 0.2.0" "fastface Manual"
+.TH FASTFACE\-HUD 1 "2026-12-25" "fastface 0.2.0" "fastface Manual"
 .SH NAME
 fastface\-hud \- on\-screen overlay for fastface, and "Lock when away"
 .SH SYNOPSIS
@@ -14,6 +14,12 @@ Normally started as a user service:
 .RS
 .B systemctl \-\-user enable \-\-now fastface\-hud.service
 .RE
+.PP
+While the session is locked, it also tells
+.BR fastfaced (8)
+when the display wakes, the lid opens or the mouse moves, so that the cameras
+start before the lock screen asks for a face (option
+.BR start\-early ).
 .SS Lock when away
 When switched on in System Settings, the HUD asks
 .BR fastfaced (8)
