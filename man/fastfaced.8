@@ -131,6 +131,16 @@ or
 per line.
 Ignored unless it belongs to root and nobody else can write to it.
 .TP
+.I /etc/fastface/cameras.conf
+Optional, written by root: which cameras may be used.
+.BI ir= VENDOR:PRODUCT\fR[\fI:SERIAL\fR]
+and
+.B rgb=
+name them by USB id;
+.B ir\-bits=
+is the number of significant bits (10, 12, 14 or 16) of a Y16 infrared camera.
+If a named camera is missing or the file has a mistake, no camera is used.
+.TP
 .I /run/fastface/fastfaced.sock
 Request socket.
 .SH DIAGNOSTICS

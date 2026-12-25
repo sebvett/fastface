@@ -36,7 +36,8 @@ package_fastface() {
     optdepends=('fastface-hud: on-screen steps for sudo and admin prompts'
                 'fastface-kcm: settings in KDE System Settings'
                 'fprintd: fingerprint as a further step'
-                'tpm2-tss: sealing with the TPM')
+                'tpm2-tss: sealing with the TPM'
+                'libjpeg-turbo: colour cameras that send MJPG')
     install=fastface.install
 
     cd "$pkgbase-$pkgver"
