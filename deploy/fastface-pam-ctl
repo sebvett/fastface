@@ -15,14 +15,27 @@ PALM_MODEL="/var/lib/fastface/models/palm_detection_mediapipe_2023feb.onnx"
 # Not enter: any program running as the user can fake that key press.
 DEFAULT_FACTORS="face,hand"
 
-if [[ -f /usr/lib64/security/pam_fastface.so ]]; then
-    PAM_SO="/usr/lib64/security/pam_fastface.so"
-elif [[ -f /usr/local/lib64/security/pam_fastface.so ]]; then
-    PAM_SO="/usr/local/lib64/security/pam_fastface.so"
-else
+# Fedora; a source install; Debian and Ubuntu. On Arch /usr/lib64 is /usr/lib.
+PAM_SO=""
+for so in /usr/lib64/security/pam_fastface.so /usr/local/lib64/security/pam_fastface.so \
+          /usr/lib/*-linux-gnu*/security/pam_fastface.so; do
+    if [[ -f "$so" ]]; then PAM_SO="$so"; break; fi
+done
+if [[ -z "$PAM_SO" ]]; then
     echo "ERROR: pam_fastface.so not found in /usr/lib64/security or /usr/local/lib64/security" >&2
     exit 1
 fi
+
+# The complete files written below include password-auth, system-auth and postlogin. Where
+# those do not exist, PAM would refuse everybody, password or not. So on any other layout
+# (Debian's common-auth, Arch's system-auth alone) the distribution's own files are kept and
+# only the fastface line is added to them and taken out again.
+if [[ -f /etc/pam.d/password-auth && -f /etc/pam.d/system-auth && -f /etc/pam.d/postlogin ]]; then
+    LAYOUT=fedora
+else
+    LAYOUT=other
+fi
+COPY_MARK="# Copied by fastface-pam-ctl from"
 
 is_sudo_enabled() {
     grep -q "pam_fastface\.so" /etc/pam.d/sudo 2>/dev/null
@@ -73,11 +86,114 @@ require_palm_model() {
     fi
 }
 
+# --- Layouts other than Fedora's ---
+
+# The file PAM uses for a service: /etc/pam.d first, then the distribution's own.
+pam_file() {
+    local d
+    for d in /etc/pam.d /usr/lib/pam.d; do
+        if [[ -e "$d/$1" ]]; then echo "$d/$1"; return 0; fi
+    done
+    return 1
+}
+
+greeter_has_face() {   # the lock screen runs kde-face since Plasma 6.8
+    local g
+    for g in /usr/lib/kscreenlocker_greet /usr/libexec/kscreenlocker_greet \
+             /usr/lib/*-linux-gnu*/libexec/kscreenlocker_greet; do
+        if [[ -f "$g" ]] && LC_ALL=C grep -qaP 'k\x00?d\x00?e\x00?-\x00?f\x00?a\x00?c\x00?e' "$g"; then return 0; fi
+    done
+    return 1
+}
+
+# Why a target cannot be set up here; empty if it can. Changes nothing.
+unsupported_reason() {
+    local f src
+    case "$1" in
+        sudo)
+            for f in sudo polkit-1; do
+                if ! src="$(pam_file "$f")"; then echo "there is no PAM file for $f"; return; fi
+                if [[ -L "$src" || ! -f "$src" ]]; then echo "$src is not a plain file"; return; fi
+                # Without rules of its own the password would be no way in.
+                if ! grep -v 'pam_fastface\.so' "$src" | grep -qE '^[[:space:]]*(-?auth[[:space:]]|@include[[:space:]]+[^[:space:]]*auth)'; then
+                    echo "$src has no authentication rules to add to"; return
+                fi
+            done ;;
+        lock)
+            if ! greeter_has_face; then echo "the lock screen has no face unlock (needs KDE Plasma 6.8 or later)"; return; fi
+            if ! src="$(pam_file kde)" || [[ ! -f "$src" ]]; then echo "there is no PAM file for kde"; fi ;;
+        login)
+            echo "face login is written for Fedora's plasmalogin PAM file only" ;;
+    esac
+}
+
+require_supported() {
+    local t why bad=0 ok=""
+    local -a targets=("$1")
+    if [[ "$1" == all ]]; then targets=(sudo lock login); fi
+    for t in "${targets[@]}"; do
+        why="$(unsupported_reason "$t")"
+        if [[ -n "$why" ]]; then echo "ERROR: cannot enable $t here: $why" >&2; bad=1; else ok="$ok $t"; fi
+    done
+    if (( bad )); then
+        echo "Nothing was changed.${ok:+ These can be enabled one by one:$ok}" >&2
+        exit 1
+    fi
+}
+
+# Put the fastface line at the top of a service's file, replacing an older one.
+add_pam_line() {
+    local f="$1" line="$2" src mark tmp="/etc/pam.d/.$1.fastface-tmp"
+    src="$(pam_file "$f")"
+    mark="$(grep -m1 -F "$COPY_MARK" "$src" || true)"   # set if an earlier enable copied it
+    if [[ "$src" != /etc/* ]]; then mark="$COPY_MARK $src"; fi
+    cp --preserve=mode,ownership "$src" "$tmp"
+    {
+        awk -v mark="$mark" -v line="$line" '
+            NR == 1 && /^#%PAM/ { print; next }
+            !done { if (mark != "") print mark; print line; done = 1 }
+            /pam_fastface\.so/ || (mark != "" && $0 == mark) { next }
+            { print }' "$src"
+    } > "$tmp"
+    mv "$tmp" "/etc/pam.d/$f"
+}
+
+remove_pam_line() {
+    local f="/etc/pam.d/$1"
+    if ! grep -qs 'pam_fastface\.so' "$f"; then return 0; fi
+    if grep -qF "$COPY_MARK" "$f" && [[ -f "/usr/lib/pam.d/$1" ]]; then
+        rm -f "$f"
+    else
+        sed -i '/pam_fastface\.so/d' "$f"
+    fi
+}
+
+# As the distribution's kde, but for the face alone. The password has its own file, kde.
+write_kde_face() {
+    local tmp="/etc/pam.d/.kde-face.fastface-tmp"
+    {
+        echo "#%PAM-1.0"
+        echo "auth       [success=done default=bad]   $1"
+        echo "auth       required     pam_deny.so"
+        grep -vE '^[[:space:]]*(#|$|-?auth[[:space:]]|@include[[:space:]]+[^[:space:]]*auth)' "$(pam_file kde)" || true
+    } > "$tmp"
+    chmod 0644 "$tmp"
+    mv "$tmp" /etc/pam.d/kde-face
+}
+
+# --- end of other layouts ---
+
 enable_sudo() {
     local factors
     factors="$(current_factors)"
     local pam_sudo="$PAM_SO factors=$factors timeout=30000"
     local pam_polkit="$PAM_SO factors=$factors timeout=30000"
+
+    if [[ "$LAYOUT" != fedora ]]; then
+        add_pam_line sudo     "auth       sufficient   $pam_sudo"
+        add_pam_line polkit-1 "auth       sufficient   $pam_polkit"
+        return 0
+    fi
 
     cat > /etc/pam.d/sudo <<EOF
 #%PAM-1.0
@@ -122,6 +238,7 @@ forget_face_unlock() {
 
 ensure_stock_kde() {
     local backup_dir="$1"
+    if [[ "$LAYOUT" != fedora ]]; then return 0; fi   # never touched there
     # Keep /etc/pam.d/kde as stock password auth (migrate off older fastface/irlume installs if needed).
     if grep -qE "pam_(fastface|irlume)\.so" /etc/pam.d/kde 2>/dev/null; then
         if [[ -f "$backup_dir/kde" ]] && ! grep -qE "pam_(fastface|irlume)\.so" "$backup_dir/kde" 2>/dev/null; then
@@ -154,7 +271,10 @@ enable_lock() {
 
     ensure_stock_kde "$BACKUP_DIR"
 
-    cat > /etc/pam.d/kde-face <<EOF
+    if [[ "$LAYOUT" != fedora ]]; then
+        write_kde_face "$pam_kde_face"
+    else
+        cat > /etc/pam.d/kde-face <<EOF
 #%PAM-1.0
 auth       [success=done default=bad]   $pam_kde_face
 auth       required     pam_deny.so
@@ -172,6 +292,7 @@ session    required     pam_namespace.so
 session    include      password-auth
 session    include      postlogin
 EOF
+    fi
 
     # Enable the native Face authenticator in KDE Plasma 6.8+ kscreenlocker.
     install -d -m 0755 /etc/xdg
@@ -235,6 +356,7 @@ EOF
 # Whatever remains must not mention fastface: drop just that line, so password login stays.
 restore_pam() {
     local backup_dir="$1" f="$2"
+    if [[ "$LAYOUT" != fedora ]]; then remove_pam_line "$f"; return 0; fi
     if [[ -f "$backup_dir/$f" ]]; then
         cp -a "$backup_dir/$f" "/etc/pam.d/$f"
     elif [[ -f "/usr/lib/pam.d/$f" ]] && grep -qs "pam_fastface\.so" "/etc/pam.d/$f"; then
@@ -265,6 +387,7 @@ disable_lock() {
     elif [[ -f /etc/pam.d/kde-face ]] && grep -q "pam_fastface\.so" /etc/pam.d/kde-face 2>/dev/null; then
         rm -f /etc/pam.d/kde-face
     fi
+    if [[ "$LAYOUT" != fedora ]] && grep -qs "pam_fastface\.so" /etc/pam.d/kde-face; then rm -f /etc/pam.d/kde-face; fi
     if [[ -f "$backup_dir/kscreenlockerrc" ]]; then
         cp -a "$backup_dir/kscreenlockerrc" /etc/xdg/kscreenlockerrc
     elif [[ -f /etc/xdg/kscreenlockerrc ]] && grep -q "^# Managed by fastface" /etc/xdg/kscreenlockerrc 2>/dev/null; then
@@ -358,6 +481,7 @@ enable)
     esac
     # Before anything changes: without the model every prompt would fall back to the password.
     if [[ "$TARGET" == all || "$TARGET" == sudo ]]; then require_palm_model "$(current_factors)"; fi
+    if [[ "$LAYOUT" != fedora ]]; then require_supported "$TARGET"; fi
     ensure_backup
     for u in irlume-reconcile.path irlume-reconcile.timer irlume-reconcile.service irlumed.socket irlumed.service; do
         systemctl disable --now "$u" 2>/dev/null || true
@@ -386,7 +510,8 @@ disable)
         *) echo "Usage: $0 disable [lock|login|sudo]" >&2; exit 2 ;;
     esac
     BACKUP_DIR="$(find_backup_dir)"
-    if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+    # Elsewhere only our own lines are taken out, which needs no backup.
+    if [[ "$LAYOUT" != fedora || ( -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ) ]]; then
         case "$TARGET" in
             all)
                 disable_sudo "$BACKUP_DIR"
@@ -397,7 +522,11 @@ disable)
             lock)  disable_lock "$BACKUP_DIR" ;;
             login) disable_login "$BACKUP_DIR" ;;
         esac
-        echo "disabled $TARGET (restored from $BACKUP_DIR)"
+        if [[ "$LAYOUT" == fedora ]]; then
+            echo "disabled $TARGET (restored from $BACKUP_DIR)"
+        else
+            echo "disabled $TARGET"
+        fi
     else
         echo "ERROR: no PAM backup found under $BACKUP_ROOT/pam-backup-*" >&2
         exit 1
