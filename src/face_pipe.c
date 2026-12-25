@@ -18,6 +18,11 @@
 #ifndef FF_ORT_LIB_PRIMARY          /* Debian and Ubuntu keep it elsewhere */
 #define FF_ORT_LIB_PRIMARY  "/usr/lib64/libonnxruntime.so.1"
 #endif
+#ifdef FF_ORT_KEEP_LOADED           /* Debian 13's 1.21 crashes at exit once unloaded */
+#define FF_ORT_DLOPEN_FLAGS (RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE)
+#else
+#define FF_ORT_DLOPEN_FLAGS (RTLD_NOW | RTLD_LOCAL)
+#endif
 #define FF_ORT_LIB_FALLBACK "/usr/share/irlume/onnxruntime/lib/libonnxruntime.so.1"
 
 typedef const OrtApiBase *(*ort_get_api_base_fn)(void);
@@ -350,7 +355,7 @@ static int map_yunet_outputs(struct ff_face_pipe *p) {
 static int load_ort_runtime(struct ff_face_pipe *p) {
     const char *candidates[2] = { FF_ORT_LIB_PRIMARY, FF_ORT_LIB_FALLBACK };
     for (size_t i = 0; i < 2; i++) {
-        p->ort_dl = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        p->ort_dl = dlopen(candidates[i], FF_ORT_DLOPEN_FLAGS);
         if (p->ort_dl) {
             break;
         }

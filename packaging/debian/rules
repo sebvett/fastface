@@ -8,7 +8,7 @@ LIBDIR  := /usr/lib/$(DEB_HOST_MULTIARCH)
 # The daemon opens ONNX Runtime by its full path, so dpkg-shlibdeps cannot see it.
 ORT_LIB := $(LIBDIR)/$(shell objdump -p $(LIBDIR)/libonnxruntime.so | awk '/SONAME/ {print $$2}')
 ORT_PKG := $(shell dpkg -S $(ORT_LIB) | cut -d: -f1)
-CORE    := PAMDIR=$(LIBDIR)/security EXTRA_CFLAGS='$(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Wno-error -DFF_ORT_LIB_PRIMARY="\"$(ORT_LIB)\""'
+CORE    := PAMDIR=$(LIBDIR)/security EXTRA_CFLAGS='$(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Wno-error -DFF_ORT_KEEP_LOADED -DFF_ORT_LIB_PRIMARY="\"$(ORT_LIB)\""'
 
 # The core alone, for releases whose Qt and KDE libraries are too old for the rest.
 ifeq (,$(filter pkg.fastface.core,$(DEB_BUILD_PROFILES)))
