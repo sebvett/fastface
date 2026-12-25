@@ -159,6 +159,9 @@ $(BUILD)/gesture_replay: tools/gesture_replay.c $(CORE_SRC) $(CORE_HDR) | $(BUIL
 $(BUILD)/verify_profile: tools/verify_profile.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/verify_profile.c $(CORE_SRC) $(ORT_LD)
 
+$(BUILD)/cue_replay: tools/cue_replay.c src/face_pipe.c src/face_pipe.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/cue_replay.c src/face_pipe.c $(ORT_LD)
+
 $(BUILD)/bracket_demo: tools/bracket_demo.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/bracket_demo.c $(CORE_SRC) $(ORT_LD)
 
