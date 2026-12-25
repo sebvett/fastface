@@ -23,9 +23,10 @@ A user may verify and check only themselves; only root may install or delete a
 face or clear a lockout.
 .PP
 After 5 rejected faces (no match or spoof) face authentication is locked for
-that user until they authenticate another way through a PAM service that uses
-.BR pam_fastface (8),
-or set up their face again.
+that user until they give their password to
+.BR sudo (8)
+or at the login screen, or set up their face again.
+Cancelled attempts count too, once for every 2.5 seconds of looking at a rejected face.
 .SH OPTIONS
 .TP
 .BI \-\-socket " PATH"

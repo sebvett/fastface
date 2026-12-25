@@ -4,13 +4,15 @@ Native Plasma 6 `KQuickConfigModule` with a Kirigami `FormCard` interface for ma
 
 ## What It Provides
 
-- **Hardware & Daemon Status**: Live connection status, stable IR/RGB `/dev/v4l/by-path/...` camera device paths, and the active recognition model.
-- **Enrolled Face**: Enrolled IR/RGB template counts for the current user, **Enroll**, **Test Verify**, and **Delete** actions, plus live verification feedback (latency ms, identity similarity, liveness score, blink fast-confirm, and dark IR-only mode).
+- **Your Face**: Enrolled IR/RGB template counts for the current user, **Set Up Face**, **Test**, and **Delete** actions, plus live verification feedback (latency ms, identity similarity, liveness score, blink fast-confirm, and dark IR-only mode).
+- **Enabled For**: Toggle face authentication for **Lock screen**, **Login**, and **sudo and admin prompts**.
 - **Supplementary Authentication**: Extra steps for `sudo` and admin prompts, on top of the always-required face: raised hand (on by default), head turn, fingerprint, Enter key. The first face setup ends by asking which to use.
-- **Face Detection Options**: Dark IR-only fallback, SSH/remote session bypass, and locking the screen on a suspected spoof or unknown face.
-- **Advanced camera options** (collapsed): infrared flash, starting the camera early, and keeping it awake on mains power.
+- **Face Detection Options**: Dark IR fallback, Skip on SSH, Lock on spoof, and Lock on unknown face.
+- **Presence Monitoring**: Lock when away, check interval, and recheck delay when nobody is seen.
+- **Advanced camera options** (collapsed): IR flash, start camera early, and keep camera awake on mains power.
+- **System**: Live daemon connection status, stable IR/RGB `/dev/v4l/by-path/...` camera device paths, and the active recognition model.
 
-Except for the SSH switch, these are saved for all users in `/var/lib/fastface/options` by `fastface-pam-ctl option`, after authentication, and take effect at once.
+System-wide daemon options (`dark-ir`, `lock-on-spoof`, `lock-on-impostor`, `flash`, `start-early`, `keep-awake`) are saved in `/var/lib/fastface/options` by `fastface-pam-ctl option` and take effect at once. **Presence Monitoring** is saved per user in `~/.config/fastface/settings.ini` and followed live by `fastface-hud`. "Skip on SSH" has no effect at present because remote sessions always skip face unlock unless the PAM option `no_ssh_bypass` is set.
 
 ## Dependencies
 

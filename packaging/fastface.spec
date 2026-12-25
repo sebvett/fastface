@@ -34,10 +34,11 @@ Requires:       unzip
 Recommends:     turbojpeg
 
 %description
-Low-latency, continuous-video, dual-camera (850 nm IR + RGB) face authentication
-for Linux written in C11. Features parallel V4L2 MMAP streaming, OLS-calibrated
-stereo parallax liveness, TPM 2.0 template/KWallet sealing via systemd-creds,
-and automatic SSH/remote bypass.
+fastface is a face unlock program for Linux using infrared and colour
+cameras. It includes the unprivileged fastfaced daemon, a PAM module that
+falls back to passwords on error and skips remote sessions, and tools to
+enrol faces and seal templates with a TPM. By default, sudo and admin
+prompts require your face and a raised hand.
 
 %package hud
 Summary:        Native Qt6/LayerShellQt HUD showing sudo steps for fastface
@@ -55,9 +56,8 @@ Requires:       %{name} = %{version}-%{release}
 Requires:       kf6-kirigami-addons
 
 %description kcm
-Native Plasma 6 System Settings module (Security & Privacy -> Face Authentication)
-with unified 1-click enrollment + 360-degree stereo parallax calibration and
-one-click PAM enable/disable toggle.
+KDE Plasma System Settings module for configuring fastface, checking face
+unlock status and setting up your face.
 
 %prep
 %autosetup

@@ -34,7 +34,7 @@ Then open **System Settings → Security & Privacy → Face Authentication**:
 
 ### From source
 
-Requires `gcc`, `make`, `libonnxruntime.so.1` (system or bundled), and `libpam.so.0`. For the Qt6 HUD and Plasma 6 KCM, build inside a container/toolbox with `cmake`, `extra-cmake-modules`, `qt6-qtbase-devel`, `qt6-qtdeclarative-devel`, `layer-shell-qt-devel`, `wayland-devel`, `kf6-kcmutils-devel`, `kf6-ki18n-devel`, `kf6-kcoreaddons-devel`, and `kf6-kirigami-addons-devel` (see [kcm/README.md](kcm/README.md)).
+Requires `gcc`, `make`, `libonnxruntime.so.1` (system or bundled), and `libpam.so.0`. For the Qt6 HUD and Plasma 6 KCM, build inside a container/toolbox with `cmake`, `extra-cmake-modules`, `qt6-qtbase-devel`, `qt6-qtdeclarative-devel`, `layer-shell-qt-devel`, `kf6-kglobalaccel-devel`, `wayland-devel`, `kf6-kcmutils-devel`, `kf6-ki18n-devel`, `kf6-kcoreaddons-devel`, and `kf6-kirigami-addons-devel` (see [kcm/README.md](kcm/README.md)).
 
 ```sh
 # Core C binaries + PAM module (zero warnings, -Wall -Wextra -Werror)
@@ -60,7 +60,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now fastface-hud.service
 ```
 
-`sudo ./deploy/uninstall.sh` puts everything back.
+`deploy/install.sh` expects Fedora's PAM layout (`password-auth`, `system-auth`, `postlogin`); packaging definitions for Fedora, Arch, and Debian live under `packaging/`. `sudo ./deploy/uninstall.sh` puts everything back.
 
 ## Configure
 
@@ -76,7 +76,7 @@ Everything is in **System Settings → Security & Privacy → Face Authenticatio
 
 From a terminal, set the steps with `sudo /usr/libexec/fastface-pam-ctl factors face,hand` (`/usr/local/libexec` if built from source), using any of `hand`, `turn`, `finger` and `enter`.
 
-To seal your face data with the TPM, run `sudo fastface seal-templates`.
+To seal your face data with the TPM, run `sudo fastface seal-templates --in /var/lib/fastface/templates/$USER.fftpl`, then delete the unsealed `.fftpl` file.
 
 ## FAQ
 
@@ -96,7 +96,7 @@ Click **Set Up Face** again whenever you like. It replaces the old scan.
 No. It stores numbers calculated from your face, readable only by the system service.
 
 **How hard is it to fool?**
-It checks infrared against colour, depth and movement. The [security audit](docs/SECURITY_AUDIT.md) covers what has been tested and what hasn't.
+In testing it refused two other people and a video of the owner on a phone. The [security audit](docs/SECURITY_AUDIT.md) covers what has been tested and what hasn't.
 
 **Can I keep using my fingerprint?**
 Yes. On the lock screen it works alongside your face, and you can require it for `sudo`.

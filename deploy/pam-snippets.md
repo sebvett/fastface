@@ -54,17 +54,17 @@ See also `man pam_fastface`.
 Place at the top of the `auth` stack:
 
 ```pam
-auth    sufficient  pam_fastface.so factors=face,enter timeout=30000
+auth    sufficient  pam_fastface.so factors=face,hand timeout=30000
 ```
 
-Test in a **second** terminal with `sudo -k true` while keeping your root shell open.
+Test in a **second** terminal with `sudo -k true` while keeping your root shell open. `factors=face,enter` can be used instead if you prefer pressing Enter, though it only proves presence because software running as the user can fake a key press.
 
 ## `/etc/pam.d/polkit-1`
 
 Place before `auth include system-auth` (or existing password module):
 
 ```pam
-auth    sufficient  pam_fastface.so factors=face,enter timeout=30000
+auth    sufficient  pam_fastface.so factors=face,hand timeout=30000
 ```
 
 ## `/etc/pam.d/kde-face` (screen unlock)
@@ -107,8 +107,10 @@ Face=true
 Place before the password `auth` line (add `kwallet_hook` after `fastface seal-wallet`):
 
 ```pam
-auth    sufficient  pam_fastface.so timeout=4000
+auth    [success=1 default=ignore]  pam_fastface.so timeout=4000
 ```
+
+`[success=1 default=ignore]` skips the password module while still running the keyring/wallet modules below it.
 
 > Note: Without `kwallet_hook`, a face login will not automatically unlock an encrypted KWallet.
 
