@@ -2,6 +2,7 @@
 #define FASTFACE_CAM_RING_H
 
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdint.h>
 
 #define FF_RGB_WIDTH   640
@@ -13,8 +14,10 @@
 #define FF_IR_BYTES    (FF_IR_WIDTH * FF_IR_HEIGHT)        /* GREY */
 
 #define FF_RING_SLOTS       16
+#define FF_FLASH_STEP       2   /* with the flash, every other infrared image is lit */
 #define FF_V4L2_BUFFERS     4
 #define FF_SYNC_TOL_MS      5.0
+#define FF_FLASH_SYNC_MS    20.0  /* the same with the flash, where infrared images are 68 ms apart */
 #define FF_RGB_STALE_MS     500.0 /* cameras slow down in the dark; older than this is stalled */
 
 struct ff_frame_pair {
@@ -26,7 +29,9 @@ struct ff_frame_pair {
     uint32_t ir_h;
     uint32_t ir_bytesperline;
     uint32_t ir_bytesused;
+    uint32_t ir_frame;    /* the camera's own number for the infrared image; gaps are lost images */
     double ir_ktime_ms;
+    double ir_since_ms;   /* with the flash: the older of the lit and the unlit image; else ir_ktime_ms */
     double ir_arrive_ms;
     double ir_luma;
     uint8_t ir[FF_IR_BYTES];
@@ -44,6 +49,19 @@ struct ff_frame_pair {
     uint8_t rgb[FF_RGB_BYTES];
 
     double dt_ms; /* rgb_ktime_ms - ir_ktime_ms when paired, else 0.0 */
+};
+
+/* What the cameras delivered right after they were started, for the log. */
+#define FF_TRACE_EVENTS 40
+struct ff_cam_event {
+    char kind;          /* i, c: infrared, colour image; x, y: the same but damaged;
+                         * e: first infrared image, marked as faulty but complete;
+                         * L, U, ?: the camera says that image was lit, unlit, or does not say;
+                         * P, A: handed out with colour, without */
+    uint32_t frame;     /* the camera's number; for P and A that of the infrared image */
+    float taken_ms;     /* both since the start; 0 = does not apply */
+    float at_ms;
+    float luma;
 };
 
 struct ff_v4l2_buf {
@@ -76,6 +94,13 @@ struct ff_cam_ring {
      * colour image, if it still arrives, gives a second frame with ir_repeat = 1. */
     int late_pairs;
 
+    /* Also set before the start. Ask the infrared camera to light every other frame and hand
+     * out only what its own light adds: lit minus unlit. Room light, and pictures that a
+     * screen makes itself, cancel out. Cameras that cannot do it, or do not say which frames
+     * were lit, run normally: see flash_on. */
+    int flash;
+    int flash_on;       /* the flash is running; infrared images are differences */
+
     struct ff_cam_dev rgb;
     struct ff_cam_dev ir;
     double dark_luma_thresh;
@@ -86,6 +111,14 @@ struct ff_cam_ring {
     double ir_first_ms;
     double rgb_first_ms;
     double first_pair_ms;
+
+    struct ff_cam_event events[FF_TRACE_EVENTS];
+    int n_events;
+
+    int meta_fd;        /* per-frame data of the infrared camera, or -1 */
+    struct ff_v4l2_buf meta_bufs[FF_V4L2_BUFFERS];
+    int meta_nbufs;
+    sem_t flash_set;    /* the flash must be set before either camera streams */
 
     /* Capture thread state */
     pthread_t cap_thread;
@@ -114,7 +147,17 @@ int ff_cam_ring_start(struct ff_cam_ring *r, const char *rgb_path, const char *i
  * Returns 1 on frame, 0 on timeout, -1 on stop/error. */
 int ff_cam_ring_pop(struct ff_cam_ring *r, struct ff_frame_pair *out, int timeout_ms);
 
+/* Moves out up to `n` stored frames, oldest first: the newest ones that have a colour image
+ * and an infrared image taken before `before`, and nothing in them from before `since`. No
+ * infrared image is missing between them, given that the camera's numbers go up by `step`
+ * from one to the next. Neither this nor ff_cam_ring_pop returns them again. Returns how many. */
+int ff_cam_ring_recent(struct ff_cam_ring *r, struct ff_frame_pair *out, int n,
+                       double since, double before, uint32_t step);
+
 void ff_cam_ring_stop(struct ff_cam_ring *r);
+
+/* The events above in one line, at most `size` bytes. */
+void ff_cam_ring_trace(struct ff_cam_ring *r, char *out, size_t size);
 
 /* Converts YUYV image (w x h) to packed BGR uint8 buffer (w * h * 3). */
 void ff_yuyv_to_bgr(const uint8_t *yuyv, uint32_t w, uint32_t h, uint32_t bytesperline,

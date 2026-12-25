@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "../src/presence_setting.h"
+#include <QHash>
 #include "../src/proto.h"
 
 K_PLUGIN_CLASS_WITH_JSON(FastfaceKcm, "kcm_fastface.json")
@@ -402,6 +403,9 @@ void FastfaceKcm::runPamCtl(const QStringList &args, const QString &okMessage)
         Q_EMIT pamBusyChanged();
         Q_EMIT pamChanged();
         Q_EMIT resultChanged();
+        if (args.first() == QLatin1String("option")) {
+            refreshStatus(); /* fastfaced says what is in force now */
+        }
     });
     proc->start(QStringLiteral("pkexec"), QStringList{ ctl } + args);
 }
@@ -948,6 +952,21 @@ void FastfaceKcm::cancelOperation()
 
 void FastfaceKcm::setOption(quint32 flag, bool enabled)
 {
+    /* Saved for all users by root; fastfaced reads them from there. */
+    static const QHash<quint32, QString> saved = {
+        { FF_FLAG_ALLOW_DARK_IR, QStringLiteral("dark-ir") },
+        { FF_FLAG_LOCK_ON_SPOOF, QStringLiteral("lock-on-spoof") },
+        { FF_FLAG_LOCK_ON_IMPOSTOR, QStringLiteral("lock-on-impostor") },
+        { FF_FLAG_FLASH, QStringLiteral("flash") },
+        { FF_FLAG_START_EARLY, QStringLiteral("start-early") },
+        { FF_FLAG_KEEP_AWAKE, QStringLiteral("keep-awake") },
+    };
+    if (saved.contains(flag)) {
+        runPamCtl({ QStringLiteral("option"), saved.value(flag), enabled ? QStringLiteral("on") : QStringLiteral("off") },
+                  QString());
+        return;
+    }
+
     const uint32_t allowedMask = FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS |
                                  FF_FLAG_LOCK_ON_SPOOF | FF_FLAG_LOCK_ON_IMPOSTOR;
     if ((flag & ~allowedMask) != 0 || flag == 0) {

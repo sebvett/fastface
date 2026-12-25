@@ -145,6 +145,7 @@ make test
 %files kcm
 %{_libdir}/qt6/plugins/plasma/kcms/systemsettings/kcm_fastface.so
 %{_datadir}/applications/kcm_fastface.desktop
+%{_datadir}/icons/hicolor/scalable/apps/fastface.svg
 
 %changelog
 * Thu Dec 24 2026 Sebastian Vetterlein <dev@sebvett.uk> - 0.2.0-1

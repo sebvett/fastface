@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<!-- The face from hud/StepIcon.qml, on a tile: a transparent one vanishes in the selected menu row. -->
+<defs><linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="30" x2="0" y2="2"><stop offset="0" stop-color="#1d5a9f"/><stop offset="1" stop-color="#1b87cf"/></linearGradient></defs>
+<rect x="2" y="2" width="28" height="28" rx="2" fill="url(#bg)"/>
+<g transform="translate(4 3.5)" fill="#fcfcfc">
+<path d="M12 3C16.600 3 19.400 6 19.400 10.400C19.400 16.400 16 21 12 21C8 21 4.6 16.4 4.6 10.4C4.6 6 7.4 3 12 3z" fill="none" stroke="#fcfcfc" stroke-width="1.700" stroke-linejoin="round"/>
+<path d="M12 21C8 21 4.6 16.4 4.6 10.4C4.6 6 7.4 3 12 3zM6.8 10.7a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z" fill-rule="evenodd"/>
+<path d="M13.8 10.7a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z"/>
+</g>
+<path d="M2 27v1a2 2 0 0 0 2 2h24a2 2 0 0 0 2-2v-1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z" fill="#000" opacity=".2"/>
+</svg>

@@ -654,7 +654,7 @@ void ff_liveness_update(struct ff_liveness_ctx *ctx,
     int ready = 0;
     if (!hard_fail) {
         if (rgb_valid) {
-            if ((ctx->count >= 3 && ctx->live_ema >= 0.72f) ||
+            if ((ctx->count >= 3 && ctx->live_ema >= FF_LIVE_PASS) ||
                 (ctx->blink_seen && ctx->count >= 2 && ctx->live_ema >= 0.60f)) {
                 ready = 1;
             }

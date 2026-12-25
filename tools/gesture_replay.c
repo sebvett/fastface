@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
         if (!fgets(line, sizeof(line), m)) { fclose(f); fclose(m); continue; } /* header */
         int n = 0, nr = 0;
         double conf[3] = { -1, -1, -1 };
-        struct ff_gesture_hold hs[3];
+        struct ff_gesture_hold hs[3] = {0};
         for (int h = 0; h < 3; h++) ff_gesture_hold_reset(&hs[h]);
         while (fread(raw, 1, (size_t)W * H, f) == (size_t)W * H && fgets(line, sizeof(line), m)) {
             const char *tp = strstr(line, "\"t\":");

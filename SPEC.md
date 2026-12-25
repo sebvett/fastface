@@ -89,7 +89,7 @@ Low-latency, continuous-video, dual-camera (IR + RGB) face authentication for Li
   - `src/face_pipe.{h,c}` — ORT C API loader, YuNet 3-stride bbox+5-pt decoder/NMS, Umeyama `112x112` aligner, pluggable recognizer, `0600` binary template store.
   - `src/liveness.{h,c}` — `0.02–0.03 ms/frame` cross-spectral RGB+IR + temporal micro-motion + blink-bonus liveness engine.
   - `src/ff_cli.c` — `fastface` CLI (`discover`, `status`, `enroll`, `verify`, `record`).
-  - `src/proto.h`, `src/fastfaced.c` — `SO_PEERCRED` Unix socket daemon (warm ORT sessions, 0 W idle cameras, hotplug rediscovery, cooldown).
+  - `src/proto.h`, `src/fastfaced.c` — `SO_PEERCRED` Unix socket daemon (warm ORT sessions, 0 W idle cameras, hotplug rediscovery, lockout).
   - `src/pam_fastface.c`, `third_party/pam_abi.h` — `pam_fastface.so` with automatic SSH/remote bypass, parallel `fprintd-verify` racing, and Phase 5 KWallet `PAM_AUTHTOK` hook.
   - `src/ort_bench.c` — ONNX Runtime C API model latency sweep (`--model`, `--live`).
   - `kcm/` — native KDE Plasma 6 System Settings KCM (`KQuickConfigModule` + Kirigami `FormCard`).
@@ -118,7 +118,7 @@ Low-latency, continuous-video, dual-camera (IR + RGB) face authentication for Li
    - Train/evaluate a compact temporal liveness + cross-spectral consistency model (export to ONNX, target `< 10 ms/step` on CPU).
    - Implement early-exit rolling scorer + CLI `enroll` / `verify` commands.
 4. **Phase 4 — Daemon & PAM Integration**
-   - `fastfaced` Unix socket daemon with `SO_PEERCRED` checks, cooldown/rate-limiting, debug timing logs.
+   - `fastfaced` Unix socket daemon with `SO_PEERCRED` checks, lockout after rejected faces, debug timing logs.
    - `pam_fastface.so` for `sudo` first (lowest risk), then `polkit-1`, then KDE lock screen (`kde`) and `plasmalogin`.
 5. **Phase 5 — Hardening & TPM**
    - Seal template encryption key and optional keyring secret with TPM 2.0 (`systemd-creds` / `tpm2-tss`).

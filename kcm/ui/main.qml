@@ -72,6 +72,8 @@ Kirigami.ScrollablePage {
 
     readonly property bool idle: !kcm.calibrating && !kcm.pamBusy && !kcm.setupChoice
 
+    property bool advancedOpen: false
+
     /* Picked in the last step of a first face setup, not saved yet. */
     property string setupFactors: kcm.factors
 
@@ -111,6 +113,14 @@ Kirigami.ScrollablePage {
                 switchRow.switched();
             }
         }
+    }
+
+    component AdvancedRow: SwitchRow {
+        required property int flag
+        visible: root.advancedOpen
+        on: (kcm.activeFlags & flag) !== 0
+        enabled: kcm.connected && !kcm.busy && root.idle
+        onSwitched: kcm.setOption(flag, !on)
     }
 
     component SecondsRow: FormCard.AbstractFormDelegate {
@@ -656,7 +666,7 @@ Kirigami.ScrollablePage {
                 text: i18n("Dark IR fallback")
                 description: i18n("Uses only the IR camera when it is too dark for color")
                 on: kcm.allowDarkIr
-                enabled: kcm.connected && !kcm.busy
+                enabled: kcm.connected && !kcm.busy && root.idle
                 onSwitched: kcm.setOption(kcm.flagAllowDarkIr, !on)
             }
 
@@ -680,7 +690,7 @@ Kirigami.ScrollablePage {
                 text: i18n("Lock on spoof")
                 description: i18n("Locks the screen on a suspected fake (untested on real ones)")
                 on: kcm.lockOnSpoof
-                enabled: kcm.connected && !kcm.busy
+                enabled: kcm.connected && !kcm.busy && root.idle
                 onSwitched: kcm.setOption(kcm.flagLockOnSpoof, !on)
             }
 
@@ -692,7 +702,7 @@ Kirigami.ScrollablePage {
                 text: i18n("Lock on unknown face")
                 description: i18n("Locks the screen after repeated mismatches (experimental)")
                 on: kcm.lockOnImpostor
-                enabled: kcm.connected && !kcm.busy
+                enabled: kcm.connected && !kcm.busy && root.idle
                 onSwitched: kcm.setOption(kcm.flagLockOnImpostor, !on)
             }
         }
@@ -728,6 +738,55 @@ Kirigami.ScrollablePage {
                 index: 1
                 text: i18n("Recheck delay when nobody is seen")
                 description: i18n("Locks after 3 missed checks, or immediately if someone else is seen")
+            }
+        }
+
+        /* For cameras that do not get on with them. */
+        FormCard.FormCard {
+            Layout.topMargin: Kirigami.Units.largeSpacing * 2
+
+            FormCard.FormTextDelegate {
+                id: advancedRow
+                text: i18n("Advanced camera options")
+                description: i18n("IR flash, early start and USB sleep. Change these if your camera has problems.")
+                onClicked: root.advancedOpen = !root.advancedOpen
+                Accessible.role: Accessible.Button
+                Accessible.description: root.advancedOpen ? i18n("Expanded") : i18n("Collapsed")
+                trailing: Kirigami.Icon {
+                    source: root.advancedOpen ? "arrow-up" : "arrow-down"
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                }
+            }
+
+            FormCard.FormDelegateSeparator { above: advancedRow; below: flashSwitch; visible: root.advancedOpen }
+
+            AdvancedRow {
+                id: flashSwitch
+                flag: kcm.flagFlash
+                iconSource: Qt.resolvedUrl("icons/flash.svg")
+                text: i18n("IR flash")
+                description: i18n("Lights every other IR picture to tell a real face from a screen. Unlocks faster when off, but without this check.")
+            }
+
+            FormCard.FormDelegateSeparator { above: flashSwitch; below: earlySwitch; visible: root.advancedOpen }
+
+            AdvancedRow {
+                id: earlySwitch
+                flag: kcm.flagStartEarly
+                iconSource: "chronometer"
+                text: i18n("Start camera early")
+                description: i18n("While locked, starts it when the screen wakes, the lid opens or the mouse moves, before the lock screen asks.")
+            }
+
+            FormCard.FormDelegateSeparator { above: earlySwitch; below: awakeSwitch; visible: root.advancedOpen }
+
+            AdvancedRow {
+                id: awakeSwitch
+                flag: kcm.flagKeepAwake
+                iconSource: "battery-full-charging"
+                text: i18n("Keep camera awake on mains power")
+                description: i18n("Stops the USB camera from sleeping when on mains power, so it starts about 0.1 s faster. No pictures are taken.")
             }
         }
 

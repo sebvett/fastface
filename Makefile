@@ -44,7 +44,7 @@ $(BUILD)/test_regression: tests/test_regression.c tests/synth_frames.h $(CORE_SR
 	$(CC) $(CFLAGS) -o $@ tests/test_regression.c $(CORE_SRC) $(ORT_LD)
 
 # Drives the daemon's real verify code; cameras and models are replaced at link time.
-VERIFY_WRAP := ff_cam_ring_start ff_cam_ring_stop ff_cam_ring_pop ff_detect_grey ff_detect_yuyv \
+VERIFY_WRAP := ff_cam_ring_start ff_cam_ring_stop ff_cam_ring_pop ff_cam_ring_recent ff_detect_grey ff_detect_yuyv \
 	ff_rec_embed_112 ff_detect_palm_grey ff_detect_palm_yuyv ff_face_pipe_has_palm ff_face_pipe_emb_dim ff_face_pipe_rec_name ff_v4l2_discover
 
 $(BUILD)/test_verify: tests/test_verify.c tests/synth_frames.h src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
@@ -89,3 +89,15 @@ $(BUILD)/gesture_replay: tools/gesture_replay.c $(CORE_SRC) $(CORE_HDR) | $(BUIL
 
 $(BUILD)/verify_profile: tools/verify_profile.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/verify_profile.c $(CORE_SRC) $(ORT_LD)
+
+$(BUILD)/bracket_demo: tools/bracket_demo.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/bracket_demo.c $(CORE_SRC) $(ORT_LD)
+
+$(BUILD)/flash_check: tools/flash_check.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/flash_check.c $(filter-out src/cam_ring.c,$(CORE_SRC)) $(ORT_LD)
+
+$(BUILD)/early_replay: tools/early_replay.c src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/early_replay.c $(filter-out src/cam_ring.c,$(CORE_SRC)) $(ORT_LD)
+
+$(BUILD)/start_trace: tools/start_trace.c src/cam_ring.c src/cam_ring.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/start_trace.c src/cam_ring.c -lm -pthread

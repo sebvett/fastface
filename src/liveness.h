@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define FF_LIVE_WINDOW 16
+#define FF_LIVE_PASS   0.72f       /* score needed when both cameras see the face */
 #define FF_CAL_MAGIC   0x4643414Cu /* "FCAL" */
 #define FF_CAL_VERSION 1u
 #define FF_DEFAULT_CAL_PATH "/var/lib/fastface/calibration.bin"

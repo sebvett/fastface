@@ -4,7 +4,7 @@
         "FormFactors": [
             "desktop"
         ],
-        "Icon": "preferences-desktop-user-password",
+        "Icon": "fastface",
         "Name": "Face Authentication"
     },
     "X-KDE-Keywords": "face,biometric,ir,camera,authentication,fastface,login,unlock,liveness",

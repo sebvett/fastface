@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
 
     struct ff_face_det ir_d[FF_MAX_DETS], rgb_d[FF_MAX_DETS];
     struct ff_palm_det ip[FF_MAX_PALMS], rp[FF_MAX_PALMS];
-    struct ff_gesture_hold hold;
+    struct ff_gesture_hold hold = {0};
     ff_gesture_hold_reset(&hold);
     double t0 = ff_now_ms();
     int frames = 0, ir_raised = 0, rgb_raised = 0, rgb_frames = 0, confirmed_at = -1;
