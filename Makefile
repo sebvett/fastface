@@ -10,7 +10,7 @@ BUILD   := build
 CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
 CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h src/presence.h
 
-.PHONY: all clean run bench test fuzz install install-hud
+.PHONY: all clean run bench test fuzz
 
 all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so $(BUILD)/fastface-enroll-helper
 
@@ -87,6 +87,7 @@ DESTDIR ?=
 PAMDIR  ?= /usr/lib64/security
 MANDIR  := $(DESTDIR)/usr/share/man
 
+.PHONY: install install-hud
 install: all
 	install -D -m 0755 -t $(DESTDIR)/usr/bin $(BUILD)/fastface $(BUILD)/fastfaced deploy/fastface-fetch-models
 	install -D -m 0755 -t $(DESTDIR)/usr/libexec $(BUILD)/fastface-enroll-helper deploy/fastface-pam-ctl
