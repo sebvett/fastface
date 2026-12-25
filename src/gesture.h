@@ -23,6 +23,14 @@
  * widths of the face, and none held a raise-like pose for more than 480 ms. */
 int ff_hand_raised_beside_face(const struct ff_face_det *face, const struct ff_palm_det *palm);
 
+/* 1 if there may still be a hand up beside the head: any palm there, whatever its angle and
+ * size, and also one the detector is not sure of (look for them with FF_GESTURE_NEAR_SCORE).
+ * Made to miss a raised hand rarely, not to recognise one. On the recorded raises it saw the
+ * hand in 88-100% of the infrared images, against 50-100% for the rule above, with at most
+ * 1.0 s between two sightings at 4 images a second; with the hands down it saw none. */
+int ff_hand_near_head(const struct ff_face_det *face, const struct ff_palm_det *palm);
+#define FF_GESTURE_NEAR_SCORE  0.35f
+
 struct ff_gesture_hold {
     double start_ms;
     double last_ms;

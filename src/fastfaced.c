@@ -66,6 +66,11 @@
 #define FF_WARM_AFTER_VERIFY_MS 3000.0  /* a request this soon after a verify was meant for that one */
 #define FF_WARM_FIRST_MS        400.0   /* no new picture by then: open the cameras afresh */
 #define FF_WARM_STARTUP_MS      1000.0  /* ... or by this long after they were opened */
+/* One raised hand approves one request. For this long after an approval the hand has to be
+ * seen lowered first: this long without a break, while the face is still recognised. */
+#define FF_HAND_AGAIN_MS        10000.0
+#define FF_HAND_LOWERED_MS      1000.0
+#define FF_HAND_LOWERED_FRAMES  6
 #define FF_EARLY_PICTURES       2       /* pictures from before the request that a face check may use */
 #define FF_EARLY_AGE_MS         500.0   /* ... none older than this when it came */
 #define FF_WARM_SLEPT_MS        100.0   /* suspended this long: the stream cannot be trusted */
@@ -154,6 +159,7 @@ struct ff_daemon {
     struct ff_warm           warm;
     double                   warm_paid_ms;   /* starts so far are used up by then; counts time asleep */
     double                   verify_end_ms;  /* last verify; 0 = none yet */
+    double                   hand_used_ms;   /* when a raised hand last approved something; 0 = never */
 };
 
 static void on_signal(int sig) {
@@ -1115,6 +1121,22 @@ static void handle_warm(struct ff_daemon *d, int client_fd, const struct ff_requ
     copy_str(resp->message, sizeof(resp->message), "cameras starting");
 }
 
+/* May a hand still be up beside the head, in either image? */
+static int hand_still_up(struct ff_face_pipe *pipe, const struct ff_frame_pair *fp,
+                         const struct ff_face_det *rgb_face, const struct ff_face_det *ir_face) {
+    struct ff_palm_det palms[FF_MAX_PALMS];
+    int n = ff_detect_palm_grey(pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
+                                FF_GESTURE_NEAR_SCORE, palms, FF_MAX_PALMS);
+    if (n < 0) return 1;
+    for (int k = 0; k < n; k++) if (ff_hand_near_head(ir_face, &palms[k])) return 1;
+    if (!rgb_face) return 0;
+    n = ff_detect_palm_yuyv(pipe, fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
+                            FF_GESTURE_NEAR_SCORE, palms, FF_MAX_PALMS);
+    if (n < 0) return 1;
+    for (int k = 0; k < n; k++) if (ff_hand_near_head(rgb_face, &palms[k])) return 1;
+    return 0;
+}
+
 static void handle_verify(struct ff_daemon *d, int client_fd,
                           const struct ff_request *req, struct ff_response *resp) {
     double t_start = ff_now_ms();
@@ -1300,6 +1322,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     struct ff_gesture_hold hold = {0};
     ff_gesture_hold_reset(&hold);
     if (ring->flash_on) hold.gap_ms = FF_GESTURE_GAP_FLASH_MS;
+    /* Still up from the last approval? Then it must not approve a second request, which may
+     * have been waiting behind the first. */
+    int lower_first = want_gesture && d->hand_used_ms > 0.0 && t_start - d->hand_used_ms < FF_HAND_AGAIN_MS;
+    int lowered = 0;              /* pictures in a row without a raised hand */
+    double lowered_ms = 0.0;      /* time stamp of the first of them */
     /* Per-verify gesture timing, logged once at the end: when the face was accepted,
      * when a raised hand was first counted, how often the hold restarted, and why
      * frames did not count. */
@@ -1363,6 +1390,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         int found = look_infrared(d, fp, &vp, repeat, lk);
         if (lk->n_ir <= 0 && want_gesture) {
             int prev = hold.frames;
+            lowered = 0;
             (void)ff_gesture_hold_update(&hold, fp->ir_ktime_ms, 0);
             gd.frames++;
             gd.no_face++;
@@ -1460,7 +1488,15 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             int raised = 0;
             gd.frames++;
             if (sim < thresh) gd.sim_low++;
-            if (sim >= thresh && !hand_held) {
+            if (lower_first) {
+                if (sim < thresh || hand_still_up(d->pipe, fp, rgb_face, ir_face)) {
+                    lowered = 0;
+                } else if (lowered++ == 0) {
+                    lowered_ms = fp->ir_ktime_ms;
+                } else if (lowered >= FF_HAND_LOWERED_FRAMES && fp->ir_ktime_ms - lowered_ms >= FF_HAND_LOWERED_MS) {
+                    lower_first = 0;
+                }
+            } else if (sim >= thresh && !hand_held) {
                 int on_rgb = rgb_face != NULL;
                 if (on_rgb) gd.src_rgb++; else gd.src_ir++;
                 int n_palm = on_rgb
@@ -1513,6 +1549,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
             resp->status = FF_RESP_OK;
             copy_str(resp->message, sizeof(resp->message), "verified (raised hand)");
             matched = 1;
+            d->hand_used_ms = ff_now_ms();
             break;
         }
 

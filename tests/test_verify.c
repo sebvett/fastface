@@ -320,6 +320,7 @@ static struct ff_response verify(uint32_t flags) {
 /* max_frame: latest frame at which acceptance is still quick enough (0 = don't care). */
 static void expect(const char *name, uint32_t flags, int status, int max_frame) {
     clear_lockout(&g_d, "alice");
+    g_d.hand_used_ms = 0.0;
     struct ff_response r = verify(flags);
     int ok = r.status == status && (max_frame == 0 || g_pos <= max_frame);
     printf("[%s] %-44s status=%u want=%d frame=%d sim=%.2f (%s)\n", ok ? "PASS" : "FAIL", name,
@@ -1211,6 +1212,27 @@ int main(void) {
     expect("hand_does_not_survive_a_stranger", both, FF_RESP_TIMEOUT, 0);
     script(); FRAMES(40, .sim = .05f, .hand = 1);
     expect("strangers_hand", FF_FLAG_GESTURE_CONFIRM, FF_RESP_NO_MATCH, 0);
+
+    printf("=== One raised hand, one approval ===\n");
+    script(); FRAMES(30, .sim = .87f, .hand = 1);
+    expect("first_request", FF_FLAG_GESTURE_CONFIRM, FF_RESP_OK, 27);
+    check("a_second_one_right_after_is_not_approved", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_TIMEOUT);
+    check("nor_a_third", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_TIMEOUT);
+    script(); FRAMES(10, .sim = .87f, .hand = 1); FRAMES(20, .sim = .87f); FRAMES(30, .sim = .87f, .hand = 1);
+    check("missed_for_a_moment_is_not_lowered", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_TIMEOUT);
+    script(); FRAMES(10, .sim = .87f, .hand = 1); FRAMES(20, .sim = .87f); FRAMES(1, .sim = .87f, .hand = 1);
+    FRAMES(20, .sim = .87f); FRAMES(30, .sim = .87f, .hand = 1);
+    check("two_short_moments_do_not_add_up", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_TIMEOUT);
+    script(); FRAMES(10, .sim = .87f, .hand = 1); FRAMES(45, .sim = ABSENT); FRAMES(30, .sim = .87f, .hand = 1);
+    check("out_of_view_is_not_lowered", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_TIMEOUT);
+    script(); FRAMES(20, .sim = .87f, .hand = 1);
+    check("the_face_alone_is_not_affected", verify(0).status == FF_RESP_OK);
+    script(); FRAMES(10, .sim = .87f, .hand = 1); FRAMES(35, .sim = .87f); FRAMES(30, .sim = .87f, .hand = 1);
+    check("lowered_and_raised_again", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK);
+    g_d.hand_used_ms = ff_now_ms() - FF_HAND_AGAIN_MS;
+    script(); FRAMES(30, .sim = .87f, .hand = 1);
+    check("a_hand_already_up_later_on_is_fine", verify(FF_FLAG_GESTURE_CONFIRM).status == FF_RESP_OK);
+    g_d.hand_used_ms = 0.0;
 
     struct ff_liveness_ctx dirty;
     memset(&dirty, 0xAB, sizeof(dirty));
