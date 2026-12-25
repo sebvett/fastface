@@ -1021,6 +1021,19 @@ static void handle_delete(const struct ff_daemon *d, const struct ff_request *re
     }
 }
 
+/* The palm that comes closest to a raised hand, and what is wrong with it. */
+static enum ff_hand_reason best_hand(const struct ff_face_det *face, const struct ff_palm_det *palms, int n,
+                                     int holding, struct ff_hand_place *at) {
+    enum ff_hand_reason best = FF_HAND_NONE;
+    for (int k = 0; k < n; k++) {
+        struct ff_hand_place p;
+        enum ff_hand_reason why = ff_hand_check(face, &palms[k], holding, &p);
+        if (why == FF_HAND_RAISED) { *at = p; return why; }
+        if (best == FF_HAND_NONE || p.score > at->score) { best = why; *at = p; }
+    }
+    return best;
+}
+
 /* Start the cameras this user's face was set up with, ahead of a verify. They run until the
  * client disconnects at the latest. */
 static void handle_warm(struct ff_daemon *d, int client_fd, const struct ff_request *req, struct ff_response *resp) {
@@ -1307,7 +1320,9 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         double face_ok_ms, first_raised_ms, last_hold_start_ms;
         unsigned frames, no_face, sim_low, src_rgb, src_ir, no_palm, rule_no, raised, restarts;
         unsigned ir_fallback, ir_fallback_hit;
-    } gd = { -1.0, -1.0, -1.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        unsigned why[FF_HAND_REASONS]; /* images by what ff_hand_check() said */
+        struct ff_hand_place off;      /* where the last rejected palm was */
+    } gd = { .face_ok_ms = -1.0, .first_raised_ms = -1.0, .last_hold_start_ms = -1.0 };
 
     if (early_ok) {
         matched = saw_face = 1;
@@ -1465,28 +1480,29 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                 if (on_rgb) gd.src_rgb++; else gd.src_ir++;
                 int n_palm = on_rgb
                     ? ff_detect_palm_yuyv(d->pipe, fp->rgb, fp->rgb_w, fp->rgb_h, fp->rgb_bytesperline,
-                                          FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS)
+                                          FF_GESTURE_KEEP_SCORE, palms, FF_MAX_PALMS)
                     : ff_detect_palm_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
-                                          FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS);
+                                          FF_GESTURE_KEEP_SCORE, palms, FF_MAX_PALMS);
                 const struct ff_face_det *ref = on_rgb ? rgb_face : ir_face;
-                for (int k = 0; k < n_palm && !raised; k++) {
-                    raised = ff_hand_raised_beside_face(ref, &palms[k]);
-                }
-                /* The RGB palm detector misses a raised hand in some frames (live: 25 of 45,
-                 * mostly right after the cameras start), restarting the hold. When RGB found
-                 * no palm at all, check the same frame on IR. A palm RGB saw and the rule
-                 * rejected is never overridden. On recorded sessions this keeps 6/6 raises
-                 * and 0/10 near-misses; no near-miss streak got longer (max 239 ms). */
-                if (on_rgb && n_palm <= 0) {
+                int holding = ff_gesture_holding(&hold, fp->ir_ktime_ms);
+                struct ff_hand_place at = {0};
+                enum ff_hand_reason why = best_hand(ref, palms, n_palm, holding, &at);
+                /* The colour detector can miss a raised hand, mostly right after the cameras
+                 * start. When it found no palm, or none it was sure of, check the same frame
+                 * on infrared. A palm it was sure of and the rule rejected is never overridden. */
+                if (on_rgb && (why == FF_HAND_NONE || why == FF_HAND_UNSURE)) {
                     gd.ir_fallback++;
+                    struct ff_hand_place ir_at = {0};
                     n_palm = ff_detect_palm_grey(d->pipe, fp->ir, fp->ir_w, fp->ir_h, fp->ir_bytesperline,
-                                                 FF_GESTURE_PALM_SCORE, palms, FF_MAX_PALMS);
-                    for (int k = 0; k < n_palm && !raised; k++) {
-                        raised = ff_hand_raised_beside_face(ir_face, &palms[k]);
-                    }
-                    if (raised) gd.ir_fallback_hit++;
+                                                 FF_GESTURE_KEEP_SCORE, palms, FF_MAX_PALMS);
+                    enum ff_hand_reason ir_why = best_hand(ir_face, palms, n_palm, holding, &ir_at);
+                    if (ir_why == FF_HAND_RAISED) gd.ir_fallback_hit++;
+                    if (ir_why == FF_HAND_RAISED || why == FF_HAND_NONE) { why = ir_why; at = ir_at; }
                 }
-                if (n_palm <= 0) gd.no_palm++;
+                raised = why == FF_HAND_RAISED;
+                gd.why[why]++;
+                if (!raised && why != FF_HAND_NONE) gd.off = at;
+                if (why == FF_HAND_NONE) gd.no_palm++;
                 else if (!raised) gd.rule_no++;
             }
             if (raised) {
@@ -1615,10 +1631,13 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     if (want_gesture) {
         log_msg("verify gesture user=%s face_ok=%+.0fms first_hand=%+.0fms hold_start=%+.0fms done=%ums "
                 "restarts=%u | frames=%u raised=%u no_face=%u sim_low=%u no_palm=%u rule_no=%u src_rgb=%u src_ir=%u "
-                "ir_fallback=%u/%u",
+                "ir_fallback=%u/%u | unsure=%u size=%u side=%u height=%u tilt=%u "
+                "last_off: score=%.2f size=%.2f side=%.2f height=%.2f tilt=%.2f",
                 req->user[0] ? req->user : "-", gd.face_ok_ms, gd.first_raised_ms, gd.last_hold_start_ms,
                 resp->latency_ms, gd.restarts, gd.frames, gd.raised, gd.no_face, gd.sim_low, gd.no_palm,
-                gd.rule_no, gd.src_rgb, gd.src_ir, gd.ir_fallback_hit, gd.ir_fallback);
+                gd.rule_no, gd.src_rgb, gd.src_ir, gd.ir_fallback_hit, gd.ir_fallback,
+                gd.why[FF_HAND_UNSURE], gd.why[FF_HAND_SIZE], gd.why[FF_HAND_SIDE], gd.why[FF_HAND_HEIGHT],
+                gd.why[FF_HAND_TILT], gd.off.score, gd.off.size, gd.off.side, gd.off.height, gd.off.tilt);
     }
     if (live.n > 0 && !dry_run) {
         double n = live.n, lit = live.lit ? live.lit : 1;
