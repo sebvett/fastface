@@ -1321,7 +1321,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         unsigned frames, no_face, sim_low, src_rgb, src_ir, no_palm, rule_no, raised, restarts;
         unsigned ir_fallback, ir_fallback_hit;
         unsigned why[FF_HAND_REASONS]; /* images by what ff_hand_check() said */
-        struct ff_hand_place off;      /* where the last rejected palm was */
+        struct ff_hand_place off, on;  /* where the last rejected and the last accepted palm were */
     } gd = { .face_ok_ms = -1.0, .first_raised_ms = -1.0, .last_hold_start_ms = -1.0 };
 
     if (early_ok) {
@@ -1501,7 +1501,8 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
                 }
                 raised = why == FF_HAND_RAISED;
                 gd.why[why]++;
-                if (!raised && why != FF_HAND_NONE) gd.off = at;
+                if (raised) gd.on = at;
+                else if (why != FF_HAND_NONE) gd.off = at;
                 if (why == FF_HAND_NONE) gd.no_palm++;
                 else if (!raised) gd.rule_no++;
             }
@@ -1632,12 +1633,14 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         log_msg("verify gesture user=%s face_ok=%+.0fms first_hand=%+.0fms hold_start=%+.0fms done=%ums "
                 "restarts=%u | frames=%u raised=%u no_face=%u sim_low=%u no_palm=%u rule_no=%u src_rgb=%u src_ir=%u "
                 "ir_fallback=%u/%u | unsure=%u size=%u side=%u height=%u tilt=%u "
-                "last_off: score=%.2f size=%.2f side=%.2f height=%.2f tilt=%.2f",
+                "last_off: score=%.2f size=%.2f side=%.2f height=%.2f tilt=%.2f "
+                "last_on: score=%.2f size=%.2f side=%.2f height=%.2f tilt=%.2f",
                 req->user[0] ? req->user : "-", gd.face_ok_ms, gd.first_raised_ms, gd.last_hold_start_ms,
                 resp->latency_ms, gd.restarts, gd.frames, gd.raised, gd.no_face, gd.sim_low, gd.no_palm,
                 gd.rule_no, gd.src_rgb, gd.src_ir, gd.ir_fallback_hit, gd.ir_fallback,
                 gd.why[FF_HAND_UNSURE], gd.why[FF_HAND_SIZE], gd.why[FF_HAND_SIDE], gd.why[FF_HAND_HEIGHT],
-                gd.why[FF_HAND_TILT], gd.off.score, gd.off.size, gd.off.side, gd.off.height, gd.off.tilt);
+                gd.why[FF_HAND_TILT], gd.off.score, gd.off.size, gd.off.side, gd.off.height, gd.off.tilt,
+                gd.on.score, gd.on.size, gd.on.side, gd.on.height, gd.on.tilt);
     }
     if (live.n > 0 && !dry_run) {
         double n = live.n, lit = live.lit ? live.lit : 1;

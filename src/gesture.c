@@ -9,10 +9,11 @@ struct limits { float score, size_min, size_max, side_min, side_max, top, bottom
 /* To start: palm breadth is ~0.6 of face width in adults (recorded raises: 1st-99th
  * percentile 0.49-0.78); a hand pushed towards the lens (pointing reached 1.3) or held well
  * behind the head falls outside. Hands touching the head, ear, glasses or a phone mostly stay
- * within ~0.9 face widths of the face centre. */
-static const struct limits START = { FF_GESTURE_PALM_SCORE, 0.38f, 1.0f, 1.2f, 3.0f, -0.8f, 2.0f, 1.0f };
+ * within ~0.9 face widths of the face centre. Held raises are at 0.2-1.4 face heights;
+ * folds in a sleeve were taken for a palm at 2.1-2.2. */
+static const struct limits START = { FF_GESTURE_PALM_SCORE, 0.38f, 1.0f, 1.2f, 3.0f, -0.8f, 1.6f, 1.0f };
 /* To go on: nobody holds a hand quite still, and real raises sit close to the limits above. */
-static const struct limits KEEP  = { FF_GESTURE_KEEP_SCORE, 0.35f, 1.1f, 1.05f, 3.2f, -1.0f, 2.1f, 1.2f };
+static const struct limits KEEP  = { FF_GESTURE_KEEP_SCORE, 0.35f, 1.1f, 1.05f, 3.2f, -1.0f, 1.8f, 1.2f };
 
 enum ff_hand_reason ff_hand_check(const struct ff_face_det *face, const struct ff_palm_det *palm,
                                   int holding, struct ff_hand_place *at) {

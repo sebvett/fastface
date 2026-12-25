@@ -757,6 +757,7 @@ static void test_gesture_rules(void) {
         { "nearer_face",  make_palm(430.0f, 140.0f, 60.0f, 0.0f, -45.0f, 0.90f), FF_HAND_SIDE,   FF_HAND_RAISED },
         { "tilted_48deg", make_palm(480.0f, 140.0f, 60.0f, 40.0f, -36.0f, 0.90f), FF_HAND_TILT,  FF_HAND_RAISED },
         { "at_the_ear",   make_palm(412.0f, 200.0f, 60.0f, 0.0f, -45.0f, 0.90f), FF_HAND_SIDE,   FF_HAND_SIDE },
+        { "at_keyboard",  make_palm(480.0f, 340.0f, 60.0f, 0.0f, -45.0f, 0.90f), FF_HAND_HEIGHT, FF_HAND_HEIGHT },
         { "lying_flat",   make_palm(480.0f, 140.0f, 60.0f, 45.0f, -10.0f, 0.90f), FF_HAND_TILT,  FF_HAND_TILT },
     };
     for (size_t i = 0; i < sizeof(drift) / sizeof(drift[0]); i++) {
