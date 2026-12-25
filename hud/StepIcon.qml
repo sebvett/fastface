@@ -27,28 +27,18 @@ Canvas {
         ctx.lineJoin = "round"
 
         if (kind === "face") {
-            /* A head lit from one side. The same drawing is in kcm/fastface.svg. */
-            const u = w / 24, eye = 1.7 * u
-            const left = () => {   /* from the chin up to the crown */
-                ctx.bezierCurveTo(8 * u, 21 * u, 4.6 * u, 16.4 * u, 4.6 * u, 10.4 * u)
-                ctx.bezierCurveTo(4.6 * u, 6 * u, 7.4 * u, 3 * u, 12 * u, 3 * u)
-            }
+            const m = w * 0.12, l = w * 0.22
             ctx.beginPath()
-            ctx.moveTo(12 * u, 3 * u)
-            ctx.bezierCurveTo(16.6 * u, 3 * u, 19.4 * u, 6 * u, 19.4 * u, 10.4 * u)
-            ctx.bezierCurveTo(19.4 * u, 16.4 * u, 16 * u, 21 * u, 12 * u, 21 * u)
-            left()
-            ctx.closePath()
+            ctx.moveTo(m, m + l); ctx.lineTo(m, m); ctx.lineTo(m + l, m)
+            ctx.moveTo(w - m - l, m); ctx.lineTo(w - m, m); ctx.lineTo(w - m, m + l)
+            ctx.moveTo(m, h - m - l); ctx.lineTo(m, h - m); ctx.lineTo(m + l, h - m)
+            ctx.moveTo(w - m - l, h - m); ctx.lineTo(w - m, h - m); ctx.lineTo(w - m, h - m - l)
             ctx.stroke()
-            ctx.fillRule = Qt.OddEvenFill
+            ctx.beginPath(); ctx.arc(w * 0.37, h * 0.42, w * 0.05, 0, Math.PI * 2); ctx.fill()
+            ctx.beginPath(); ctx.arc(w * 0.63, h * 0.42, w * 0.05, 0, Math.PI * 2); ctx.fill()
             ctx.beginPath()
-            ctx.moveTo(12 * u, 21 * u)
-            left()
-            ctx.closePath()
-            ctx.moveTo(8.5 * u + eye, 10.7 * u)
-            ctx.arc(8.5 * u, 10.7 * u, eye, 0, Math.PI * 2)
-            ctx.fill()
-            ctx.beginPath(); ctx.arc(15.5 * u, 10.7 * u, eye, 0, Math.PI * 2); ctx.fill()
+            ctx.arc(w * 0.5, h * 0.52, w * 0.17, Math.PI * 0.22, Math.PI * 0.78)
+            ctx.stroke()
         } else if (kind === "finger") {
             const cx = w / 2, cy = h * 0.56
             const radii = [w * 0.12, w * 0.24, w * 0.36]
