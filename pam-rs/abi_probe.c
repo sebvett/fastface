@@ -55,6 +55,8 @@ extern pid_t waitpid(pid_t, int *, int);
 extern long syscall(long, ...);
 extern void syslog(int, const char *, ...);
 extern void explicit_bzero(void *, size_t);
+extern char *strdup(const char *);
+extern void free(void *);
 extern int __xpg_strerror_r(int, char *, size_t);
 extern int pam_get_user(pam_handle_t *, const char **, const char *);
 extern int pam_get_item(const pam_handle_t *, int, const void **);
@@ -98,6 +100,9 @@ int main(void) {
     U32(FF_FLAG_HEAD_TURN);
     U32(FF_RESP_FLAG_LOCK_SESSION);
     U32(FF_RESP_FLAG_HAND_SEEN);
+    U32(FF_RESP_FLAG_HAND_WAIT);
+    U32(FF_RESP_FLAG_HAND_LOWER);
+    U32(FF_RESP_FLAG_HAND_RAISE);
 
     NUM("usize", "REQ_LEN", sizeof(struct ff_request));
     FIELD("REQ", ff_request, magic);

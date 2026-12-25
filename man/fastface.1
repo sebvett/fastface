@@ -125,6 +125,13 @@ option of
 .BR pam_fastface (8).
 The default output is
 .IR /var/lib/fastface/secrets/USER.kwallet.cred .
+.TP
+.BR doctor " [" \-\-capture ]
+Report on the cameras, TPM, SELinux labels, daemon, overlay and PAM files, with
+a next step for anything wrong.
+It changes nothing.
+.B \-\-capture
+also turns the infrared camera on for a moment to see how bright its picture is.
 .SH INSTALLING A SETUP
 After
 .BR "fastface setup" ,
@@ -139,7 +146,9 @@ pkexec /usr/libexec/fastface\-enroll\-helper install\-setup \\
 .SH EXIT STATUS
 0 on success (for
 .BR verify ,
-a match), 1 otherwise.
+a match; for
+.BR doctor ,
+no FAIL), 1 otherwise.
 .SH FILES
 .TP
 .I ~/.local/share/fastface/user.fftpl

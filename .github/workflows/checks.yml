@@ -19,9 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
-        run: dnf install -y gcc make pam-devel libasan libubsan
+        run: dnf install -y gcc make pam-devel turbojpeg libasan libubsan
       - name: Tests
         run: timeout 300 make test
+      - name: Camera tests with memory checks
+        run: timeout 300 make test-asan
       # Fixed seed (printed first), so a failure repeats with `make fuzz`.
       - name: Fuzz the file and request parsers
         run: |

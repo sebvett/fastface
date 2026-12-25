@@ -50,6 +50,8 @@ mod c {
         pub fn syscall(number: c_long, ...) -> c_long;
         pub fn syslog(priority: c_int, format: *const c_char, ...);
         pub fn explicit_bzero(buf: *mut c_void, len: usize);
+        pub fn strdup(text: *const c_char) -> *mut c_char;
+        pub fn free(data: *mut c_void);
         pub fn __xpg_strerror_r(error: c_int, buf: *mut c_char, len: usize) -> c_int;
 
         pub fn pam_get_user(h: *mut RawHandle, user: *mut *const c_char, prompt: *const c_char) -> c_int;
@@ -144,6 +146,33 @@ impl<'a> Pam<'a> {
         // SAFETY: libpam copies the name and never writes to the data; libpam keeps the module
         // loaded until it has called the cleanup.
         unsafe { c::pam_set_data(self.handle, name.as_ptr(), mark.cast_mut().cast(), nothing_to_free) };
+    }
+
+    /// Keeps a copy of `text` on the handle for later calls of this module.
+    pub fn remember(&self, name: &CStr, text: &CStr) {
+        extern "C" fn cleanup(_: *mut RawHandle, data: *mut c_void, _: c_int) {
+            // SAFETY: the copy made below; libpam calls this once for each.
+            unsafe { c::free(data) }
+        }
+        // SAFETY: C strings. The copy belongs to libpam once it has taken it, and to us if not.
+        unsafe {
+            let copy = c::strdup(text.as_ptr());
+            if !copy.is_null() && c::pam_set_data(self.handle, name.as_ptr(), copy.cast(), cleanup) != abi::PAM_SUCCESS {
+                c::free(copy.cast());
+            }
+        }
+    }
+
+    /// The text kept under that name; it stays until the name is used again.
+    pub fn recall(&self, name: &CStr) -> Option<&'a CStr> {
+        let mut data = ptr::null();
+        // SAFETY: a valid handle and out pointer; only `remember` uses these names.
+        unsafe {
+            if c::pam_get_data(self.handle, name.as_ptr(), &mut data) != abi::PAM_SUCCESS || data.is_null() {
+                return None;
+            }
+            Some(CStr::from_ptr(data.cast()))
+        }
     }
 
     pub fn has_mark(&self, name: &CStr) -> bool {

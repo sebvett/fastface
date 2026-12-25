@@ -13,6 +13,7 @@ Build-Depends: debhelper-compat (= 13),
                liblayershellqtinterface-dev (>= 6.6) <!pkg.fastface.core>,
                libonnxruntime-dev,
                libpam0g-dev,
+               libturbojpeg0 <!nocheck>,
                libwayland-bin <!pkg.fastface.core>,
                libwayland-dev <!pkg.fastface.core>,
                pkgconf <!pkg.fastface.core>,
@@ -33,6 +34,7 @@ Depends: ${shlibs:Depends},
          polkitd,
          systemd,
          unzip
+Recommends: libturbojpeg0
 Suggests: fastface-hud, fastface-kcm, fprintd
 Description: dual-camera face authentication
  Face authentication for sudo, admin prompts and the lock screen on laptops with

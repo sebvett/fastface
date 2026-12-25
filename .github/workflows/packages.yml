@@ -30,7 +30,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential debhelper lintian \
-            libpam0g-dev libonnxruntime-dev
+            libpam0g-dev libonnxruntime-dev libturbojpeg0
           if ${{ matrix.ui }}; then
             apt-get install -y --no-install-recommends cmake extra-cmake-modules pkgconf \
               qt6-base-dev qt6-declarative-dev liblayershellqtinterface-dev libwayland-bin libwayland-dev \
