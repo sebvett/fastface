@@ -39,6 +39,24 @@ $(BUILD)/fastface-enroll-helper: $(HELPER_SRC) $(CORE_HDR) | $(BUILD)
 $(BUILD)/pam_fastface.so: src/pam_fastface.c src/proto.h src/enhanced.h src/face_pipe.h third_party/pam_abi.h | $(BUILD)
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ src/pam_fastface.c $(PAM_LIB) -pthread
 
+# The PAM module in Rust (pam-rs/), not part of `all` and not installed. Needs cargo and
+# rustc 1.75 or later; no crates are downloaded.
+CARGO   ?= cargo
+CARGO_RS := CC="$(CC)" PAM_LIB="$(PAM_LIB)" CARGO_TARGET_DIR=$(CURDIR)/$(BUILD)/pam-rs-target $(CARGO)
+PAM_RS_SRC := $(wildcard pam-rs/src/*.rs) pam-rs/build.rs pam-rs/abi_probe.c pam-rs/Cargo.toml pam-rs/Cargo.lock \
+	src/proto.h src/enhanced.h src/face_pipe.h third_party/pam_abi.h
+
+.PHONY: pam-rs test-pam-rs
+pam-rs: $(BUILD)/pam_fastface_rs.so
+
+$(BUILD)/pam_fastface_rs.so: $(PAM_RS_SRC) | $(BUILD)
+	cd pam-rs && $(CARGO_RS) build --release --offline --locked
+	cp $(BUILD)/pam-rs-target/release/libpam_fastface_rs.so $@
+
+# One at a time: a child started by one test briefly holds the sockets of the others open.
+test-pam-rs: | $(BUILD)
+	cd pam-rs && $(CARGO_RS) test --offline --locked -- --test-threads=1
+
 run: $(BUILD)/cam_bench
 	./$(BUILD)/cam_bench
 

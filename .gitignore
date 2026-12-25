@@ -15,3 +15,4 @@ __pycache__/
 *.raw
 *.pgm
 *.ppm
+pam-rs/target/
