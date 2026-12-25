@@ -12,7 +12,7 @@ Native Plasma 6 `KQuickConfigModule` with a Kirigami `FormCard` interface for ma
 - **Advanced camera options** (collapsed): IR flash, start camera early, and keep camera awake on mains power.
 - **System**: Live daemon connection status, stable IR/RGB `/dev/v4l/by-path/...` camera device paths, and the active recognition model.
 
-System-wide daemon options (`dark-ir`, `lock-on-spoof`, `lock-on-impostor`, `flash`, `start-early`, `keep-awake`) are saved in `/var/lib/fastface/options` by `fastface-pam-ctl option` and take effect at once. **Presence Monitoring** is saved per user in `~/.config/fastface/settings.ini` and followed live by `fastface-hud`. **Skip on SSH** is passed per request to `fastfaced`.
+System-wide daemon options (`dark-ir`, `lock-on-spoof`, `lock-on-impostor`, `flash`, `start-early`, `keep-awake`) are saved in `/var/lib/fastface/options` by `fastface-pam-ctl option` and take effect at once. **Presence Monitoring** is saved per user in `~/.config/fastface/settings.ini` and followed live by `fastface-hud`. "Skip on SSH" has no effect at present because remote sessions always skip face unlock unless the PAM option `no_ssh_bypass` is set.
 
 ## Dependencies
 

@@ -6,13 +6,13 @@ Low-latency, continuous-video, dual-camera (IR + RGB) face authentication for Li
 - **Fast unlock:** Sub-second end-to-end verification on cold open (target `< 600–800 ms`, floor `~360 ms` camera-open); `< 150–300 ms` when stream is warm.
 - **Continuous synchronized video (not multi-still batching):** Process paired ~30 fps IR + RGB frames from a V4L2 `MMAP` ring buffer with early-exit scoring.
 - **Dual-camera liveness acceleration, graceful dark fallback:**
-  - When RGB luminance is usable, fuse synchronized RGB + IR frames (cross-spectral reflectance/parallax consistency and coarse depth cues) to reject flat photos/screens and exit early.
+  - Built: when colour light is usable, combine infrared and colour pictures using hand-written rules that check face placement in both pictures, infrared-to-colour consistency, texture, glare, small movements and optional blinks, alongside an alternating infrared flash where supported to cancel room and screen light. Accepting requires 3 matching live pictures in a row in colour, or 5 in the dark, and refuses a missing or busy colour camera. Nothing in this passive check measures depth.
   - When dark (RGB luma below threshold), fall back seamlessly to IR-only recognition + temporal liveness.
 - **Temporal video liveness (blink as accelerator, not hard gate):**
-  - Use a small temporal model (e.g., 3D-CNN / tiny temporal transformer / GRU over an 8–16 frame clip) over continuous ~30 fps video for passive micro-motion, pose parallax, and eye-state dynamics.
+  - Planned: train a small liveness model to run alongside the hand-written rules for stronger defence against printed photos and masks.
   - Treat a blink as a fast-confirm bonus if observed, **never** a mandatory wait (waiting for a natural blink adds ~1–4 s average latency).
 - **Clean Linux auth integration:**
-  - Small root-owned daemon (`fastfaced`) with `SO_PEERCRED`-authenticated Unix domain socket.
+  - Small unprivileged daemon (`fastfaced`) with `SO_PEERCRED`-authenticated Unix domain socket.
   - Minimal `pam_fastface.so` supporting:
     - `sudo` / `polkit-1` (`sufficient`, with additional required steps via `factors=`, defaulting to `face,hand`, and clean fallback to password).
     - KDE Plasma lock screen (`/etc/pam.d/kde-face`, non-interactive authenticator running in parallel with stock `kde` and `kde-fingerprint`) and login (`/etc/pam.d/plasmalogin`, `[success=1 default=ignore]` so keyring modules still run).
