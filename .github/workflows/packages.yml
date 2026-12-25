@@ -1,0 +1,81 @@
+name: Arch & Debian Packages
+
+# Builds and installs the packages and keeps them as downloads of the run. Publishes nothing.
+on:
+  pull_request:
+  push:
+    branches: [ '**' ]   # not tags
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: 'debian:13', ui: false }   # layer-shell-qt too old for the overlay
+          - { image: 'ubuntu:26.04', ui: true }
+          - { image: 'ubuntu:26.10', ui: true }
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential debhelper lintian \
+            libpam0g-dev libonnxruntime-dev
+          if ${{ matrix.ui }}; then
+            apt-get install -y --no-install-recommends cmake extra-cmake-modules pkgconf \
+              qt6-base-dev qt6-declarative-dev liblayershellqtinterface-dev libwayland-bin libwayland-dev \
+              libkf6globalaccel-dev libkf6kcmutils-dev libkf6i18n-dev libkf6coreaddons-dev
+          fi
+      - name: Build (runs the tests)
+        run: packaging/build-package.sh deb dist
+      - name: Lint
+        run: lintian --fail-on error dist/*.changes
+      - name: Install
+        run: |
+          apt-get install -y --no-install-recommends $(ls ./dist/*.deb | grep -v dbgsym)
+          ! grep -r fastface /etc/pam.d
+      - name: Name the download
+        id: name
+        run: echo "name=$(echo 'deb-${{ matrix.image }}' | tr -d ':')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: dist/
+
+  arch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed namcap cmake extra-cmake-modules pam qt6-base qt6-declarative \
+            layer-shell-qt kglobalaccel wayland kcmutils ki18n kcoreaddons kirigami-addons
+      - name: Build (runs the tests)
+        run: |
+          useradd -m builder
+          install -d -o builder dist
+          su builder -c 'packaging/build-package.sh arch dist'
+      - name: Lint
+        run: namcap packaging/arch/PKGBUILD $(ls dist/*.pkg.tar.zst | grep -v -- -debug-)
+      - name: Install
+        run: |
+          pacman -S --noconfirm onnxruntime-cpu
+          pacman -U --noconfirm $(ls dist/*.pkg.tar.zst | grep -v -- -debug-)
+          ! grep -r fastface /etc/pam.d
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: dist/
