@@ -949,6 +949,14 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
                 if (!trusted) pam_dbg(&opts, "ignoring response from untrusted socket peer");
 
                 if (valid && resp.status == FF_RESP_PROGRESS) {
+                    if (resp.flags & (FF_RESP_FLAG_HAND_WAIT | FF_RESP_FLAG_HAND_LOWER | FF_RESP_FLAG_HAND_RAISE)) {
+                        if (opts.need_hand) {
+                            hud_printf(hud_fd, resp.flags & FF_RESP_FLAG_HAND_WAIT ? "HINT wait" :
+                                               resp.flags & FF_RESP_FLAG_HAND_LOWER ? "HINT lower" : "HINT raise");
+                            if (resp.flags & FF_RESP_FLAG_HAND_RAISE) hand_sent = 0; /* one shown before no longer counts */
+                        }
+                        continue;
+                    }
                     if (resp.flags & FF_RESP_FLAG_HAND_SEEN) {
                         /* Shown as done; it only counts with the daemon's final answer. */
                         if (opts.need_hand && !hand_sent) { hud_printf(hud_fd, "STEP hand"); hand_sent = 1; }
