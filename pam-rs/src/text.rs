@@ -122,7 +122,7 @@ fn escaped(b: u8, quoted: bool) -> Text<8> {
 /// The full command line of the process authenticating (e.g. sudo's own argv), shell-quoted
 /// so argument boundaries are visible, with control bytes escaped so it fits one protocol
 /// line and cannot fake HUD layout. Nothing is cut silently: if it does not fit, a marker
-/// outside the quotes says how much is missing. (The C module loses that marker.) Non-ASCII is
+/// outside the quotes says how much is missing. Non-ASCII is
 /// passed through; the HUD makes invisible and direction-changing characters visible.
 ///
 /// `more` is how many bytes there are after `raw`.

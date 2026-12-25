@@ -8,7 +8,7 @@ BUILD   := build
 CORE_SRC := src/cam_ring.c src/v4l2_discover.c src/face_pipe.c src/liveness.c src/tpm_seal.c src/gesture.c src/verify_policy.c src/device_store.c src/enhanced.c
 CORE_HDR := src/cam_ring.h src/v4l2_discover.h src/face_pipe.h src/liveness.h src/proto.h src/tpm_seal.h src/gesture.h src/verify_policy.h src/device_store.h src/enhanced.h src/presence.h
 
-.PHONY: all clean run bench test fuzz pam-rs test-pam-rs
+.PHONY: all clean run bench test fuzz
 
 all: $(BUILD)/cam_bench $(BUILD)/ort_bench $(BUILD)/fastface $(BUILD)/fastfaced $(BUILD)/pam_fastface.so $(BUILD)/fastface-enroll-helper
 
@@ -41,6 +41,7 @@ CARGO_RS := CC="$(CC)" PAM_LIB="$(PAM_LIB)" CARGO_TARGET_DIR=$(CURDIR)/$(BUILD)/
 PAM_RS_SRC := $(wildcard pam-rs/src/*.rs) pam-rs/build.rs pam-rs/abi_probe.c pam-rs/Cargo.toml pam-rs/Cargo.lock \
 	src/proto.h src/enhanced.h src/face_pipe.h third_party/pam_abi.h
 
+.PHONY: pam-rs test-pam-rs
 pam-rs: $(BUILD)/pam_fastface_rs.so
 
 $(BUILD)/pam_fastface_rs.so: $(PAM_RS_SRC) | $(BUILD)

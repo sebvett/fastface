@@ -60,7 +60,7 @@ static const struct scenario TABLE[] = {
     { .name = "message without an end", .opts = D, .daemon = "r openmsg nomatch", .expect = IGN,
       .known = "C reads past the message and writes the wallet token to the log" },
     { .name = "daemon leaves before the request", .opts = D, .daemon = "close", .hud = "w", .fault = "slowpoll", .expect = IGN,
-      .known = "C dies of SIGPIPE" },
+      .known = "may: C dies of SIGPIPE unless it uses MSG_NOSIGNAL" },
     /* Hand, and the order of events */
     { .name = "face, hand", .opts = D "factors=hand", .daemon = "r p 40 ok", .hud = "w", .expect = OK },
     { .name = "hand first", .opts = D "factors=hand", .daemon = "r h 40 p 40 ok", .hud = "w", .expect = OK },
@@ -181,13 +181,13 @@ static const struct scenario TABLE[] = {
     /* Command lines on the HUD; negative ones are long (see make_args) */
     { .name = "long command that fits", .opts = D, .daemon = "r ok", .hud = "w", .cmdline = -1, .expect = OK },
     { .name = "last argument cut", .opts = D, .daemon = "r ok", .hud = "w", .cmdline = -16, .expect = OK,
-      .known = "C cuts the command line without a word" },
+      .known = "may: C cuts the command line without a word" },
     { .name = "quoted argument cut", .opts = D, .daemon = "r ok", .hud = "w", .cmdline = -17, .expect = OK,
-      .known = "C cuts the command line without a word" },
+      .known = "may: C cuts the command line without a word" },
     { .name = "argument cut, another hidden", .opts = D, .daemon = "r ok", .hud = "w", .cmdline = -18, .expect = OK,
-      .known = "C cuts the command line without a word" },
+      .known = "may: C cuts the command line without a word" },
     { .name = "huge command", .opts = D, .daemon = "r ok", .hud = "w", .cmdline = -33, .expect = OK,
-      .known = "C cuts the command line without a word" },
+      .known = "may: C cuts the command line without a word" },
 };
 
 /* A module built with the panic-test feature, twice: nothing may be left behind. */
