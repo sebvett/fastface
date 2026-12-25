@@ -9,18 +9,28 @@
  */
 
 #define FF_GESTURE_PALM_SCORE  0.60f
+#define FF_GESTURE_KEEP_SCORE  0.50f
 #define FF_GESTURE_HOLD_MS     600.0
 #define FF_GESTURE_MIN_FRAMES  3
 #define FF_GESTURE_GAP_MS      150.0
 #define FF_GESTURE_GAP_FLASH_MS 300.0  /* with the infrared flash images come every 136 ms: one may miss */
 
-/* 1 if `palm` is an upright open hand raised beside (not over) `face`, at a similar
- * distance from the camera. Both must be in the same image's pixel coordinates.
+/* Is `palm` an upright open hand raised beside (not over) `face`, at a similar distance from
+ * the camera? Both must be in the same image's pixel coordinates.
  *
- * Thresholds come from recorded sessions (tools/gesture_record): natural raises put the
- * palm 1.3-1.7 face widths out and level with the chin/shoulder; near-misses (head
- * scratch, ear/glasses, phone, drink, pointing, chin/thinking) stay within ~0.9 face
- * widths of the face, and none held a raise-like pose for more than 480 ms. */
+ * Starting a hold takes a hand well in place; going on with one (`holding`) allows for drift.
+ * From recorded sessions (tools/gesture_record), thinned to about 7 images a second and with
+ * drift added: raises approved within 1.2 s went from 59% with one strict rule to 97%, while
+ * the longest hold by a near-miss (head scratch, ear, glasses, phone, drink, pointing) went
+ * from 239 to 407 ms, against the 600 ms needed. */
+enum ff_hand_reason {
+    FF_HAND_RAISED = 0,
+    FF_HAND_NONE, FF_HAND_UNSURE, FF_HAND_SIZE, FF_HAND_SIDE, FF_HAND_HEIGHT, FF_HAND_TILT,
+    FF_HAND_REASONS
+};
+struct ff_hand_place { float score, size, side, height, tilt; };
+enum ff_hand_reason ff_hand_check(const struct ff_face_det *face, const struct ff_palm_det *palm,
+                                  int holding, struct ff_hand_place *at);
 int ff_hand_raised_beside_face(const struct ff_face_det *face, const struct ff_palm_det *palm);
 
 /* 1 if there may still be a hand up beside the head: any palm there, whatever its angle and
@@ -40,6 +50,9 @@ struct ff_gesture_hold {
     int    frames;
     double gap_ms;  /* 0 = FF_GESTURE_GAP_MS; kept by a reset */
 };
+
+/* 1 while a hold is running at that moment. */
+int ff_gesture_holding(const struct ff_gesture_hold *g, double now_ms);
 
 void ff_gesture_hold_reset(struct ff_gesture_hold *g);
 

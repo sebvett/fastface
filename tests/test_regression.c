@@ -750,6 +750,26 @@ static void test_gesture_rules(void) {
         record_result(got == cases[i].expect ? "PASS" : "FAIL", name, detail);
     }
 
+    /* A hand that drifts a little: enough to go on with a hold, not to start one. */
+    struct { const char *name; struct ff_palm_det palm; enum ff_hand_reason start, keep; } drift[] = {
+        { "well_placed",  make_palm(480.0f, 140.0f, 60.0f, 0.0f, -45.0f, 0.90f), FF_HAND_RAISED, FF_HAND_RAISED },
+        { "less_sure",    make_palm(480.0f, 140.0f, 60.0f, 0.0f, -45.0f, 0.55f), FF_HAND_UNSURE, FF_HAND_RAISED },
+        { "nearer_face",  make_palm(430.0f, 140.0f, 60.0f, 0.0f, -45.0f, 0.90f), FF_HAND_SIDE,   FF_HAND_RAISED },
+        { "tilted_48deg", make_palm(480.0f, 140.0f, 60.0f, 40.0f, -36.0f, 0.90f), FF_HAND_TILT,  FF_HAND_RAISED },
+        { "at_the_ear",   make_palm(412.0f, 200.0f, 60.0f, 0.0f, -45.0f, 0.90f), FF_HAND_SIDE,   FF_HAND_SIDE },
+        { "at_keyboard",  make_palm(480.0f, 340.0f, 60.0f, 0.0f, -45.0f, 0.90f), FF_HAND_HEIGHT, FF_HAND_HEIGHT },
+        { "lying_flat",   make_palm(480.0f, 140.0f, 60.0f, 45.0f, -10.0f, 0.90f), FF_HAND_TILT,  FF_HAND_TILT },
+    };
+    for (size_t i = 0; i < sizeof(drift) / sizeof(drift[0]); i++) {
+        enum ff_hand_reason a = ff_hand_check(&face, &drift[i].palm, 0, NULL), b = ff_hand_check(&face, &drift[i].palm, 1, NULL);
+        snprintf(detail, sizeof(detail), "start=%d (want %d) keep=%d (want %d)", a, drift[i].start, b, drift[i].keep);
+        char name[64];
+        snprintf(name, sizeof(name), "hand_%s", drift[i].name);
+        record_result(a == drift[i].start && b == drift[i].keep ? "PASS" : "FAIL", name, detail);
+    }
+    struct ff_palm_det broken = make_palm(480.0f, 140.0f, 60.0f, 0.0f, -45.0f, __builtin_nanf(""));
+    record_result(ff_hand_check(&face, &broken, 1, NULL) != FF_HAND_RAISED ? "PASS" : "FAIL", "hand_nan_score", "");
+
     /* Hold timing: needs >= 3 frames spanning >= 600 ms; a > 150 ms gap restarts it. */
     struct ff_gesture_hold h = {0};
     ff_gesture_hold_reset(&h);
