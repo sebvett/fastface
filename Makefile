@@ -90,6 +90,9 @@ $(BUILD)/gesture_replay: tools/gesture_replay.c $(CORE_SRC) $(CORE_HDR) | $(BUIL
 $(BUILD)/verify_profile: tools/verify_profile.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/verify_profile.c $(CORE_SRC) $(ORT_LD)
 
+$(BUILD)/cue_replay: tools/cue_replay.c src/face_pipe.c src/face_pipe.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -o $@ tools/cue_replay.c src/face_pipe.c $(ORT_LD)
+
 $(BUILD)/bracket_demo: tools/bracket_demo.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/bracket_demo.c $(CORE_SRC) $(ORT_LD)
 
@@ -98,9 +101,6 @@ $(BUILD)/flash_check: tools/flash_check.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 
 $(BUILD)/early_replay: tools/early_replay.c src/fastfaced.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/early_replay.c $(filter-out src/cam_ring.c,$(CORE_SRC)) $(ORT_LD)
-
-$(BUILD)/cue_replay: tools/cue_replay.c src/face_pipe.c src/face_pipe.h | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc -o $@ tools/cue_replay.c src/face_pipe.c $(ORT_LD)
 
 $(BUILD)/start_trace: tools/start_trace.c src/cam_ring.c src/cam_ring.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/start_trace.c src/cam_ring.c -lm -pthread
