@@ -6,6 +6,14 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+# The PAM files written below include these; elsewhere they would shut everybody out.
+for f in password-auth system-auth postlogin; do
+    if [[ ! -f "/etc/pam.d/$f" ]]; then
+        echo "ERROR: this script is for Fedora's PAM layout (/etc/pam.d/$f is missing). Nothing was changed." >&2
+        exit 1
+    fi
+done
+
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ -n "${SUDO_USER:-}" ]]; then
     TARGET_USER="$SUDO_USER"
@@ -56,6 +64,10 @@ else
     echo "ERROR: $REPO_DIR/models/w600k_mbf.onnx missing" >&2
     exit 1
 fi
+
+for page in "$REPO_DIR"/man/*.1 "$REPO_DIR"/man/*.8; do
+    install -D -m 0644 "$page" "/usr/local/share/man/man${page##*.}/${page##*/}"
+done
 
 # Palm detector for the raised hand, a default step for sudo (checked against the pinned hash).
 if [[ -f "$REPO_DIR/models/palm_detection_mediapipe_2023feb.onnx" ]]; then

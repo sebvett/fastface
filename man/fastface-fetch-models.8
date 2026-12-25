@@ -1,0 +1,23 @@
+.TH FASTFACE\-FETCH\-MODELS 8 "2026-12-25" "fastface 0.2.0" "fastface Manual"
+.SH NAME
+fastface\-fetch\-models \- download and verify the models fastface uses
+.SH SYNOPSIS
+.B sudo fastface\-fetch\-models
+.SH DESCRIPTION
+Downloads the face detector (YuNet), the face recognition model (MobileFaceNet,
+from InsightFace's
+.I buffalo_sc
+package) and the palm detector, and checks each against a fixed SHA\-256 sum.
+Models already present are only checked.
+The models have their own licences.
+.SH ENVIRONMENT
+.TP
+.B FASTFACE_MODEL_DIR
+Directory to use instead of
+.IR /var/lib/fastface/models .
+.SH EXIT STATUS
+0 when all models are present and verified, non\-zero otherwise.
+.SH SEE ALSO
+.BR fastfaced (8)
+.SH AUTHOR
+Sebastian Vetterlein <dev@sebvett.uk>.

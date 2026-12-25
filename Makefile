@@ -1,5 +1,7 @@
 CC      := gcc
 CFLAGS  := -O2 -Wall -Wextra -Werror -std=gnu11 -D_POSIX_C_SOURCE=200809L -isystem third_party -pthread
+# For distribution packages: hardening flags, library paths.
+CFLAGS  += $(EXTRA_CFLAGS)
 LDFLAGS := -pthread
 ORT_LD  := -ldl -lm -pthread
 PAM_LIB ?= $(shell test -f /usr/include/security/pam_modules.h && echo -lpam || echo /usr/lib64/libpam.so.0)
@@ -97,6 +99,35 @@ fuzz: $(BUILD)/fuzz_parsers
 
 clean:
 	rm -rf $(BUILD)
+
+# Staged installs for the Arch and Debian packages; the same files, modes and places as
+# packaging/fastface.spec. /usr/libexec is fixed: the polkit policy and System Settings
+# module name it.
+DESTDIR ?=
+PAMDIR  ?= /usr/lib64/security
+MANDIR  := $(DESTDIR)/usr/share/man
+
+.PHONY: install install-hud
+install: all
+	install -D -m 0755 -t $(DESTDIR)/usr/bin $(BUILD)/fastface $(BUILD)/fastfaced deploy/fastface-fetch-models
+	install -D -m 0755 -t $(DESTDIR)/usr/libexec $(BUILD)/fastface-enroll-helper deploy/fastface-pam-ctl
+	install -D -m 0755 -t $(DESTDIR)$(PAMDIR) $(BUILD)/pam_fastface.so
+	install -D -m 0644 deploy/fastface.sysusers $(DESTDIR)/usr/lib/sysusers.d/fastface.conf
+	install -D -m 0644 -t $(DESTDIR)/usr/share/polkit-1/actions deploy/uk.sebvett.fastface.policy
+	install -D -m 0644 -t $(MANDIR)/man1 man/fastface.1
+	install -D -m 0644 -t $(MANDIR)/man8 man/*.8
+	install -d -m 0755 $(DESTDIR)/var/lib/fastface/models $(DESTDIR)/var/lib/fastface/devices
+	install -d -m 0755 $(DESTDIR)/usr/lib/systemd/system
+	sed 's|/usr/local/bin/|/usr/bin/|g' deploy/fastfaced.service > $(DESTDIR)/usr/lib/systemd/system/fastfaced.service
+	chmod 0644 $(DESTDIR)/usr/lib/systemd/system/fastfaced.service
+
+# After building hud/ into $(BUILD)/hud with cmake.
+install-hud:
+	install -D -m 0755 -t $(DESTDIR)/usr/bin $(BUILD)/hud/fastface-hud
+	install -D -m 0644 -t $(MANDIR)/man1 man/fastface-hud.1
+	install -d -m 0755 $(DESTDIR)/usr/lib/systemd/user
+	sed 's|/usr/local/bin/|/usr/bin/|g' deploy/fastface-hud.service > $(DESTDIR)/usr/lib/systemd/user/fastface-hud.service
+	chmod 0644 $(DESTDIR)/usr/lib/systemd/user/fastface-hud.service
 
 $(BUILD)/gesture_probe: tools/gesture_probe.c $(CORE_SRC) $(CORE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -o $@ tools/gesture_probe.c $(CORE_SRC) $(ORT_LD)

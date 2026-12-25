@@ -1,0 +1,54 @@
+#!/usr/bin/make -f
+# Installs what ../packaging/fastface.spec installs, through "make install".
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all optimize=-lto
+include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/buildflags.mk
+
+LIBDIR  := /usr/lib/$(DEB_HOST_MULTIARCH)
+# The daemon opens ONNX Runtime by its full path, so dpkg-shlibdeps cannot see it.
+ORT_LIB := $(LIBDIR)/$(shell objdump -p $(LIBDIR)/libonnxruntime.so | awk '/SONAME/ {print $$2}')
+ORT_PKG := $(shell dpkg -S $(ORT_LIB) | cut -d: -f1)
+CORE    := PAMDIR=$(LIBDIR)/security EXTRA_CFLAGS='$(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Wno-error -DFF_ORT_KEEP_LOADED -DFF_ORT_LIB_PRIMARY="\"$(ORT_LIB)\""'
+
+# The core alone, for releases whose Qt and KDE libraries are too old for the rest.
+ifeq (,$(filter pkg.fastface.core,$(DEB_BUILD_PROFILES)))
+UI := 1
+endif
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+ifdef UI
+	dh_auto_configure --sourcedirectory=hud --builddirectory=build/hud --buildsystem=cmake
+	dh_auto_configure --sourcedirectory=kcm --builddirectory=build/kcm --buildsystem=cmake -- -DBUILD_TESTING=OFF
+endif
+
+override_dh_auto_build:
+	$(MAKE) all $(CORE)
+ifdef UI
+	dh_auto_build --sourcedirectory=hud --builddirectory=build/hud --buildsystem=cmake
+	dh_auto_build --sourcedirectory=kcm --builddirectory=build/kcm --buildsystem=cmake
+endif
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	$(MAKE) test $(CORE)
+endif
+
+override_dh_auto_install:
+	$(MAKE) install $(CORE) DESTDIR=$(CURDIR)/debian/fastface
+ifdef UI
+	$(MAKE) install-hud DESTDIR=$(CURDIR)/debian/fastface-hud
+	dh_auto_install --sourcedirectory=kcm --builddirectory=build/kcm --buildsystem=cmake --destdir=debian/fastface-kcm
+endif
+
+# As on Fedora, nothing starts until the user asks; a running daemon restarts on upgrade.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade
+
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable
+
+override_dh_gencontrol:
+	dh_gencontrol -- -Vort:Depends='$(ORT_PKG)'

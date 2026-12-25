@@ -1,0 +1,29 @@
+name: Tests & Fuzzing
+
+# rpm-repo.yml calls this before it publishes, so pushes to main and tags are covered there.
+on:
+  pull_request:
+  push:
+    branches-ignore: [ main ]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: dnf install -y gcc make pam-devel libasan libubsan
+      - name: Tests
+        run: timeout 300 make test
+      # Fixed seed (printed first), so a failure repeats with `make fuzz`.
+      - name: Fuzz the file and request parsers
+        run: |
+          make build/fuzz_parsers
+          timeout 300 ./build/fuzz_parsers 0xC0FFEE42 20000

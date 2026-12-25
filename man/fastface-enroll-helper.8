@@ -1,0 +1,47 @@
+.TH FASTFACE\-ENROLL\-HELPER 8 "2026-12-25" "fastface 0.2.0" "fastface Manual"
+.SH NAME
+fastface\-enroll\-helper \- install or delete the face that unlocks an account
+.SH SYNOPSIS
+.B pkexec /usr/libexec/fastface\-enroll\-helper install\-setup
+.I DIR
+.br
+.B pkexec /usr/libexec/fastface\-enroll\-helper delete
+.SH DESCRIPTION
+The only way to change the face registered with
+.BR fastfaced (8).
+Under
+.BR pkexec (1)
+it acts for the user who started it, after that user enters their password.
+.TP
+.BI install\-setup " DIR"
+Install
+.I DIR/user.fftpl
+and, if present,
+.IR DIR/calibration.bin ,
+as made by
+.BR "fastface setup" ,
+and record the cameras now connected.
+The files must belong to the user.
+Writing
+.B cancel
+to standard input, or closing it, aborts.
+.TP
+.B delete
+Delete the user's enrolled face.
+.SH ROOT USE
+Run directly as root, name the account with
+.BI \-\-user " NAME"
+after the other arguments.
+.B pin\-cameras \-\-user
+.I NAME
+records the connected cameras for a face that is already enrolled.
+.SH OUTPUT
+One line:
+.BI status= N " ir=" N " rgb=" N " message=" TEXT\fR.
+.SH EXIT STATUS
+0 on success, 1 on failure, 2 on wrong usage.
+.SH SEE ALSO
+.BR fastface (1),
+.BR fastfaced (8)
+.SH AUTHOR
+Sebastian Vetterlein <dev@sebvett.uk>.

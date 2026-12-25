@@ -1,0 +1,77 @@
+Source: fastface
+Section: admin
+Priority: optional
+Maintainer: Sebastian Vetterlein <dev@sebvett.uk>
+Build-Depends: debhelper-compat (= 13),
+               dh-sequence-installsysusers,
+               cmake <!pkg.fastface.core>,
+               extra-cmake-modules <!pkg.fastface.core>,
+               libkf6coreaddons-dev <!pkg.fastface.core>,
+               libkf6globalaccel-dev <!pkg.fastface.core>,
+               libkf6i18n-dev <!pkg.fastface.core>,
+               libkf6kcmutils-dev <!pkg.fastface.core>,
+               liblayershellqtinterface-dev (>= 6.6) <!pkg.fastface.core>,
+               libonnxruntime-dev,
+               libpam0g-dev,
+               libwayland-bin <!pkg.fastface.core>,
+               libwayland-dev <!pkg.fastface.core>,
+               pkgconf <!pkg.fastface.core>,
+               qt6-base-dev <!pkg.fastface.core>,
+               qt6-declarative-dev <!pkg.fastface.core>
+Standards-Version: 4.7.2
+Homepage: https://github.com/sebvett/fastface
+Rules-Requires-Root: no
+
+Package: fastface
+Architecture: any
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         ${ort:Depends},
+         ca-certificates,
+         curl,
+         pkexec,
+         polkitd,
+         systemd,
+         unzip
+Suggests: fastface-hud, fastface-kcm, fprintd
+Description: dual-camera face authentication
+ Face authentication for sudo, admin prompts and the lock screen on laptops with
+ an infrared and a colour camera. It consists of a PAM module, an unprivileged
+ daemon and a command line tool.
+ .
+ Installing the package does not change how anybody logs in. The models are
+ fetched with fastface-fetch-models, and fastface-pam-ctl turns it on.
+
+Package: fastface-hud
+Architecture: any
+Section: kde
+Build-Profiles: <!pkg.fastface.core>
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         fastface (= ${binary:Version}),
+         qml6-module-org-kde-kirigami,
+         qml6-module-qtquick,
+         qml6-module-qtquick-layouts,
+         qml6-module-qtquick-window
+Description: dual-camera face authentication - on-screen steps
+ A small Wayland overlay below the laptop camera which shows what is asking for
+ authentication and the steps still needed, such as face and raised hand.
+
+Package: fastface-kcm
+Architecture: any
+Section: kde
+Build-Profiles: <!pkg.fastface.core>
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         fastface (= ${binary:Version}),
+         qml6-module-org-kde-kcmutils,
+         qml6-module-org-kde-kirigami,
+         qml6-module-org-kde-kirigamiaddons-formcard,
+         qml6-module-qtquick,
+         qml6-module-qtquick-controls,
+         qml6-module-qtquick-effects,
+         qml6-module-qtquick-layouts
+Recommends: systemsettings
+Description: dual-camera face authentication - KDE settings
+ Adds Face Authentication to KDE Plasma 6 System Settings: set up a face, choose
+ the steps for sudo and admin prompts, and turn face authentication on or off.

@@ -1,46 +1,47 @@
 # PAM Cutover Snippets for `pam_fastface.so`
 
+`fastface-pam-ctl` (or System Settings) writes all of this for you. Use these snippets only to wire PAM by hand.
+
 > **Safety first**
-> - Do **not** edit `/etc/pam.d/*` until `fastfaced` and `fastface-cli verify` work reliably end-to-end.
-> - Do **not** disable `irlume-reconcile.path` before cutover. Disable it **only** at the moment you switch PAM over to `pam_fastface.so`, so it does not fight or overwrite your PAM configuration.
+> - Do **not** edit `/etc/pam.d/*` until `fastfaced` and `fastface verify` work reliably end-to-end.
+> - If irlume is installed, disable `irlume-reconcile.path` **only** at the moment you switch PAM over to `pam_fastface.so`, so it does not overwrite your PAM configuration.
 > - Always back up `/etc/pam.d/<service>` first and keep an active root shell open while testing `sudo` / `polkit-1` / screen lock changes.
 
-`pam_fastface.so` returns `PAM_IGNORE` on error, timeout, missing daemon, or remote/SSH sessions (`PAM_RHOST`, `SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`, or `PAM_TTY=ssh*`), so PAM falls through cleanly to password authentication.
+`pam_fastface.so` returns `PAM_IGNORE` on failure, timeout, missing daemon, or remote/SSH sessions (`PAM_RHOST`, `SSH_CONNECTION`, `SSH_TTY`, `SSH_CLIENT`, or `PAM_TTY=ssh*`), so PAM falls through to password authentication.
 
 ## Module Options
 
+See also `man pam_fastface`.
+
 | Option | Default | Description |
 | --- | --- | --- |
+| `factors=<list>` | `face`; installed as `face,hand` for `sudo` and `polkit-1` | Steps, all required, in any order: `face` (always required), `finger`, `hand` (raised beside the face), `turn` (of the head), `enter`. All but `enter` are checked by root from hardware; `enter` comes from the HUD and only proves presence. `hand` needs the palm model (`fastface-fetch-models`) |
+| `timeout=<ms>` | `2500` | Time allowed (`100..60000`); at least `8000` is used with `turn` |
 | `socket=<path>` | `/run/fastface/fastfaced.sock` | Unix socket path for `fastfaced` |
-| `timeout=<ms>` | `2500` | Per-request verification deadline (`100..5000`) |
-| `race_fprintd` | off | Race `/usr/bin/fprintd-verify` in parallel with face verification |
-| `confirm` | off | Require explicit Enter confirmation via `fastface-hud` (e.g. `sudo`, `polkit-1`) |
-| `factors=` | `face,hand` as installed (module alone: face only) | Steps for `sudo` and `polkit-1`. The face is always required; add any of `finger`, `hand`, `turn` (of the head) and `enter`, e.g. `face,hand` or `face,turn,enter`. All but `enter` are checked by root from hardware; `enter` comes from the HUD and only proves presence. Replaces `confirm` (= `face,enter`) and `gesture_confirm` (= `face,hand`) |
-| `gesture_confirm` | off | Legacy, same as `factors=face,hand`. Approve by raising an open hand beside your face, checked by `fastfaced` from the camera. Replaces `confirm`; the HUD becomes display-only, so user-level software cannot approve. Needs the palm model (`fastface-fetch-models`) |
-| `no_hud` | off | Skip connecting to `fastface-hud.sock` (used for lockscreen `kde-face`) |
-| `no_ssh_bypass` | off | Disable automatic SSH/remote session bypass (not recommended) |
-| `kwallet_hook` | off | Reserved for Phase 5 TPM-sealed keyring/KWallet `PAM_AUTHTOK` hook |
+| `no_hud` | off | Do not connect to `fastface-hud.sock` (used for lockscreen `kde-face`) |
+| `kwallet_hook` | off | Set `PAM_AUTHTOK` to the KWallet passphrase sealed by `fastface seal-wallet` |
+| `no_ssh_bypass` | off | Disable the SSH/remote session bypass (not recommended) |
 | `debug` | off | Emit debug messages to `LOG_AUTHPRIV` syslog |
+| `confirm`, `gesture_confirm` | off | Legacy forms of `factors=face,enter` and `factors=face,hand`; `factors=` overrides them |
+| `race_fprintd` | | Retired and ignored. Use `factors=face,finger` to require a fingerprint as well |
 
 ---
 
 ## Pre-cutover Checklist
 
-1. Install binaries and unit:
-   - `fastfaced` -> `/usr/local/bin/fastfaced`
-   - `pam_fastface.so` -> `/usr/lib64/security/pam_fastface.so` (or `/lib64/security/pam_fastface.so`)
-   - `deploy/fastfaced.service` -> `/etc/systemd/system/fastfaced.service`
-2. Enable and start daemon:
+1. Install the RPMs (see the README). From a source checkout, `sudo ./deploy/install.sh` installs and also does all the PAM wiring, so there is nothing left to do by hand.
+2. Fetch the models and start the daemon:
    ```bash
-   sudo systemctl daemon-reload
+   sudo fastface-fetch-models
    sudo systemctl enable --now fastfaced.service
    ```
-3. Enroll and test via CLI (still before touching `/etc/pam.d/*` or `irlume-reconcile.path`):
+3. Set up your face and test it, before touching `/etc/pam.d/*`:
    ```bash
-   fastface-cli enroll "$USER"
-   fastface-cli verify "$USER"
+   fastface setup
+   fastface verify
+   pkexec /usr/libexec/fastface-enroll-helper install-setup "$HOME/.local/share/fastface"
    ```
-4. Only when ready for cutover, back up PAM files and disable `irlume-reconcile.path`:
+4. Only when ready for cutover, back up the PAM files (and, with irlume, stop it rewriting them):
    ```bash
    sudo cp -a /etc/pam.d /etc/pam.d.pre-fastface
    sudo systemctl disable --now irlume-reconcile.path
@@ -53,7 +54,7 @@
 Place at the top of the `auth` stack:
 
 ```pam
-auth    sufficient  pam_fastface.so timeout=2500 race_fprintd
+auth    sufficient  pam_fastface.so factors=face,enter timeout=30000
 ```
 
 Test in a **second** terminal with `sudo -k true` while keeping your root shell open.
@@ -63,7 +64,7 @@ Test in a **second** terminal with `sudo -k true` while keeping your root shell 
 Place before `auth include system-auth` (or existing password module):
 
 ```pam
-auth    sufficient  pam_fastface.so timeout=2500 race_fprintd
+auth    sufficient  pam_fastface.so factors=face,enter timeout=30000
 ```
 
 ## `/etc/pam.d/kde-face` (screen unlock)
@@ -91,7 +92,7 @@ session    include      password-auth
 session    include      postlogin
 ```
 
-Do not pass `race_fprintd` here — `kscreenlocker_greet` already runs `/etc/pam.d/kde-fingerprint` in parallel for fingerprint unlock without `fprintd` contention. `no_hud` skips connecting to `fastface-hud.sock` because Wayland's `ext-session-lock-v1` hides regular layer-shell overlays on the lockscreen.
+Do not add `finger` here: `kscreenlocker_greet` already runs `/etc/pam.d/kde-fingerprint` in parallel for fingerprint unlock. `no_hud` skips connecting to `fastface-hud.sock` because Wayland's `ext-session-lock-v1` hides regular layer-shell overlays on the lockscreen.
 
 In KDE Plasma 6.8+, enable the `Face` authenticator system-wide via `/etc/xdg/kscreenlockerrc`:
 
@@ -103,27 +104,28 @@ Face=true
 
 ## `/etc/pam.d/plasmalogin` (graphical login)
 
-Place before the password `auth` line (add `kwallet_hook` once Phase 5 TPM unsealing is deployed):
+Place before the password `auth` line (add `kwallet_hook` after `fastface seal-wallet`):
 
 ```pam
-auth    sufficient  pam_fastface.so timeout=2500 race_fprintd
+auth    sufficient  pam_fastface.so timeout=4000
 ```
 
-> Note: Without Phase 5 `kwallet_hook`, passwordless login via face/fingerprint will not automatically unlock an encrypted KWallet.
+> Note: Without `kwallet_hook`, a face login will not automatically unlock an encrypted KWallet.
 
 ---
 
 ## High-Security Profiles (`glintr100.onnx` & Dark-IR Warning)
 
-- **Larger recognition backbone (opt-in):** For twin/close-relative or large multi-user deployments where identity separation matters more than latency, override `--rec-model` in `fastfaced.service` with `glintr100.onnx` (`260 MB`, ~24.2 GFLOPs, ~63 ms/frame live vs. ~5 ms for `w600k_mbf.onnx`).
-- **Dark IR-only fallback warning:** When ambient RGB luminance drops below `20.0`, `fastface` falls back to IR-only recognition + temporal PAD, disabling cross-spectral RGB/IR consistency checks. On high-security `sudo`/`polkit-1` profiles, keep the raised hand step (`factors=face,hand`) and rely on password/fingerprint fallback in pitch-dark environments.
+- **Larger recognition backbone (opt-in):** For twin/close-relative or large multi-user deployments where identity separation matters more than latency, override `--rec-model` in `fastfaced.service` with `glintr100.onnx` (`260 MB`, ~24.2 GFLOPs, ~63 ms/frame live vs. ~5 ms for `w600k_mbf.onnx`). Set up your face again after changing models.
+- **Dark IR-only fallback warning:** When ambient RGB luminance drops below `20.0`, `fastface` falls back to IR-only recognition + temporal PAD, disabling cross-spectral RGB/IR consistency checks. On high-security `sudo`/`polkit-1` profiles, keep the raised hand step (`factors=face,hand`) or add a fingerprint (`factors=face,hand,finger`), and rely on password/fingerprint fallback in pitch-dark environments.
 
 ---
 
 ## Rollback
 
 ```bash
-# Restore original PAM rules (remove kde-face + kscreenlockerrc and restore from backup)
+# If fastface-pam-ctl made the changes: sudo /usr/libexec/fastface-pam-ctl disable
+# By hand: remove kde-face + kscreenlockerrc and restore from the backup
 sudo rm -f /etc/pam.d/kde-face /etc/xdg/kscreenlockerrc
 sudo cp -a /etc/pam.d.pre-fastface/{sudo,polkit-1,kde,plasmalogin} /etc/pam.d/
 sudo systemctl disable --now fastfaced.service
