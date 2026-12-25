@@ -46,6 +46,9 @@
 /* Consecutive failed matches (wrong face or spoof) before face auth is disabled for
  * that user until a password/fingerprint login succeeds (reported by pam_sm_setcred). */
 #define FF_LOCKOUT_MATCH_FAILS  5u
+/* Cancelling an attempt does not undo it: this much time looking at a face that was being
+ * rejected, in one cancelled attempt or several, is one failed match. */
+#define FF_LOCKOUT_CUT_SHORT_MS 2500.0
 #define FF_CONFIG_FLAGS_MASK    (FF_FLAG_ALLOW_DARK_IR | FF_FLAG_RACE_FPRINTD | FF_FLAG_SSH_BYPASS | \
                                  FF_FLAG_LOCK_ON_SPOOF | FF_FLAG_LOCK_ON_IMPOSTOR | \
                                  FF_FLAG_FLASH | FF_FLAG_START_EARLY | FF_FLAG_KEEP_AWAKE)
@@ -121,6 +124,7 @@ struct ff_lockout_entry {
     uint32_t consec_fails;
     uint32_t match_fails;
     int      locked_out;
+    double   cut_short_ms;  /* rejected faces in attempts that were cancelled, not counted yet */
     double   last_touch_ms;
 };
 
@@ -940,6 +944,7 @@ static uint32_t record_verify_result(struct ff_daemon *d, const char *user,
     if (status == FF_RESP_OK) {
         e->consec_fails = 0;
         e->match_fails = 0;
+        e->cut_short_ms = 0.0;
     } else if (status == FF_RESP_NO_MATCH || status == FF_RESP_SPOOF ||
                status == FF_RESP_NO_FACE || status == FF_RESP_TIMEOUT) {
         e->consec_fails++;
@@ -955,6 +960,15 @@ static uint32_t record_verify_result(struct ff_daemon *d, const char *user,
         }
     }
     return e->consec_fails;
+}
+
+static void record_cut_short(struct ff_daemon *d, const char *user, double ms, double now_ms) {
+    struct ff_lockout_entry *e = get_lockout_entry(d, user, now_ms);
+    if (!e) return;
+    e->cut_short_ms += fmin(ms, FF_LOCKOUT_CUT_SHORT_MS);
+    if (e->cut_short_ms < FF_LOCKOUT_CUT_SHORT_MS) return;
+    e->cut_short_ms = 0.0;
+    (void)record_verify_result(d, user, FF_RESP_NO_MATCH, now_ms);
 }
 
 static void init_response(const struct ff_daemon *d, struct ff_response *resp) {
@@ -1320,6 +1334,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
 
     double deadline = t_start + (double)timeout_ms;
     int saw_face = 0;
+    double first_face_ms = 0.0;   /* time stamp of the first picture with a face */
     int matched = 0;
     int cancelled = 0;
     int basic_ok = 0;             /* passed everything except the enhanced check */
@@ -1435,6 +1450,7 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
         }
         if (!found) continue;
 
+        if (!saw_face) first_face_ms = fp->ir_ktime_ms;
         saw_face = 1;
         if (!repeat) resp->frames_used++;
 
@@ -1632,6 +1648,11 @@ static void handle_verify(struct ff_daemon *d, int client_fd,
     resp->used_ir_only = last_used_ir_only;
 
     if (cancelled || g_stop) {
+        /* Judged as below, had it run to the end. */
+        if (cancelled && !dry_run && saw_face && !(want_gesture && face_verified) &&
+            (ff_vp_outcome(&vp) != FF_VP_UNDECIDED || (ff_vp_is_spoof(last_reason) && best_live < 0.5f))) {
+            record_cut_short(d, req->user, vp.face_ms - first_face_ms, ff_now_ms());
+        }
         resp->status = FF_RESP_CANCELLED;
         copy_str(resp->message, sizeof(resp->message), "cancelled");
     } else if (!matched) {
